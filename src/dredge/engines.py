@@ -8,6 +8,7 @@ need before a non-ASCII title can reach a lane log.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import shutil
@@ -26,6 +27,104 @@ from .sites import SiteRule
 Sink = Callable[[str], None]
 
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+# A job object that kills whatever is still inside it when its last handle
+# closes. Dredge keeps that handle for its whole life, and the OS closes it when
+# Dredge dies - a normal exit, a crash, or a hard kill. Without it the engines
+# outlive Dredge: two megatools copies of one MEGA folder downloaded into two
+# drives because the first survived the stop that was meant to end it
+# (2026-11-10, 4 GB of duplicates).
+_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_job: int | None = None
+_job_tried = False
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _BasicLimit(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _ExtendedLimit(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _BasicLimit),
+        ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def _kernel32():
+    lib = ctypes.WinDLL("kernel32", use_last_error=True)
+    lib.CreateJobObjectW.restype = ctypes.c_void_p
+    lib.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    lib.SetInformationJobObject.restype = ctypes.c_int
+    lib.SetInformationJobObject.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    lib.AssignProcessToJobObject.restype = ctypes.c_int
+    lib.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    return lib
+
+
+def _job_handle() -> int | None:
+    """The shared job object, created once; ``None`` when Windows refuses."""
+    global _job, _job_tried
+    if _job is not None or _job_tried:
+        return _job
+    _job_tried = True
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32 = _kernel32()
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            return None
+        info = _ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = _KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+            handle, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info), ctypes.sizeof(info),
+        ):
+            _job = None
+            return None
+        _job = handle
+    except Exception:  # noqa: BLE001 - an engine that runs beats no engine
+        _job = None
+    return _job
+
+
+def _adopt(proc: subprocess.Popen) -> None:
+    """Put a freshly started engine in the job, so it cannot outlive Dredge."""
+    handle = _job_handle()
+    if handle is None:
+        return
+    try:
+        _kernel32().AssignProcessToJobObject(handle, int(proc._handle))
+    except Exception as exc:  # noqa: BLE001 - a nested job may refuse; run it anyway
+        print(f"[dredge] could not adopt engine process: {exc}")
+
 
 
 def resolve_engine(exe: str, override: str = "") -> str | None:
@@ -134,6 +233,7 @@ def run(
         env=env,
         creationflags=_NO_WINDOW,
     )
+    _adopt(proc)
     heartbeat = [time.monotonic()]
     watchdog: threading.Thread | None = None
     if stall and stall > 0:

@@ -28,7 +28,7 @@ from .destinations import (
 from .engines import Engines, lane_status, lane_status_tail
 from .lanes import LaneBoard
 from .plan import build_plan, order_by_destination, read_queue, split_line
-from .urls import Knowledge, host
+from .urls import Knowledge, quota_host
 from .worker import Worker
 
 SPACE_STOP_GB = 10
@@ -767,6 +767,11 @@ def _archive_rows(path: Path) -> list[str]:
 
 
 def _files_summary(rows: list[str]) -> str:
+    """What a finished link produced, short enough to read on the console.
+
+    One file keeps its name; a post or gallery that produced several states how
+    many instead, because a row of forty names tells nothing the count does not.
+    """
     names: list[str] = []
     for row in rows:
         fields = row.split("\t")
@@ -775,7 +780,9 @@ def _files_summary(rows: list[str]) -> str:
     names = list(dict.fromkeys(names))
     if not names:
         return ""
-    return "  -> " + "; ".join(names)
+    if len(names) > 1:
+        return f"  -> {len(names)} files"
+    return "  -> " + names[0]
 
 
 def _lane_files(path: Path) -> list[Path]:
@@ -1072,6 +1079,14 @@ def _serial(url: str, knowledge: Knowledge) -> bool:
     return bool(rule and rule.serial)
 
 
+def _lane_cap(url: str, knowledge: Knowledge) -> int:
+    """How many lanes the host allows at once; ``0`` when it has no cap."""
+    rule = knowledge.rule(url)
+    if not rule or not rule.serial:
+        return 0
+    return max(1, rule.lanes)
+
+
 def _take_next(
     pending: list[int],
     urls: list[str],
@@ -1079,15 +1094,20 @@ def _take_next(
     knowledge: Knowledge,
     blocked: dict[str, float] | None = None,
 ) -> int:
-    busy = {
-        host(lane.url)
-        for lane in active.values()
-        if _serial(lane.url, knowledge)
-    }
+    # Lanes already running on a capped host ("serial", "serial=N"). Two hosts
+    # that share one account quota ("e-hentai.org" / "exhentai.org") count as
+    # one site everywhere else, so they do here too.
+    running: dict[str, int] = {}
+    for lane in active.values():
+        if _lane_cap(lane.url, knowledge):
+            name = quota_host(lane.url)
+            running[name] = running.get(name, 0) + 1
     now = time.time()
     for pos, index in enumerate(pending):
-        name = host(split_line(urls[index])[0])
-        if name in busy:
+        url = split_line(urls[index])[0]
+        name = quota_host(url)
+        cap = _lane_cap(url, knowledge)
+        if cap and running.get(name, 0) >= cap:
             continue
         if blocked and blocked.get(name, 0.0) > now:
             continue        # its quota window is still open

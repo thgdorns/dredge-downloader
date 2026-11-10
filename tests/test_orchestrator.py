@@ -957,13 +957,14 @@ def test_catch_up_queue_drains_staged_urls(tmp_path):
     ]
 
 
-def test_files_summary_lists_every_name():
+def test_files_summary_states_a_count_for_several_files():
     rows = [
         "2026-01-01 00:00:00\turl:1\ta.mp4;b.mp4\t1;2",
         "2026-01-01 00:00:00\turl:2\tc.mp4\t3",
         "2026-01-01 00:00:00\turl:3\ta.mp4\t1",
     ]
-    assert _files_summary(rows) == "  -> a.mp4; b.mp4; c.mp4"
+    assert _files_summary(rows) == "  -> 3 files"
+    assert _files_summary([rows[1]]) == "  -> c.mp4"
     assert _files_summary([]) == ""
 
 

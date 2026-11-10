@@ -57,6 +57,18 @@ def host(url: str) -> str:
     return name.lower().removeprefix("www.")
 
 
+# Sites that share one account, and with it one quota: a "you are out of GP"
+# answer from e-hentai has to park the exhentai links too, and the other way
+# round, because the balance is the same one.
+_SAME_ACCOUNT = {"e-hentai.org": "exhentai.org"}
+
+
+def quota_host(url: str) -> str:
+    """``host()``, with sites that share one account folded into one name."""
+    name = host(url)
+    return _SAME_ACCOUNT.get(name, name)
+
+
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"

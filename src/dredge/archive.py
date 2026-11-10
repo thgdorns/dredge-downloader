@@ -1,7 +1,11 @@
 """Reader/writer for ``data/downloads.tsv``.
 
-Columns: timestamp, URL, names (``;``), sizes in bytes (``;``). Legacy rows with
-three columns are accepted: the URL is still there, the names/sizes may not be.
+Columns: timestamp, URL, names (``;``), sizes in bytes (``;``), author.
+The author column is the creator folder the files went into, not the path: the
+drive changes with every fallback (and E: comes and goes), while ``Arzagod`` or
+``Jinxedmd`` still says where to look. Legacy rows with three or four columns are
+accepted: the URL is still there, the rest may not be, and an old fifth column
+with something else in it is simply kept as-is.
 
 New rows are parked in ``data/state/fold-pending.tsv`` and merged in batches, so
 a finished download never rewrites the whole archive. The merge keeps one row per
@@ -27,6 +31,7 @@ class Row:
     url: str
     names: tuple[str, ...] = ()
     sizes: tuple[int, ...] = ()
+    author: str = ""
 
 
 @dataclass(frozen=True)
@@ -58,7 +63,8 @@ def parse_row(line: str) -> Row | None:
         return None
     names = tuple(n for n in fields[2].split(";") if n) if len(fields) > 2 else ()
     sizes = _ints(fields[3].split(";")) if len(fields) > 3 else ()
-    return Row(timestamp=fields[0], url=fields[1], names=names, sizes=sizes)
+    author = fields[4].strip() if len(fields) > 4 else ""
+    return Row(timestamp=fields[0], url=fields[1], names=names, sizes=sizes, author=author)
 
 
 def read_rows(path: str | Path) -> Iterator[Row]:
@@ -75,7 +81,7 @@ def read_rows(path: str | Path) -> Iterator[Row]:
 def format_row(row: Row) -> str:
     names = ";".join(row.names)
     sizes = ";".join(str(n) for n in row.sizes)
-    return f"{row.timestamp}\t{row.url}\t{names}\t{sizes}"
+    return f"{row.timestamp}\t{row.url}\t{names}\t{sizes}\t{row.author}"
 
 
 def append_row(path: str | Path, row: Row) -> None:
@@ -215,7 +221,7 @@ def merge_pending(
             continue
 
         old = existing[index].split("\t")
-        while len(old) < 4:
+        while len(old) < 5:
             old.append("")
         names = [n for n in old[2].split(";") if n]
         sizes = [s for s in old[3].split(";") if s] if old[3] else []
@@ -223,6 +229,7 @@ def merge_pending(
             sizes.append("0")
         new_names = [n for n in fields[2].split(";") if n]
         new_sizes = [s for s in fields[3].split(";") if s] if len(fields) > 3 and fields[3] else []
+        new_author = fields[4].strip() if len(fields) > 4 else ""
 
         changed = False
         for pos, name in enumerate(new_names):
@@ -236,6 +243,9 @@ def merge_pending(
                 names.append(name)
                 sizes.append(size)
                 changed = True
+        if new_author and not old[4].strip():
+            old[4] = new_author
+            changed = True
         if changed:
             old[2] = ";".join(names)
             old[3] = ";".join(sizes)

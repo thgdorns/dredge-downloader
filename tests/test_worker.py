@@ -1849,3 +1849,36 @@ def test_an_archive_skip_with_files_on_disk_stays_a_success(tmp_path, monkeypatc
 
     assert verdict == "OK|gallery-dl"
     assert len(calls) == 1
+
+
+def test_a_429_waits_instead_of_failing_the_whole_host(tmp_path, monkeypatch):
+    """pawchive answers a burst with 429; that is the IP, not the link."""
+    rule = parse_rule("pawchive.pw engine=gdl")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    text = "\n".join([
+        ("[downloader.http][warning] '429 Too Many Requests' for "
+         "'https://file.pawchive.pw/data/x.jpg'"),
+        "[download][error] Failed to download post_01.jpg",
+    ])
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        if sink:
+            for line in text.splitlines():
+                sink(line)
+        return 1, text
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    verdict = worker.download(
+        "https://pawchive.pw/patreon/user/11883947/post/103104871",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    until, _, host = verdict.partition("|")[2].partition("|")
+    assert verdict.startswith("DEFER|")
+    assert host == "pawchive.pw"
+    assert float(until) > 0

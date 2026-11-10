@@ -623,11 +623,15 @@ def run_pass(
                     stats.failed += 1
                     _mark_failed(runtime, knowledge, lane.url)
                 elif verdict.startswith("DEFER|"):
-                    # e-hentai: the original costs GP only because the clock is
-                    # inside a peak window. The link is not a failure, so it
-                    # stays in queue.txt and is retried when the window closes.
+                    # Nothing is wrong with the link: it is either an e-hentai
+                    # gallery whose original costs GP only because the clock is
+                    # inside a peak window, or a host that just answered 429.
+                    # The link stays in queue.txt and is retried when the window
+                    # closes; a host in the payload waits with it.
+                    payload = verdict[6:]
+                    until_text, _, host = payload.partition("|")
                     try:
-                        until = float(verdict[6:])
+                        until = float(until_text)
                     except ValueError:
                         until = time.time() + 3600
                     url = split_line(record_line)[0]
@@ -639,6 +643,15 @@ def run_pass(
                     deferred[record_line] = max(
                         deferred.get(record_line, 0.0), until
                     )
+                    if host:
+                        if host not in quota_until:
+                            out(_line(
+                                stamp,
+                                f"{host}: rate-limited - its links wait until "
+                                f"{time.strftime('%H:%M', time.localtime(until))}.",
+                                "yellow",
+                            ))
+                        quota_until[host] = max(quota_until.get(host, 0.0), until)
                     pending.append(lane.index - 1)   # lane.index is 1-based
                     continue
                 elif verdict.startswith("QUOTA|"):

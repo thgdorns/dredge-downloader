@@ -300,6 +300,9 @@ class GalleryResult:
     # Nothing was downloaded and nothing is on disk: the post has no files at
     # all (an announcement, a text-only update). Its text is the whole download.
     text_only: bool = False
+    # The site answered "429 Too Many Requests" (pawchive does this to a burst):
+    # the link is fine, the IP is not welcome right now, so it waits.
+    rate_limited: bool = False
 
 
 def _now() -> str:
@@ -655,6 +658,14 @@ class Worker:
             engine = gallery.engine
             page_ids = gallery.page_ids
             gdl_handled = gallery.handled
+            if gallery.rate_limited:
+                self._lane(
+                    "[gallery-dl] the site answered 429 Too Many Requests - this "
+                    "link and the rest of the host wait 15 minutes"
+                )
+                return self._finish(
+                    f"DEFER|{int(time.time()) + 900}|{quota_host(dl)}", result
+                )
             if gallery.auth:
                 return self._finish(f"AUTH|{gallery.auth}", result)
             if gallery.preview:
@@ -981,6 +992,11 @@ class Worker:
         n_file_err = len(re.findall(r"\[download\]\[error\]", out))
         n_404 = len(re.findall(r"404 Not Found", out))
         throttled = bool(re.search(r"(?i)(too many requests|rate limit|too many attempts)", out))
+        if throttled and not dry:
+            # A 429 is about the IP, not the link: retrying the same file now
+            # only deepens the block, and the rest of the host would get the
+            # same answer. The link waits and so does the host.
+            result.rate_limited = True
         dead_only = bool(
             playlist and n_file_err and not page_err and n_404 >= n_file_err and not throttled
         )

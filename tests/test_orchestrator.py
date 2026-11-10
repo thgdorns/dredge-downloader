@@ -367,6 +367,25 @@ def test_a_non_serial_host_keeps_the_queue_order():
     assert index == 0
 
 
+def test_a_link_waiting_for_off_peak_is_not_dispatched():
+    urls = [
+        "https://exhentai.org/g/1/aaaaaaaaaa/#?page=3",
+        "https://other.example/c",
+    ]
+    pending = [0, 1]
+    until = time.time() + 600
+    deferred = {urls[0]: until}
+    index = _take_next(pending, urls, {}, serial_knowledge(), None, deferred)
+    assert index == 1
+    assert pending == [0]
+
+    # once the window closed, the same line is fair game again
+    deferred[urls[0]] = time.time() - 1
+    pending = [0, 1]
+    index = _take_next(pending, urls, {}, serial_knowledge(), None, deferred)
+    assert index == 0
+
+
 class FakeWorker:
     """Stand-in for the real worker: one verdict, one row, no engines."""
 

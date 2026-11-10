@@ -1,5 +1,6 @@
-﻿import json
+import json
 import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import dredge.worker as worker_module
@@ -7,7 +8,7 @@ from dredge.config import Paths, Settings
 from dredge.engines import Engines
 from dredge.sites import MirrorTable, SiteRule, parse_rule
 from dredge.urls import Knowledge
-from dredge.worker import Worker
+from dredge.worker import Worker, gallery_key, gp_peak_until, peak_ends
 
 
 def knowledge(rule: SiteRule | None = None) -> Knowledge:
@@ -1554,3 +1555,176 @@ def test_gdown_without_a_cookie_file_asks_for_none(tmp_path, monkeypatch):
     assert "--no-cookies" in calls[0]
 
 
+# -- e-hentai: quality switch and peak hours --------------------------------
+
+
+def test_peak_window_is_1400_to_2000_utc_on_weekdays():
+    tuesday = datetime(2026, 11, 10, tzinfo=UTC)
+
+    assert tuesday.weekday() == 1
+    assert peak_ends(tuesday.replace(hour=13, minute=59)) is None
+    assert peak_ends(tuesday.replace(hour=14)) == tuesday.replace(hour=20)
+    assert peak_ends(tuesday.replace(hour=19, minute=59)) == tuesday.replace(hour=20)
+    assert peak_ends(tuesday.replace(hour=20)) is None
+
+
+def test_peak_window_starts_at_0500_utc_on_sunday():
+    sunday = datetime(2026, 11, 15, tzinfo=UTC)
+
+    assert sunday.weekday() == 6
+    assert peak_ends(sunday.replace(hour=4, minute=59)) is None
+    assert peak_ends(sunday.replace(hour=5)) == sunday.replace(hour=20)
+
+
+def test_only_the_three_to_twelve_month_window_waits_for_off_peak():
+    now = datetime(2026, 11, 10, 15, tzinfo=UTC)       # a Tuesday, inside peak
+    end = now.replace(hour=20)
+
+    assert gp_peak_until(now - timedelta(days=180), now) == end
+    assert gp_peak_until(now - timedelta(days=30), now) is None    # always free
+    assert gp_peak_until(now - timedelta(days=400), now) is None   # always paid
+    assert gp_peak_until(None, now) is None
+    assert gp_peak_until(now - timedelta(days=180), now.replace(hour=10)) is None
+
+
+def test_gallery_key_reads_gallery_links_only():
+    assert gallery_key(
+        "https://exhentai.org/g/3342879/0a285f5372/#?page=3"
+    ) == ("3342879", "0a285f5372")
+    assert gallery_key(
+        "https://e-hentai.org/g/3342879/0a285f5372/"
+    ) == ("3342879", "0a285f5372")
+    assert gallery_key("https://e-hentai.org/s/7265af9aec/3342879-1") is None
+
+
+def test_low_quality_asks_gallery_dl_for_the_resized_copy(tmp_path, monkeypatch):
+    rule = parse_rule("exhentai.org engine=gdl also=e-hentai.org")
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False,
+        exhentai_quality="low", save_gp_peak="off",
+    )
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        dest = Path(args[args.index("-d") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "001.jpg").write_bytes(b"x" * 4096)
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    worker.download(
+        "https://exhentai.org/g/3342879/0a285f5372/",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert "original=false" in calls[0]
+    assert "original=true" not in calls[0]
+
+
+def test_high_quality_pins_the_original_and_stop(tmp_path, monkeypatch):
+    rule = parse_rule("exhentai.org engine=gdl also=e-hentai.org")
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False,
+        exhentai_quality="high", save_gp_peak="off",
+    )
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        dest = Path(args[args.index("-d") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "001.jpg").write_bytes(b"x" * 4096)
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    worker.download(
+        "https://e-hentai.org/g/3342879/0a285f5372/",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert "original=true" in calls[0]
+    assert "gp=stop" in calls[0]
+    assert "original=false" not in calls[0]
+
+
+def test_a_peak_gallery_waits_instead_of_paying_gp(tmp_path, monkeypatch):
+    rule = parse_rule("exhentai.org engine=gdl serial=2 also=e-hentai.org")
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False,
+        exhentai_quality="high", save_gp_peak="on",
+    )
+    calls: list[list[str]] = []
+    now = datetime(2026, 11, 10, 15, tzinfo=UTC)
+    end = now.replace(hour=20)
+
+    monkeypatch.setattr(worker_module, "gallery_posted",
+                        lambda *args, **kwargs: now - timedelta(days=180))
+    monkeypatch.setattr(worker_module, "peak_ends", lambda moment: end)
+    monkeypatch.setattr(worker_module, "datetime", type("Clock", (), {
+        "now": staticmethod(lambda tz=None: now),
+    }))
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    verdict = worker.download(
+        "https://exhentai.org/g/3342879/0a285f5372/#?page=3",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == f"DEFER|{int(end.timestamp())}"
+    assert calls == []
+    assert not (tmp_path / "dest").exists()
+
+
+def test_a_low_quality_link_is_never_deferred(tmp_path, monkeypatch):
+    """No original is requested, so there is no GP to save; run it now."""
+    rule = parse_rule("exhentai.org engine=gdl also=e-hentai.org")
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False,
+        exhentai_quality="low", save_gp_peak="on",
+    )
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        dest = Path(args[args.index("-d") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "001.jpg").write_bytes(b"x" * 4096)
+        return 0, ""
+
+    now = datetime(2026, 11, 10, 15, tzinfo=UTC)
+    monkeypatch.setattr(worker_module, "gallery_posted",
+                        lambda *args, **kwargs: now - timedelta(days=180))
+    monkeypatch.setattr(worker_module, "run", fake)
+
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    verdict = worker.download(
+        "https://exhentai.org/g/3342879/0a285f5372/",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict.startswith("OK|")
+    assert calls

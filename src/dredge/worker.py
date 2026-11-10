@@ -14,6 +14,7 @@ the post text was saved and the link is parked), ``FAILED``, ``OFFLINE``.
 from __future__ import annotations
 
 import html as html_lib
+import http.cookiejar
 import json
 import os
 import re
@@ -21,9 +22,11 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .archive import format_row
@@ -157,6 +160,120 @@ def page_from_fragment(url: str) -> str | None:
         return None
     match = re.search(r"[?&]page=([0-9][0-9,-]*)", fragment)
     return match.group(1) if match else None
+
+
+# e-hentai charges GP for an original image unless the account is a donator, the
+# gallery is newer than 3 months, or it is newer than 12 months and the request
+# falls outside "peak hours" (EHWiki, Downloading). Peak is 14:00-20:00 UTC
+# Monday to Saturday and 05:00-20:00 UTC on Sunday, so a gallery in the three to
+# twelve month window is free a few hours later: waiting beats paying.
+_GP_YOUNG_DAYS = 90
+_GP_OLD_DAYS = 365
+_GALLERY_KEY = re.compile(r"/(?:g|mpv)/(\d+)/([0-9a-f]{10})", re.IGNORECASE)
+_POSTED = re.compile(r'Posted:</td><td class="gdt2">([^<]+)<')
+
+
+def gallery_key(url: str) -> tuple[str, str] | None:
+    """The gallery id and token of a ``/g/`` link, if the URL is one."""
+    match = _GALLERY_KEY.search(url.partition("#")[0])
+    return (match.group(1), match.group(2)) if match else None
+
+
+def peak_ends(now: datetime) -> datetime | None:
+    """When the GP peak window holding ``now`` ends; ``None`` outside one."""
+    starts, ends = (5, 20) if now.weekday() == 6 else (14, 20)
+    if starts <= now.hour < ends:
+        return now.replace(hour=ends, minute=0, second=0, microsecond=0)
+    return None
+
+
+def gp_peak_until(posted: datetime | None, now: datetime) -> datetime | None:
+    """When a gallery's original stops costing GP, or ``None`` to run now.
+
+    Only the three to twelve month window gains anything from waiting: younger
+    galleries are free at any hour, and older ones cost GP whatever the clock
+    says, so the link may as well run and pay.
+    """
+    if posted is None:
+        return None
+    end = peak_ends(now)
+    if end is None:
+        return None
+    age = now - posted
+    if not (timedelta(days=_GP_YOUNG_DAYS) < age <= timedelta(days=_GP_OLD_DAYS)):
+        return None
+    return end
+
+
+def gallery_posted(url: str, cookies: Path | None, timeout: float = 15.0) -> datetime | None:
+    """The gallery page's ``Posted:`` time, read from the host the link names.
+
+    One page, no images and no GP: the same request a browser makes when the
+    gallery is opened. exhentai-only galleries need the login cookies, so the
+    jar is handed to the opener; a failure only means "assume it is free now".
+    """
+    key = gallery_key(url)
+    if key is None:
+        return None
+    gid, token = key
+    jar = http.cookiejar.MozillaCookieJar(str(cookies) if cookies else None)
+    if cookies:
+        try:
+            jar.load(ignore_discard=True, ignore_expires=True)
+        except (OSError, http.cookiejar.LoadError):
+            pass
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    request = urllib.request.Request(
+        f"https://{urllib.parse.urlsplit(url).hostname}/g/{gid}/{token}/",
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            page = response.read().decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - a probe must never break the download
+        return None
+    match = _POSTED.search(page)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1).strip(), "%Y-%m-%d %H:%M").replace(
+            tzinfo=UTC
+        )
+    except ValueError:
+        return None
+
+
+def _off(value: str) -> bool:
+    """Whether a ``dredge.conf`` switch is off (the same spellings as elsewhere)."""
+    return value.strip().lower() in ("off", "no", "false", "0", "")
+
+
+def _high_quality(value: str) -> bool:
+    """Whether ``exhentai_quality`` asks for originals rather than resizes."""
+    return value.strip().lower() in (
+        "high", "original", "orig", "full", "on", "yes", "true", "1",
+    )
+
+
+def _read_dates(path: Path) -> dict[str, str]:
+    """The gallery-id-to-posting-time cache; a broken file is simply empty."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(key): str(value) for key, value in data.items()}
+
+
+def _write_dates(path: Path, dates: dict[str, str]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(dates, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+        )
+    except OSError:
+        pass
 
 
 @dataclass(frozen=True)
@@ -323,6 +440,7 @@ class Worker:
         self._gone = False
         self._invalid = False
         self._extractor = ""
+        self._dates: dict[str, str] | None = None
 
     # -- logging ---------------------------------------------------------
     def _engine_run(self, args, **kwargs):
@@ -416,6 +534,18 @@ class Worker:
                 self._lane(f"[mirror] {url_host(resolved)} -> {url_host(dl)}")
             else:
                 self._lane(f"[url] tracking stripped: {dl}")
+
+        wait = self._gp_peak_wait(dl)
+        if wait:
+            # Three to twelve months old, and the clock is inside a peak window:
+            # the original costs GP now and nothing a few hours later. Keep the
+            # link queued for the free window instead of paying for it.
+            self._lane(
+                "[gallery-dl] this gallery's original costs GP until peak hours "
+                f"end ({time.strftime('%H:%M', time.localtime(wait))}) - the "
+                "link stays queued"
+            )
+            return self._finish(f"DEFER|{int(wait)}", result)
         final_dest.mkdir(parents=True, exist_ok=True)
         # Published so the pass can link the lane line at the folder this URL
         # writes into: the same folder the worker just resolved, file-host
@@ -693,6 +823,53 @@ class Worker:
                 pass
         return verdict
 
+    def _gp_peak_wait(self, url: str) -> float:
+        """Epoch a gallery's original stops costing GP, or ``0`` to run now."""
+        if self.settings.dry_run:
+            return 0.0
+        if _off(self.settings.save_gp_peak):
+            return 0.0
+        if not _high_quality(self.settings.exhentai_quality):
+            return 0.0             # the resized copy never costs GP
+        if quota_host(url) != "exhentai.org":
+            return 0.0             # no other host charges by the clock
+        if gallery_key(url) is None:
+            return 0.0             # an image page names no gallery to look up
+        until = gp_peak_until(self._gallery_date(url), datetime.now(UTC))
+        return until.timestamp() if until else 0.0
+
+    def _gallery_date(self, url: str) -> datetime | None:
+        """The gallery's posting time, cached per gallery id."""
+        key = gallery_key(url)
+        if key is None:
+            return None
+        gid = key[0]
+        path = self.paths.state / "gallery-dates.json"
+        if self._dates is None:
+            self._dates = _read_dates(path)
+        stamp = self._dates.get(gid)
+        if stamp:
+            try:
+                return datetime.fromisoformat(stamp)
+            except ValueError:
+                self._dates.pop(gid, None)
+        posted = gallery_posted(url, self.paths.cookies)
+        if posted is not None:
+            self._dates[gid] = posted.isoformat()
+            _write_dates(path, self._dates)
+        return posted
+
+    def _exhentai_quality(self) -> list[str]:
+        """The original-or-resized choice for e-hentai, from ``dredge.conf``.
+
+        Passed as ``-o`` so it beats ``gallery-dl.conf``: the shipped default is
+        the 1280px copy, and ``high`` pins ``gp = "stop"`` so a refusal fails the
+        link instead of quietly saving the smaller file.
+        """
+        if _high_quality(self.settings.exhentai_quality):
+            return ["-o", "original=true", "-o", "gp=stop"]
+        return ["-o", "original=false"]
+
     def _generic_sites(self) -> tuple[str, ...]:
         from .destinations import load_domains
 
@@ -929,6 +1106,8 @@ class Worker:
         args = ["--config-ignore", "-c", str(self.paths.gallery_conf)]
         if self.paths.gallery_runtime.exists():
             args += ["-c", str(self.paths.gallery_runtime)]
+        if quota_host(dl) == "exhentai.org":
+            args += self._exhentai_quality()
         args += ["-D" if flat else "-d", str(dest)]
         if rule and rule.gdl:
             for option in rule.gdl:

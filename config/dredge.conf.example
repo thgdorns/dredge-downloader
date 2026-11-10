@@ -62,3 +62,19 @@ idle_seconds = 3
 progress_every_seconds = 15
 fold_batch_rows = 25
 fold_batch_seconds = 60
+
+# --- e-hentai / ex-hentai ---------------------------------------------------
+# e-hentai charges GP (or the Full Image Quota it buys) for an original image
+# unless the account is a donator, the gallery is newer than 3 months, or it is
+# newer than 12 months and the request is outside peak hours (14:00-20:00 UTC
+# Monday-Saturday, 05:00-20:00 UTC on Sunday).
+#
+# low  = take the 1280px resized copy, which never costs anything (default)
+# high = ask for the original; if the site refuses for lack of GP the link fails
+#        and is retried later instead of being saved in the smaller size
+exhentai_quality = low
+
+# With this on, a gallery three to twelve months old is not fetched during peak
+# hours: its link stays in queue.txt and is picked up when the window closes,
+# because the same original is free a few hours later.
+save_gp_peak = off

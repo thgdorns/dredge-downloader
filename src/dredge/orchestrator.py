@@ -273,6 +273,9 @@ def run_pass(
     full_dests: set[str] = set()
     auth_tried: set[str] = set()
     quota_until: dict[str, float] = {}
+    # Queue lines waiting for e-hentai's off-peak window (see DEFER below), keyed
+    # by the whole line so a page fragment is part of the identity.
+    deferred: dict[str, float] = {}
     # The lane-start check below only runs when a link is dispatched. A pass
     # whose links were all dispatched while the disk had room fills it and then
     # sits with nothing pending, so the check never fires again: the pass hangs
@@ -321,6 +324,18 @@ def run_pass(
                         f"{name}: quota window over - trying its links again.",
                         "green",
                     ))
+            if deferred:
+                now_defer = time.time()
+                expired = [ln for ln, until in deferred.items() if until <= now_defer]
+                if expired:
+                    for line in expired:
+                        del deferred[line]
+                    out(_line(
+                        stamp,
+                        "e-hentai: peak hours are over - its waiting links are "
+                        "free to download.",
+                        "green",
+                    ))
             if not settings.dry_run and dest_roots:
                 now_space = time.monotonic()
                 if now_space - space_at >= SPACE_RECHECK_SECONDS:
@@ -350,7 +365,9 @@ def run_pass(
             while len(active) < runtime.max_downloads and pending:
                 if paths.paused.exists():
                     break       # let running lanes finish, start nothing new
-                index = _take_next(pending, ordered, active, knowledge, quota_until)
+                index = _take_next(
+                    pending, ordered, active, knowledge, quota_until, deferred
+                )
                 if index < 0:
                     break
                 line = ordered[index]
@@ -421,11 +438,16 @@ def run_pass(
                 if board:
                     board.set_url(slot, index + 1, len(ordered), url)
 
-            if pending and not active and len(pending) == queued_before and quota_until:
-                # Everything left belongs to a host parked for its quota window:
-                # idle until the earliest one expires instead of re-dispatching
-                # twice a second for the whole window.
-                left = min(quota_until.values()) - time.time()
+            waiting = [
+                until
+                for until in (*quota_until.values(), *deferred.values())
+                if until > time.time()
+            ]
+            if pending and not active and len(pending) == queued_before and waiting:
+                # Everything left belongs to a host parked for its quota window,
+                # or to a gallery waiting out peak hours: idle until the earliest
+                # one expires instead of re-dispatching twice a second.
+                left = min(waiting) - time.time()
                 _sleep(max(1.0, min(30.0, left)), runtime, knowledge, board)
 
             _sleep(0.5, runtime, knowledge, board)
@@ -600,6 +622,25 @@ def run_pass(
                         records.append_lines(paths.fail, [record_line])
                     stats.failed += 1
                     _mark_failed(runtime, knowledge, lane.url)
+                elif verdict.startswith("DEFER|"):
+                    # e-hentai: the original costs GP only because the clock is
+                    # inside a peak window. The link is not a failure, so it
+                    # stays in queue.txt and is retried when the window closes.
+                    try:
+                        until = float(verdict[6:])
+                    except ValueError:
+                        until = time.time() + 3600
+                    url = split_line(record_line)[0]
+                    queued_canon.update(knowledge.keys(url))
+                    if not records_frozen:
+                        remaining.append(record_line)
+                        if not settings.dry_run:
+                            _save_queue(paths, remaining, ordered)
+                    deferred[record_line] = max(
+                        deferred.get(record_line, 0.0), until
+                    )
+                    pending.append(lane.index - 1)   # lane.index is 1-based
+                    continue
                 elif verdict.startswith("QUOTA|"):
                     # The quota is per IP, so one answer applies to every link on
                     # the host. Park them for the window instead of failing each.
@@ -1093,6 +1134,7 @@ def _take_next(
     active: dict[int, Lane],
     knowledge: Knowledge,
     blocked: dict[str, float] | None = None,
+    deferred: dict[str, float] | None = None,
 ) -> int:
     # Lanes already running on a capped host ("serial", "serial=N"). Two hosts
     # that share one account quota ("e-hentai.org" / "exhentai.org") count as
@@ -1104,13 +1146,16 @@ def _take_next(
             running[name] = running.get(name, 0) + 1
     now = time.time()
     for pos, index in enumerate(pending):
-        url = split_line(urls[index])[0]
+        line = urls[index]
+        url = split_line(line)[0]
         name = quota_host(url)
         cap = _lane_cap(url, knowledge)
         if cap and running.get(name, 0) >= cap:
             continue
         if blocked and blocked.get(name, 0.0) > now:
             continue        # its quota window is still open
+        if deferred and deferred.get(line, 0.0) > now:
+            continue        # its GP-free window has not opened yet
         pending.pop(pos)
         return index
     return -1

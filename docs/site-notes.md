@@ -74,7 +74,26 @@ engines see it).
   `gp` defaults to `resized`: with no GP left the extractor quietly serves the
   1280px webp and says nothing. `stop` aborts instead, `wait` prompts for ENTER
   (fatal in a headless pass), and `limits = null` keeps the quota from stopping
-  the run.
+  the run. `exhentai_quality` in `dredge.conf` decides which way Dredge runs:
+  `low` (the shipped default) passes `-o original=false` and takes the 1280px
+  copy, `high` passes `-o original=true -o gp=stop` so a refusal fails the link
+  instead of saving the smaller file. The `-o` wins over `gallery-dl.conf`.
+- **`save_gp_peak` waits out the clock instead of paying.** With it on, a gallery
+  three to twelve months old is not dispatched during peak hours: the worker
+  returns `DEFER|<epoch>`, the pass leaves the line in `queue.txt` and parks just
+  that line (not the whole host) until the window closes, then retries it. The
+  age comes from the gallery page's `Posted:` time, cached per gallery id in
+  `data\state\gallery-dates.json`; an unreadable page simply downloads now.
+- **MPV is e-hentai's Multi-Page Viewer, not the video player.** `/mpv/<gid>/<token>/`
+  hands gallery-dl every image through `api.php` (`imagedispatch`), one call per
+  page with up to three preloaded, so a large gallery costs a handful of requests
+  instead of one page fetch per image - which is also what keeps the IP ban away.
+  It applies to `/g/` links only, and only when the gallery page offers the viewer
+  (`mpv` option, default on): a `/s/` link always walks image pages, and a gallery
+  without the viewer falls back to the same walk by itself (the API answers
+  `eeenope`). MPV is also the one place gallery-dl can fall back to the 1280px
+  copy silently: `_parse_mpv_info` failure logs `Failed to extract original file
+  metadata` and carries on with the resized URL.
 - **One database, two frontends - and ex-hentai is the superset.** The gallery id
   and token are the same on both hosts (`/g/3342879/0a285f5372/` answers on
   `e-hentai.org` and `exhentai.org`, down to the same `/s/<hash>/<gid>-<n>` image

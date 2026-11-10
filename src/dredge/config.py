@@ -301,6 +301,15 @@ class Settings:
     # skip.txt either way; this also saves the post text as a .description in
     # the folder the media would have gone to (a preference, not a default).
     preview_description: str = "off"
+    # e-hentai charges GP for an original image unless the account is a donator
+    # or the gallery is young, so the shipped default takes the 1280px resized
+    # copy and never spends anything. "high" asks for the original and lets the
+    # link fail rather than fall back (``gp = "stop"`` in gallery-dl.conf).
+    exhentai_quality: str = "low"
+    # A gallery three to twelve months old is free outside peak hours (EHWiki:
+    # 14:00-20:00 UTC Monday-Saturday, 05:00-20:00 UTC on Sunday). With this on,
+    # such a link waits for the free window instead of paying GP for it.
+    save_gp_peak: str = "off"
     # After a host answers "out of quota" (MEGA's 509/EBLOCKED are per IP), the
     # rest of its links wait this many minutes instead of failing one by one.
     quota_block_minutes: int = 60
@@ -379,6 +388,7 @@ def _read_conf(path: Path) -> tuple[dict[str, object], dict[str, dict[str, str]]
         "idle_seconds": int, "progress_every_seconds": int,
         "stall_seconds": int, "warn_page_listing": str,
         "quota_block_minutes": int, "preview_description": str,
+        "exhentai_quality": str, "save_gp_peak": str,
         "fold_batch_rows": int, "fold_batch_seconds": int,
     }
     out: dict[str, object] = {}

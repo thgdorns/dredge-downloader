@@ -75,9 +75,22 @@ engines see it).
   1280px webp and says nothing. `stop` aborts instead, `wait` prompts for ENTER
   (fatal in a headless pass), and `limits = null` keeps the quota from stopping
   the run.
-- **e-hentai serves the same original free.** A page whose exhentai original cost
-  34 GP answered the identical 3.2 MB jpg from `e-hentai.org` at no cost, so the
-  queue prefers the e-hentai shape when a link exists in both.
+- **One database, two frontends - and ex-hentai is the superset.** The gallery id
+  and token are the same on both hosts (`/g/3342879/0a285f5372/` answers on
+  `e-hentai.org` and `exhentai.org`, down to the same `/s/<hash>/<gid>-<n>` image
+  page). ex-hentai carries the same galleries **plus** the content e-hentai does
+  not allow, so a gallery can exist only there: an all-time gallery (`596447`,
+  2013) answers 404 on e-hentai and 200 on ex-hentai. Neither host is a mirror of
+  the other worth rewriting to - the queued host is kept.
+- **An original is free or paid by age, hour and account - not by host.** EHWiki
+  (Downloading): a manual original costs GP **unless** the account is a donator,
+  the gallery is newer than 3 months, or it is newer than 12 months and it is
+  not peak hours (peak is 14:00-20:00 UTC Monday-Saturday, 05:00-20:00 UTC on
+  Sundays). The charge comes out of the Full Image Quota (20 FIQ per MB, 1,000 GP
+  buying 1,000 FIQ), and both hosts draw on the same account, so the same gallery
+  costs the same on either. The 3.2 MB original that downloaded free overnight
+  belonged to a gallery a few days old - inside the three-month window, where
+  nothing is charged on either host.
 - **A GP failure parks both hosts.** `Not enough GP` and `Falling back to
   non-original downloads` set the same host-quota flag MEGA uses: the link goes
   to `fail.txt`, the pass skips the host for `quota_block_minutes` (60) instead

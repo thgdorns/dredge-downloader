@@ -1856,11 +1856,11 @@ def test_a_429_waits_instead_of_failing_the_whole_host(tmp_path, monkeypatch):
     rule = parse_rule("pawchive.pw engine=gdl")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
-    text = "\n".join([
-        ("[downloader.http][warning] '429 Too Many Requests' for "
-         "'https://file.pawchive.pw/data/x.jpg'"),
-        "[download][error] Failed to download post_01.jpg",
-    ])
+    text = (
+        "[downloader.http][warning] '429 Too Many Requests' for "
+        "'https://file.pawchive.pw/data/x.jpg'\n"
+        "[download][error] Failed to download post_01.jpg"
+    )
 
     def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
         if sink:

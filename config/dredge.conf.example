@@ -26,7 +26,7 @@ destination_default = default
 # Only destinations on the default destination's drive are moved to a fallback
 # drive when it is missing or has less than dest_fallback_below_gb GB free; only
 # the drive letter changes, so the trees stay mergeable.
-dest_fallback = D:,G:
+dest_fallback = D:,G:,C:
 dest_fallback_below_gb = 20
 
 # Legacy keys, still read when there are no [dest:...] sections:

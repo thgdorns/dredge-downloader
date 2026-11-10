@@ -1034,8 +1034,12 @@ class Worker:
         metadata_only = bool(
             made and dl_rule and dl_rule.description and not playlist and not dry
         )
-        content = bool(
-            result.page_ids or media or existing or (made and not metadata_only)
+        # A skipped file is only content when the file is really there (existing).
+        # gallery-dl creates the target folder before deciding to skip, and a new
+        # empty folder used to make `made` true - which turned "archive says
+        # downloaded, nothing on disk" into a success.
+        content = bool(result.page_ids or media or existing) or (
+            made and not metadata_only and not skipped
         )
         stale = bool(
             exit_ok and skipped and not content and not playlist and not ignore_archive

@@ -1793,7 +1793,10 @@ def test_an_archive_skip_with_nothing_on_disk_is_fetched_again(tmp_path, monkeyp
                     manifest.parent.mkdir(parents=True, exist_ok=True)
                     manifest.write_text(str(target), encoding="utf-8")
                 return 0, ""
-            # first pass: the archive says downloaded, and the file is not there
+            # first pass: the archive says downloaded, and the file is not there.
+            # gallery-dl still creates the target folder before skipping, which
+            # used to look like "something was produced".
+            folder.mkdir(parents=True, exist_ok=True)
             text = f"# {folder / 'photo.jpg'}\n"
             sink = kwargs.get("sink")
             if sink:

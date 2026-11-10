@@ -57,6 +57,66 @@ engines see it).
 - Creator pages expand into per-post URLs and are crawled one at a time
   (`serial`), because the mirror rate-limits parallel crawls.
 
+## e-hentai / ex-hentai - e-hentai.org / exhentai.org
+
+- **Two URL shapes, same originals.** `/g/<gid>/<token>/` is a gallery;
+  `/s/<hash>/<gid>-<page>` is one page, which gallery-dl expands **from that page
+  to the end of the gallery**, the linked page being item 1 of that expansion
+  (a `--range 1` fetch on a `/s/…-3` link saved page 3 only). Quality comes from
+  `original` (default on) and `gp`, never from the URL shape.
+- **`--range` is positional, so a page fragment belongs on a gallery URL.** The
+  page number of a `/s/` link is the `-<page>` suffix after the gid
+  (`…/4282853-120` is page 120), but item 1 of its expansion is page 120, not item
+  120. On `/g/4282853/<token>/#?page=120` the fragment is the real page and passes
+  `--range 120`. A list works too - `#?page=12,34-36` becomes
+  `--range 12,34-36`, so twenty queued pages of one gallery cost one parse.
+- **`gp = "stop"` is the difference between the original and a silent downgrade.**
+  `gp` defaults to `resized`: with no GP left the extractor quietly serves the
+  1280px webp and says nothing. `stop` aborts instead, `wait` prompts for ENTER
+  (fatal in a headless pass), and `limits = null` keeps the quota from stopping
+  the run.
+- **e-hentai serves the same original free.** A page whose exhentai original cost
+  34 GP answered the identical 3.2 MB jpg from `e-hentai.org` at no cost, so the
+  queue prefers the e-hentai shape when a link exists in both.
+- **A GP failure parks both hosts.** `Not enough GP` and `Falling back to
+  non-original downloads` set the same host-quota flag MEGA uses: the link goes
+  to `fail.txt`, the pass skips the host for `quota_block_minutes` (60) instead
+  of failing the rest one by one. `quota_host()` folds `e-hentai.org` into
+  `exhentai.org` because both spend one account's GP.
+- **Originals need the login cookies.** A cookie file holding only exhentai's
+  anonymous ones (`sl`, `sk`, `yay`, `event`) makes gallery-dl log
+  `No username or cookies given; using e-hentai.org` and fall back to the 1280px
+  webp; `ipb_member_id` + `ipb_pass_hash` are what unlock the original.
+- **Rate limiting is an IP ban, and one ban poisons the whole pass.** The notice
+  `This IP address has been temporarily banned due to an excessive request rate`
+  is served to anyone on e-hentai (which is what `site_banned()` probes), while
+  exhentai 302-loops anonymously. Before `engine=gdl` the failure cascaded into
+  yt-dlp's generic extractor, which saved the notice as a ~230-byte
+  `.unknown_video` per page. Lanes: `serial=2`, because EHWiki publishes no
+  number, only that an IP is banned for downloading "too many images
+  simultaneously" or opening "a huge amount of connections"; gallery-dl already
+  spaces its requests 2-4 s.
+- **Layout lives in `gallery-dl.conf`, not in `sites.txt`** (`gdl=` splits on
+  commas and would shred the list):
+
+  ```json
+  "exhentai": {
+    "directory": ["{tags_artist[0]|uploader|category}", "{title[:247]}"],
+    "filename": "{filename}.{extension}",
+    "gp": "stop"
+  }
+  ```
+
+  `{filename}` is the page's own name (`Minase_Iori_02`), so no gid, page number
+  or image token reaches the filename. `{tags_artist[0]}` covers the author, with
+  the uploader as fallback when the gallery has no artist tag.
+- **The title is stored with whatever spacing the site has** - one gallery
+  arrived as `Minase Iori  [ Dans AI Art ] [AI Generated]`, two spaces before the
+  bracket.
+- **Archive rows are `exhentai<gid>_<page>`** in `data\state\gallery-dl.sqlite3`.
+  They block a re-fetch of the same page, so replacing a downloaded 1280px webp
+  with the original needs those rows deleted first.
+
 ## iwara.tv
 
 - **Pinned to yt-dlp** (`engine=yt-dlp`). gallery-dl's iwara extractor exists but

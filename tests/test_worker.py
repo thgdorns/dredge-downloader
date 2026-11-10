@@ -1000,9 +1000,10 @@ def test_gallery_dl_skip_lines_with_files_on_disk_are_a_success(tmp_path, monkey
     assert 'clip.mp4' in row
 
 
-def test_gallery_dl_archived_file_missing_here_is_recorded_not_fetched(
+def test_gallery_dl_archived_file_missing_here_is_fetched_again(
     tmp_path, monkeypatch
 ):
+    """An archive row whose file is gone must not mark the post as downloaded."""
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
@@ -1024,11 +1025,11 @@ def test_gallery_dl_archived_file_missing_here_is_recorded_not_fetched(
         archive=tmp_path / "lane1.archive",
     )
 
-    assert verdict == "OK|gallery-dl"
-    assert not (tmp_path / "dest" / "clip.mp4").exists()
-    assert not any("--download-archive" in call for call in calls)
-    row = (tmp_path / "lane1.archive").read_text(encoding="utf-8").strip()
-    assert "example.com/post/1" in row
+    assert len(calls) == 2          # the second one with the archive switched off
+    assert "archive=null" in calls[1]
+    assert verdict == "FAILED"      # nothing was fetched, so nothing is recorded
+    record = tmp_path / "lane1.archive"
+    assert not record.exists() or not record.read_text(encoding="utf-8").strip()
 
 
 def test_a_mega_folder_uses_its_online_name(tmp_path, monkeypatch):
@@ -1728,3 +1729,123 @@ def test_a_low_quality_link_is_never_deferred(tmp_path, monkeypatch):
 
     assert verdict.startswith("OK|")
     assert calls
+
+
+# -- an empty post must not be recorded as a download -----------------------
+
+
+def test_a_post_with_no_files_is_parked_and_keeps_its_text(tmp_path, monkeypatch):
+    """--write-info-json alone must not turn an empty post into a success."""
+    rule = parse_rule("pawchive.pw engine=gdl description")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+
+    def fake(args, **kwargs):
+        if "--write-info-json" in args:
+            folder = Path(args[args.index("-d") + 1]) / "7pupu" / "168050383"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "info.json").write_text(
+                json.dumps({"id": "168050383", "title": "Monthly announcement",
+                            "content": "just text"}),
+                encoding="utf-8",
+            )
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    verdict = worker.download(
+        "https://pawchive.pw/patreon/user/26103371/post/168050383",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "EMPTY|gallery-dl"
+    kept = tmp_path / "dest" / "7pupu" / "168050383" / "168050383_Monthly announcement.description"
+    assert kept.is_file()
+    assert not (kept.parent / "info.json").exists()
+
+
+def test_an_archive_skip_with_nothing_on_disk_is_fetched_again(tmp_path, monkeypatch):
+    """The archive may claim a post whose files are gone; fetch it once more."""
+    rule = parse_rule("pawchive.pw engine=gdl")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        dest = Path(args[args.index("-d") + 1])
+        folder = dest / "37263429" / "170157088"
+        manifest = None
+        for index, arg in enumerate(args):
+            if (
+                arg == "--Print-to-file" and index + 2 < len(args)
+                and str(args[index + 1]).startswith("after:")
+            ):
+                manifest = Path(args[index + 2])
+            if "archive=null" in args:
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / "photo.jpg"
+                target.write_bytes(b"x" * 5000)
+                if manifest:
+                    manifest.parent.mkdir(parents=True, exist_ok=True)
+                    manifest.write_text(str(target), encoding="utf-8")
+                return 0, ""
+            # first pass: the archive says downloaded, and the file is not there
+            text = f"# {folder / 'photo.jpg'}\n"
+            sink = kwargs.get("sink")
+            if sink:
+                for line in text.splitlines():
+                    sink(line)
+            return 0, text
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    verdict = worker.download(
+        "https://pawchive.pw/patreon/user/37263429/post/170157088",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|gallery-dl"
+    assert len(calls) == 2
+    assert "archive=null" in calls[1]
+    assert "archive=null" not in calls[0]
+    assert (tmp_path / "dest" / "37263429" / "170157088" / "photo.jpg").is_file()
+
+
+def test_an_archive_skip_with_files_on_disk_stays_a_success(tmp_path, monkeypatch):
+    """Nothing to fix when the skipped files really are there."""
+    rule = parse_rule("pawchive.pw engine=gdl description")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+    kept = tmp_path / "dest" / "37263429" / "170157088" / "photo.jpg"
+    kept.parent.mkdir(parents=True)
+    kept.write_bytes(b"x" * 5000)
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        text = f"# {kept}\n"
+        sink = kwargs.get("sink")
+        if sink:
+            for line in text.splitlines():
+                sink(line)
+        return 0, text
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    verdict = worker.download(
+        "https://pawchive.pw/patreon/user/37263429/post/170157088",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|gallery-dl"
+    assert len(calls) == 1

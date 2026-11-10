@@ -52,6 +52,15 @@ engines see it).
 - **The archive key is the file, not the post**: `patreon_<user>_<post>_<n>`.
   Post-level rows come from `postid=`/`posturl=` splitting a crawl into one row
   per post, which is what makes a re-queue of a creator page add only new posts.
+- **An archive row whose file is gone is not a download.** gallery-dl prints
+  `# <path>` for every file it skips as already archived; when none of those
+  paths exists any more the record is stale, so the worker repeats the run once
+  with `-o archive=null` instead of writing an "archived as downloaded" row.
+- **A post with no files is parked, not recorded.** Some posts carry only text
+  (an announcement, a link drop); `--write-info-json` still writes a metadata
+  file, which used to look like a produced file and turned the post into
+  `OK|gallery-dl` with an empty row. It now answers `EMPTY|gallery-dl`, keeps the
+  `.description` and parks the link in skip.txt.
 - **kemono.cr answers 403** to a plain HTTP client (Cloudflare); gallery-dl with
   the exported cookies and its impersonation gets through.
 - Creator pages expand into per-post URLs and are crawled one at a time
@@ -70,6 +79,11 @@ engines see it).
   120. On `/g/4282853/<token>/#?page=120` the fragment is the real page and passes
   `--range 120`. A list works too - `#?page=12,34-36` becomes
   `--range 12,34-36`, so twenty queued pages of one gallery cost one parse.
+- **The page list is the link's identity.** `#?page=4` and `#?page=4,10` ask for
+  different pictures, so `urls.canon` keeps the whole selection (sorted, so
+  `10,4` and `4,10` are one link) and the row records what that selection
+  produced. It used to keep only the first number, so queueing `4,10` afterwards
+  looked like a duplicate of `4` and its new page merged into the `4` row.
 - **`gp = "stop"` is the difference between the original and a silent downgrade.**
   `gp` defaults to `resized`: with no GP left the extractor quietly serves the
   1280px webp and says nothing. `stop` aborts instead, `wait` prompts for ENTER

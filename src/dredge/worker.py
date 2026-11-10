@@ -8,7 +8,8 @@ or produced nothing. A host never picks an engine; the only skip is
 
 Verdicts: ``OK|<engine>``, ``OK|expanded`` (a flat listing staged its item URLs
 for the next pass), ``PREVIEW|<engine>`` (the archive has only thumbnails, so
-the post text was saved and the link is parked), ``FAILED``, ``OFFLINE``.
+the post text was saved and the link is parked), ``EMPTY|<engine>`` (the post has
+no files at all - only its text was kept), ``FAILED``, ``OFFLINE``.
 """
 
 from __future__ import annotations
@@ -292,6 +293,13 @@ class GalleryResult:
     auth: str = ""
     preview: bool = False
     pending: bool = False
+    # gallery-dl skipped every file with "# <path>" because its archive says the
+    # post is downloaded, yet none of those files exists any more: the record is
+    # stale and the run has to be repeated without the archive.
+    archive_stale: bool = False
+    # Nothing was downloaded and nothing is on disk: the post has no files at
+    # all (an announcement, a text-only update). Its text is the whole download.
+    text_only: bool = False
 
 
 def _now() -> str:
@@ -626,6 +634,24 @@ class Worker:
                 resolved, dl, final_dest, flat, folder, dl_rule, playlist,
                 files_manifest, sim, ignore, archive, sig0, dry, target_file,
             )
+            if gallery.archive_stale:
+                # gallery-dl skipped every file with "# <path>" because its
+                # archive says the post is downloaded, yet not one of those
+                # files is on disk: recording that would mark a lost download as
+                # done for good, so ask again with the archive switched off.
+                self._lane(
+                    "[gallery-dl] the archive says downloaded, but no file is on "
+                    "disk - asking again without it"
+                )
+                try:
+                    files_manifest.unlink()
+                except OSError:
+                    pass
+                gallery = self._gallery_tier(
+                    resolved, dl, final_dest, flat, folder, dl_rule, playlist,
+                    files_manifest, sim, ignore, archive, sig0, dry, target_file,
+                    ignore_archive=True,
+                )
             engine = gallery.engine
             page_ids = gallery.page_ids
             gdl_handled = gallery.handled
@@ -635,6 +661,8 @@ class Worker:
                 return self._finish("PREVIEW|gallery-dl", result)
             if gallery.pending:
                 return self._finish("PENDING|gallery-dl", result)
+            if gallery.text_only:
+                return self._finish("EMPTY|gallery-dl", result)
             if self._quota_host:
                 # Out of GP: the answer is about the account, not this link, so
                 # the pass parks the host instead of failing every gallery.
@@ -891,6 +919,7 @@ class Worker:
         sig: str,
         dry: bool,
         target_file: Path | None = None,
+        ignore_archive: bool = False,
     ) -> GalleryResult:
         """One gallery-dl attempt; used first or as the yt-dlp fallback."""
         result = GalleryResult()
@@ -899,6 +928,10 @@ class Worker:
             dl, final_dest, flat or bool(folder), dl_rule, playlist,
             files_manifest, sim, ignore, target_file,
         )
+        if ignore_archive:
+            # The archive claims this post but nothing is on disk: fetch it as if
+            # the post were new. Files that do exist are still skipped by name.
+            args = ["-o", "archive=null", *args]
         page = page_from_fragment(url)
         if page is None and dl_rule and dl_rule.page.isdigit():
             # The rule decides what a link without a page means (pixiv: page 1,
@@ -966,28 +999,45 @@ class Worker:
         result.page_ids = self._page_ids(result.pages_manifest) if playlist else []
         exit_ok = rc == 0 or dead_only
         existing = file_records(out, final_dest, files_manifest, include_skipped=True)
+        media = file_records(out, final_dest, files_manifest)
         made = produced(final_dest, sig, out, dry)
         skipped = bool(_SKIP_LINE.search(out))
-        if exit_ok and not gdl_err and (
-            result.page_ids or made or existing or skipped
-        ):
+        # "Something came out of this run that can be called a download": media
+        # written now, media already on disk, or a listing that staged its own
+        # URLs. A metadata file is not one - with the description rule on,
+        # --write-info-json would otherwise turn an empty post into a success
+        # with no files recorded (and the post marked downloaded for good).
+        metadata_only = bool(
+            made and dl_rule and dl_rule.description and not playlist and not dry
+        )
+        content = bool(
+            result.page_ids or media or existing or (made and not metadata_only)
+        )
+        stale = bool(
+            exit_ok and skipped and not content and not playlist and not ignore_archive
+        )
+        if exit_ok and not gdl_err and content:
             result.engine = "gallery-dl"
-            if not made and existing:
+            if not media and existing:
                 self._lane(
                     "[gallery-dl] files already on disk - recording them as downloaded"
                 )
-            elif not made and skipped:
+            elif not media and skipped:
                 self._lane(
                     "[gallery-dl] archived as downloaded - recording the post, "
                     "not fetching it again"
                 )
             if dl_rule and dl_rule.description and not playlist:
                 self._write_description(final_dest, dl)
+        elif stale:
+            result.archive_stale = True
         if not result.engine and playlist and not unsupported:
             result.handled = True
         if dl_rule and dl_rule.engine == "gdl":
             result.handled = True
 
+        if result.archive_stale:
+            return result
         if _PENDING_LINE.search(out) and not existing and not playlist:
             # "Incomplete/Missing file import ('pending')": the archive knows the
             # post's files but has not imported them, so every URL it lists
@@ -1016,6 +1066,24 @@ class Worker:
             if self._save_parked_text():
                 self._save_description(final_dest, dl, args)
             result.preview = True
+            result.handled = True
+        elif (
+            exit_ok and not gdl_err and not playlist and not existing
+            and not result.engine
+            and made and not _PENDING_LINE.search(out)
+            and not _PREVIEW_LINE.search(out)
+        ):
+            # The post has no files at all (an announcement, a text-only
+            # update): gallery-dl writes the metadata and exits 0, and the text
+            # is the whole download. Record nothing as a file and park the link
+            # instead of calling it a success with an empty file list.
+            self._lane(
+                "[gallery-dl] this post has no files - keeping its text and "
+                "parking the link"
+            )
+            if dl_rule and dl_rule.description and not self.settings.dry_run:
+                self._write_description(final_dest, dl)
+            result.text_only = True
             result.handled = True
         return result
 

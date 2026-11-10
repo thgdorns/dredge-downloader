@@ -182,3 +182,15 @@ def test_resolve_short_url_ignores_unlisted_hosts():
     assert resolve_short_url(
         "https://example.com/x", ("goo.gl",), opener=opener
     ) == "https://example.com/x"
+
+
+def test_a_page_selection_is_part_of_the_identity():
+    """Different pages of one gallery are different links, not duplicates."""
+    base = "https://e-hentai.org/g/4282853/054646411b/"
+
+    assert canon(base + "#?page=4") == "e-hentai.org/g/4282853/054646411b?page=4"
+    assert canon(base + "#?page=4") != canon(base + "#?page=4,10")
+    assert canon(base + "#?page=4,10") != canon(base + "#?page=10")
+    assert canon(base + "#?page=12,34-36") == "e-hentai.org/g/4282853/054646411b?page=12,34-36"
+    # the same pages in another order are the same link
+    assert canon(base + "#?page=10,4") == canon(base + "#?page=4,10")

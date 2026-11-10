@@ -666,12 +666,13 @@ def run_pass(
                         records.append_lines(paths.offline, [record_line])
                     stats.offline += 1
                     _mark_failed(runtime, knowledge, lane.url)
-                elif verdict.startswith(("PREVIEW|", "PRIVATE|", "PENDING|", "INVALID|")):
+                elif verdict.startswith(("PREVIEW|", "PRIVATE|", "PENDING|", "INVALID|", "EMPTY|")):
                     # Nothing can be fetched now: the archive kept only
                     # thumbnails (PREVIEW), the video is private (PRIVATE), the
                     # archive has not imported the files yet (PENDING - the post
-                    # text is saved with the link), or the link itself is
-                    # incomplete (INVALID). Park them in skip.txt: fail.txt is
+                    # text is saved with the link), the link itself is incomplete
+                    # (INVALID), or the post has no files at all and only its
+                    # text was kept (EMPTY). Park them in skip.txt: fail.txt is
                     # for errors a retry can still fix.
                     if not records_frozen:
                         records.append_lines(paths.skip, [record_line])

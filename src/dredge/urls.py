@@ -187,8 +187,10 @@ def canon(
     keep_fragment = bool(frag and keep_re.search(frag))
     # A viewer page in the fragment (#ppixiv?page=5) selects one image of a post,
     # so it is part of what the link means: pages of one post are separate
-    # downloads, not duplicates of each other.
-    page = None if keep_fragment else re.search(r"[?&]page=(\d+)", frag)
+    # downloads, not duplicates of each other. The same goes for e-hentai's
+    # #?page=4,10-12: the *selection* is the link, so two different selections
+    # must never collapse into one key (the second would look like a duplicate).
+    page = None if keep_fragment else re.search(r"[?&]page=([0-9][0-9,-]*)", frag)
 
     query = ""
     qi = u.find("?")
@@ -227,10 +229,21 @@ def canon(
 
     out = h + rest + query
     if page:
-        out += ("&" if query else "?") + f"page={page.group(1)}"
+        out += ("&" if query else "?") + "page=" + _page_selection(page.group(1))
     if keep_fragment:
         out += "#" + frag
     return out
+
+
+def _page_selection(text: str) -> str:
+    """One spelling for a page list, so ``10,4`` and ``4,10`` are one link."""
+    items = [item for item in text.split(",") if item]
+
+    def first(item: str) -> int:
+        head = item.split("-", 1)[0]
+        return int(head) if head.isdigit() else 0
+
+    return ",".join(dict.fromkeys(sorted(items, key=first)))
 
 
 @lru_cache(maxsize=512)

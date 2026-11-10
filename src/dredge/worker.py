@@ -158,6 +158,14 @@ def page_from_fragment(url: str) -> str | None:
     """
     fragment = url.partition("#")[2]
     if not fragment:
+        # An e-hentai image page carries its page in the path (.../s/<hash>/<gid>-106)
+        # and the extractor expands it from there to the end of the gallery, with the
+        # linked page as item 1 - so --range 1 is exactly that picture. Without this
+        # the whole tail came down (106-390 on one link).
+        if quota_host(url) == "exhentai.org" and re.search(
+            r"/s/[0-9a-f]{6,}/\d+-\d+", url, re.IGNORECASE
+        ):
+            return "1"
         return None
     match = re.search(r"[?&]page=([0-9][0-9,-]*)", fragment)
     return match.group(1) if match else None

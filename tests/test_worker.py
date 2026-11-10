@@ -1882,3 +1882,15 @@ def test_a_429_waits_instead_of_failing_the_whole_host(tmp_path, monkeypatch):
     assert verdict.startswith("DEFER|")
     assert host == "pawchive.pw"
     assert float(until) > 0
+
+
+def test_an_e_hentai_image_link_means_only_its_own_page():
+    """The extractor expands /s/<gid>-106 to the end of the gallery, page first."""
+    from dredge.worker import page_from_fragment
+
+    assert page_from_fragment("https://exhentai.org/s/0d7a67fffe/4298993-106") == "1"
+    assert page_from_fragment("https://e-hentai.org/s/0d7a67fffe/4298993-15") == "1"
+    # a gallery link keeps meaning "the whole gallery"
+    assert page_from_fragment("https://exhentai.org/g/4298993/0a285f5372/") is None
+    # another site's /s/ path is not an e-hentai page
+    assert page_from_fragment("https://example.com/s/abcdef/1-2") is None

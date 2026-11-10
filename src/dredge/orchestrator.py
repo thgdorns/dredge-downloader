@@ -429,7 +429,10 @@ def run_pass(
                     args=(worker, url, dest_root, target.layout == "flat" or bool(override),
                           dest_tpl,
                           not runtime.archive_check, lane_log, lane_result, lane_archive, slot),
-                    kwargs={"spec": spec},
+                    kwargs={
+                        "spec": spec,
+                        "retry_partial": _partial_retry(runtime, knowledge, url),
+                    },
                     daemon=True,
                 )
                 active[slot] = Lane(slot, url, thread, lane_result, lane_archive,
@@ -787,12 +790,13 @@ def _run_worker(
     slot: int,
     *,
     spec: str = "",
+    retry_partial: bool = False,
 ) -> None:
     try:
         worker.download(
             url, dest=dest, flat=flat, dest_tpl=dest_tpl, ignore_records=ignore,
             lane_log=lane_log, result=result, archive=archive, slot=slot,
-            queue_spec=spec,
+            queue_spec=spec, retry_partial=retry_partial,
         )
     except Exception as exc:  # noqa: BLE001 - one URL must never kill the pass
         try:
@@ -922,7 +926,7 @@ def _settle(
     url = split_line(line)[0]
     keys = knowledge.keys(url)
     queued.difference_update(keys)
-    if not verdict.startswith("OK|") or not rows:
+    if not verdict.startswith(("OK|", "PARTIAL|")) or not rows:
         return
     runtime.seen.update(keys)
     ident = knowledge.seen_id(url)
@@ -938,6 +942,17 @@ def _mark_failed(runtime: Runtime, knowledge: Knowledge, url: str) -> None:
     ident = knowledge.seen_id(keys[0])
     if ident:
         runtime.failed.add(ident)
+
+
+def _partial_retry(runtime: Runtime, knowledge: Knowledge, url: str) -> bool:
+    """A post that is both recorded (some files saved) and failed (fail.txt)."""
+    keys = knowledge.keys(url)
+    ident = knowledge.seen_id(keys[0]) if keys else ""
+
+    def known(bag: set[str]) -> bool:
+        return url in bag or any(key in bag for key in keys) or bool(ident and ident in bag)
+
+    return known(runtime.failed) and known(runtime.seen)
 
 
 def _mark_skip(runtime: Runtime, knowledge: Knowledge, url: str) -> None:
@@ -1101,7 +1116,8 @@ def _capture(
             reject("still in the queue")
             continue
         ident = knowledge.seen_id(keys[0])
-        if runtime.archive_check and (
+        partial = _partial_retry(runtime, knowledge, url)
+        if runtime.archive_check and not partial and (
             url in runtime.seen
             or any(key in runtime.seen for key in keys)
             or (ident and ident in runtime.seen)
@@ -1115,7 +1131,7 @@ def _capture(
         ):
             reject("in skip.txt")
             continue
-        if runtime.archive_check and not settings.retry_failed and (
+        if runtime.archive_check and not settings.retry_failed and not partial and (
             url in runtime.failed
             or any(key in runtime.failed for key in keys)
             or (ident and ident in runtime.failed)

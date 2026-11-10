@@ -39,6 +39,10 @@ from .sites import SiteRule
 from .urls import Knowledge, Playlist, quota_host, resolve_short_url
 
 _PATH_CHARS = r'[^\r\n"<>|]+'
+# The engines that fetch one file (or one folder) from a file host. What they
+# write is the download whatever it is called: Drive keeps names as uploaded,
+# and plenty of uploads carry no extension at all.
+FILEHOST_ENGINES = ("megadl", "mdrs", "gdown")
 _SKIP_LINE = re.compile(r"(?m)^#\s+(.+?)\s*$")
 # yt-dlp prints this when the file is still on disk and it refuses to fetch it
 # again. With no download archive that is the normal way a repeat is skipped, and
@@ -310,6 +314,9 @@ class GalleryResult:
     # The site answered "429 Too Many Requests" (pawchive does this to a burst):
     # the link is fine, the IP is not welcome right now, so it waits.
     rate_limited: bool = False
+    # Some attachments were saved and some failed: the saved ones are recorded,
+    # the post is kept in fail.txt so a retry fetches only what is missing.
+    partial: bool = False
 
 
 def _now() -> str:
@@ -366,10 +373,12 @@ def file_records(
 
     ``extensions`` restricts what counts as a download (``a|b|c`` without the
     dot). A manifest from the generic tier happily lists ``adv_vert.js`` or a
-    ``.css`` file; those are page assets, not media.
+    ``.css`` file; those are page assets, not media. ``""`` accepts any name:
+    a file host hands over a file, and Drive keeps whatever name it was given,
+    which is often none at all.
     """
-    allowed = extensions or MEDIA_EXT
-    ext_re = re.compile(rf"(?i)\.(?:{allowed})$")
+    allowed = MEDIA_EXT if extensions is None else extensions
+    ext_re = re.compile(rf"(?i)\.(?:{allowed})$") if allowed else None
     dest_text = str(dest)
     paths: list[str] = []
     have_manifest = False
@@ -382,7 +391,10 @@ def file_records(
     if have_manifest:
         for line in Path(manifest).read_text(encoding="utf-8", errors="replace").splitlines():
             path = line.strip()
-            if path and path.lower().startswith(dest_text.lower()) and ext_re.search(path):
+            if (
+                path and path.lower().startswith(dest_text.lower())
+                and (ext_re is None or ext_re.search(path))
+            ):
                 paths.append(path)
     else:
         body = text
@@ -390,8 +402,9 @@ def file_records(
             body = "\n".join(
                 line for line in text.splitlines() if not line.lstrip().startswith("#")
             )
+        suffix = rf"\.(?:{allowed})" if allowed else ""
         pattern = re.compile(
-            r"(?i)(" + re.escape(dest_text) + _PATH_CHARS + rf"\.(?:{allowed})"
+            r"(?i)(" + re.escape(dest_text) + _PATH_CHARS + suffix
             + r")(?=$|[\r\n\"<>|]|\s)"
         )
         paths = [m.group(1) for m in pattern.finditer(body)]
@@ -506,6 +519,7 @@ class Worker:
         flat: bool = False,
         dest_tpl: str = "",
         ignore_records: bool = False,
+        retry_partial: bool = False,
         refresh: bool = False,
         lane_log: str | Path | None = None,
         result: str | Path | None = None,
@@ -603,6 +617,7 @@ class Worker:
         playlist = self.knowledge.playlist(resolved)
         page_ids: list[str] = []
         gdl_handled = False
+        gdl_partial = False
         engine: str | None = None
         sig0 = dir_signature(final_dest)
         files_manifest = (
@@ -643,8 +658,10 @@ class Worker:
             gallery = self._gallery_tier(
                 resolved, dl, final_dest, flat, folder, dl_rule, playlist,
                 files_manifest, sim, ignore, archive, sig0, dry, target_file,
+                retry_partial=retry_partial,
             )
             engine = gallery.engine
+            gdl_partial = gallery.partial
             page_ids = gallery.page_ids
             gdl_handled = gallery.handled
             if gallery.rate_limited:
@@ -812,7 +829,7 @@ class Worker:
             )
 
         if engine:
-            verdict = f"OK|{engine}"
+            verdict = f"{'PARTIAL' if gdl_partial else 'OK'}|{engine}"
         elif RATE_RE.search(self.text):
             verdict = "FAILED"          # throttled: retry on a later run
         elif _PRIVATE_LINE.search(self.text):
@@ -921,6 +938,7 @@ class Worker:
         sig: str,
         dry: bool,
         target_file: Path | None = None,
+        retry_partial: bool = False,
     ) -> GalleryResult:
         """One gallery-dl attempt; used first or as the yt-dlp fallback."""
         result = GalleryResult()
@@ -929,6 +947,10 @@ class Worker:
             dl, final_dest, flat or bool(folder), dl_rule, playlist,
             files_manifest, sim, ignore, target_file,
         )
+        if retry_partial:
+            # The attachments saved last time are on disk under their names:
+            # skip exactly those and fetch only what failed.
+            args = ["-o", "skip=true", *args]
         page = page_from_fragment(url)
         if page is None and dl_rule and dl_rule.page.isdigit():
             # The rule decides what a link without a page means (pixiv: page 1,
@@ -1015,8 +1037,10 @@ class Worker:
         content = bool(
             result.page_ids or media or (made and not skipped and not metadata_only)
         )
-        if exit_ok and not gdl_err and content:
+        partial = bool(media) and gdl_err and not playlist and not dry
+        if (exit_ok and not gdl_err and content) or partial:
             result.engine = "gallery-dl"
+            result.partial = partial
             if dl_rule and dl_rule.description and not playlist:
                 self._write_description(final_dest, dl)
         if not result.engine and playlist and not unsupported:
@@ -1303,7 +1327,14 @@ class Worker:
         # Download straight into the destination: megatools keeps its partial
         # data in .megatmp.<id> files next to the target, so a killed run can
         # resume instead of starting over. Nothing is deleted on failure.
-        before = _file_snapshot(dest)
+        #
+        # What appeared is read from the folder this engine writes into, never
+        # from the destination root: the other lanes are filling that root at
+        # the same moment, and their files are not this link's download. A Drive
+        # folder link gets a folder of its own, so everything inside it is.
+        folder_link = "/folders/" in dl or "folderview" in dl
+        watch = Path(self._gdown_output(dl, dest)) if name == "gdown" else dest
+        before = _file_snapshot(watch)
         if name == "megadl":
             args = [exe, "dl", "--path", str(dest), "--no-ask-password",
                     "--ignore-config-file", dl]
@@ -1315,7 +1346,11 @@ class Worker:
         else:
             args = [exe, "-o", str(dest), "-m", "4", "-t", "2", dl]
         rc, out = self._engine_run(args, cwd=self.paths.root, sink=self._sink, stop_on=_QUOTA_STOP)
-        moved = sorted(_file_snapshot(dest) - before)
+        moved = sorted(_file_snapshot(watch) - before)
+        if name == "gdown" and not folder_link:
+            # A file link lands straight in the destination root, next to the
+            # creator folders: only a file written there itself is this link's.
+            moved = [p for p in moved if Path(p).parent == watch]
         if name == "gdown" and "--no-cookies" in args and (
             rc != 0 or ("/folders/" in dl and not moved)
         ) and self.paths.cookies.exists():
@@ -1328,7 +1363,9 @@ class Worker:
                 self._gdown_args(exe, dl, dest, cookies=True),
                 cwd=self.paths.root, sink=self._sink, stop_on=_QUOTA_STOP,
             )
-            moved = sorted(_file_snapshot(dest) - before)
+            moved = sorted(_file_snapshot(watch) - before)
+            if not folder_link:
+                moved = [p for p in moved if Path(p).parent == watch]
         if moved:
             try:
                 files_manifest.write_text(
@@ -1466,7 +1503,14 @@ class Worker:
         page_ids: list[str],
     ) -> None:
         include_skipped = False
-        extensions = AV_EXT if str(engine or "").startswith("yt-dlp") else MEDIA_EXT
+        if str(engine or "").startswith("yt-dlp"):
+            extensions = AV_EXT
+        elif engine in FILEHOST_ENGINES:
+            # A file host names a file, not a media type, so its manifest is the
+            # whole truth - extension or no extension.
+            extensions = ""
+        else:
+            extensions = MEDIA_EXT
         records = file_records(
             self.text, dest, manifest,
             include_skipped=include_skipped, extensions=extensions,

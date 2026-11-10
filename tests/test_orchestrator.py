@@ -656,6 +656,26 @@ def test_a_finished_link_is_no_longer_queued(tmp_path):
     assert rejected == {"already downloaded": 1, "failed before": 1}
 
 
+def test_a_partial_post_is_queued_again(tmp_path):
+    """Saved attachments are recorded and the rest sits in fail.txt: retry it."""
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", retry_failed=False
+    )
+    runtime = Runtime(paths, settings)
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    url = "https://example.com/partial"
+    queued: set[str] = set()
+
+    _settle(queued, runtime, knowledge, url, "PARTIAL|gallery-dl", ["2026-11-10\tx\ta.png\t1"])
+    _mark_failed(runtime, knowledge, url)
+
+    added, rejected = _capture([url], queued, runtime, knowledge, settings)
+
+    assert added == [url]
+    assert rejected == {}
+
+
 def test_a_success_without_files_stays_queueable(tmp_path):
     """No archive row means nothing was recorded, so the link is not "known"."""
     paths = Paths(tmp_path)

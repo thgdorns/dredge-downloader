@@ -1451,6 +1451,71 @@ def test_a_drive_folder_link_gets_a_folder_named_by_its_id(tmp_path, monkeypatch
     assert (tmp_path / "dest" / "15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl" / "clip.mp4").is_file()
 
 
+def test_a_drive_file_with_no_extension_is_still_a_download(tmp_path, monkeypatch):
+    """Drive keeps whatever name it was given, and plenty carry no extension."""
+    rule = parse_rule("drive.google.com engine=gdown")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        target = Path(args[args.index("-O") + 1])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "60FPS_LOWBIT").write_bytes(b"x" * 200_000)
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    monkeypatch.setattr(
+        worker_module, "drive_folder_name", lambda fid, timeout=15.0: "olaol"
+    )
+    worker = Worker(paths, settings, Engines(gdown="gdown"), knowledge(rule))
+    verdict = worker.download(
+        "https://drive.google.com/drive/folders/15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|gdown"
+    row = (tmp_path / "lane1.archive").read_text(encoding="utf-8")
+    assert "60FPS_LOWBIT" in row
+
+
+def test_a_filehost_lane_ignores_files_another_lane_wrote(tmp_path, monkeypatch):
+    """The destination root is shared, so only what this engine wrote counts."""
+    rule = parse_rule("drive.google.com engine=gdown")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        target = Path(args[args.index("-O") + 1])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "mine.mp4").write_bytes(b"x" * 200_000)
+        # Another lane, another link, the same destination root.
+        other = tmp_path / "dest" / "Phel" / "159011225"
+        other.mkdir(parents=True, exist_ok=True)
+        (other / "theirs.jpg").write_bytes(b"x" * 1000)
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    monkeypatch.setattr(
+        worker_module, "drive_folder_name", lambda fid, timeout=15.0: "olaol"
+    )
+    worker = Worker(paths, settings, Engines(gdown="gdown"), knowledge(rule))
+    verdict = worker.download(
+        "https://drive.google.com/drive/folders/15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|gdown"
+    row = (tmp_path / "lane1.archive").read_text(encoding="utf-8")
+    assert "mine.mp4" in row
+    assert "theirs.jpg" not in row
+
+
 def test_a_short_link_is_resolved_before_the_engine_lookup(tmp_path, monkeypatch):
     rule = parse_rule("drive.google.com engine=gdown")
     paths = Paths(tmp_path)
@@ -1791,6 +1856,74 @@ def test_gallery_dl_never_consults_its_own_archive(tmp_path, monkeypatch):
 
     assert calls
     assert "archive=null" in calls[0]
+
+
+def _partial_fake(calls: list[list[str]], failed_name: str):
+    """gallery-dl stand-in: saves photo.jpg, fails one attachment, exits 1."""
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        calls.append(list(args))
+        dest = Path(args[args.index("-d") + 1])
+        folder = dest / "37263429" / "170157088"
+        folder.mkdir(parents=True, exist_ok=True)
+        saved = folder / "photo.jpg"
+        saved.write_bytes(b"x" * 5000)
+        for index, arg in enumerate(args):
+            if (
+                arg == "--Print-to-file" and index + 2 < len(args)
+                and str(args[index + 1]).startswith("after:")
+            ):
+                manifest = Path(args[index + 2])
+                manifest.write_text(f"{saved}\n", encoding="utf-8")
+        text = f"[download][error] Failed to download {failed_name}\n"
+        if sink:
+            sink(text)
+        return 1, text
+
+    return fake
+
+
+def test_a_post_with_some_attachments_failed_is_partial(tmp_path, monkeypatch):
+    """Saved attachments are recorded; the post is retried for the rest."""
+    rule = parse_rule("pawchive.pw engine=gdl")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(worker_module, "run", _partial_fake(calls, "funscript.funscript"))
+
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    verdict = worker.download(
+        "https://pawchive.pw/patreon/user/37263429/post/170157088",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "PARTIAL|gallery-dl"
+    row = (tmp_path / "lane1.archive").read_text(encoding="utf-8")
+    assert "photo.jpg" in row
+    assert "funscript" not in row
+
+
+def test_a_retry_of_a_partial_post_skips_what_is_saved(tmp_path, monkeypatch):
+    rule = parse_rule("pawchive.pw engine=gdl")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(worker_module, "run", _partial_fake(calls, "funscript.funscript"))
+
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    worker.download(
+        "https://pawchive.pw/patreon/user/37263429/post/170157088",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+        retry_partial=True,
+    )
+
+    assert "skip=true" in calls[0]
+    assert calls[0].index("skip=true") == calls[0].index("-o") + 1
 
 
 def test_an_archive_skip_with_files_on_disk_stays_a_success(tmp_path, monkeypatch):

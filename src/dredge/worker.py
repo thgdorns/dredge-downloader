@@ -301,13 +301,12 @@ class GalleryResult:
     auth: str = ""
     preview: bool = False
     pending: bool = False
-    # gallery-dl skipped every file with "# <path>" because its archive says the
-    # post is downloaded, yet none of those files exists any more: the record is
-    # stale and the run has to be repeated without the archive.
-    archive_stale: bool = False
     # Nothing was downloaded and nothing is on disk: the post has no files at
     # all (an announcement, a text-only update). Its text is the whole download.
     text_only: bool = False
+    # The engine skipped everything it was asked for, so nothing was written and
+    # nothing is recorded. Not a failure, and not a download either.
+    noop: bool = False
     # The site answered "429 Too Many Requests" (pawchive does this to a burst):
     # the link is fine, the IP is not welcome right now, so it waits.
     rate_limited: bool = False
@@ -645,24 +644,6 @@ class Worker:
                 resolved, dl, final_dest, flat, folder, dl_rule, playlist,
                 files_manifest, sim, ignore, archive, sig0, dry, target_file,
             )
-            if gallery.archive_stale:
-                # gallery-dl skipped every file with "# <path>" because its
-                # archive says the post is downloaded, yet not one of those
-                # files is on disk: recording that would mark a lost download as
-                # done for good, so ask again with the archive switched off.
-                self._lane(
-                    "[gallery-dl] the archive says downloaded, but no file is on "
-                    "disk - asking again without it"
-                )
-                try:
-                    files_manifest.unlink()
-                except OSError:
-                    pass
-                gallery = self._gallery_tier(
-                    resolved, dl, final_dest, flat, folder, dl_rule, playlist,
-                    files_manifest, sim, ignore, archive, sig0, dry, target_file,
-                    ignore_archive=True,
-                )
             engine = gallery.engine
             page_ids = gallery.page_ids
             gdl_handled = gallery.handled
@@ -682,6 +663,8 @@ class Worker:
                 return self._finish("PENDING|gallery-dl", result)
             if gallery.text_only:
                 return self._finish("EMPTY|gallery-dl", result)
+            if gallery.noop:
+                return self._finish("OK|gallery-dl", result)
             if self._quota_host:
                 # Out of GP: the answer is about the account, not this link, so
                 # the pass parks the host instead of failing every gallery.
@@ -938,7 +921,6 @@ class Worker:
         sig: str,
         dry: bool,
         target_file: Path | None = None,
-        ignore_archive: bool = False,
     ) -> GalleryResult:
         """One gallery-dl attempt; used first or as the yt-dlp fallback."""
         result = GalleryResult()
@@ -947,10 +929,6 @@ class Worker:
             dl, final_dest, flat or bool(folder), dl_rule, playlist,
             files_manifest, sim, ignore, target_file,
         )
-        if ignore_archive:
-            # The archive claims this post but nothing is on disk: fetch it as if
-            # the post were new. Files that do exist are still skipped by name.
-            args = ["-o", "archive=null", *args]
         page = page_from_fragment(url)
         if page is None and dl_rule and dl_rule.page.isdigit():
             # The rule decides what a link without a page means (pixiv: page 1,
@@ -1022,51 +1000,31 @@ class Worker:
             )
         result.page_ids = self._page_ids(result.pages_manifest) if playlist else []
         exit_ok = rc == 0 or dead_only
-        existing = file_records(out, final_dest, files_manifest, include_skipped=True)
         media = file_records(out, final_dest, files_manifest)
         made = produced(final_dest, sig, out, dry)
         skipped = bool(_SKIP_LINE.search(out))
-        # "Something came out of this run that can be called a download": media
-        # written now, media already on disk, or a listing that staged its own
-        # URLs. A metadata file is not one - with the description rule on,
-        # --write-info-json would otherwise turn an empty post into a success
-        # with no files recorded (and the post marked downloaded for good).
+        # A metadata file is not a download: with the description rule on,
+        # --write-info-json would otherwise turn an empty post into a success.
         metadata_only = bool(
             made and dl_rule and dl_rule.description and not playlist and not dry
         )
-        # A skipped file is only content when the file is really there (existing).
-        # gallery-dl creates the target folder before deciding to skip, and a new
-        # empty folder used to make `made` true - which turned "archive says
-        # downloaded, nothing on disk" into a success.
-        content = bool(result.page_ids or media or existing) or (
-            made and not metadata_only and not skipped
-        )
-        stale = bool(
-            exit_ok and skipped and not content and not playlist and not ignore_archive
+        # Only what this run actually wrote counts as a download. A file the
+        # engine skipped - because of its archive or because the name is already
+        # taken - is not one: "already downloaded" is decided by downloads.tsv,
+        # never by what happens to sit on a disk.
+        content = bool(
+            result.page_ids or media or (made and not skipped and not metadata_only)
         )
         if exit_ok and not gdl_err and content:
             result.engine = "gallery-dl"
-            if not media and existing:
-                self._lane(
-                    "[gallery-dl] files already on disk - recording them as downloaded"
-                )
-            elif not media and skipped:
-                self._lane(
-                    "[gallery-dl] archived as downloaded - recording the post, "
-                    "not fetching it again"
-                )
             if dl_rule and dl_rule.description and not playlist:
                 self._write_description(final_dest, dl)
-        elif stale:
-            result.archive_stale = True
         if not result.engine and playlist and not unsupported:
             result.handled = True
         if dl_rule and dl_rule.engine == "gdl":
             result.handled = True
 
-        if result.archive_stale:
-            return result
-        if _PENDING_LINE.search(out) and not existing and not playlist:
+        if _PENDING_LINE.search(out) and not media and not playlist:
             # "Incomplete/Missing file import ('pending')": the archive knows the
             # post's files but has not imported them, so every URL it lists
             # answers 404. Nothing can be fetched now, and the post text is the
@@ -1081,7 +1039,7 @@ class Worker:
             result.handled = True
         elif (
             exit_ok and not gdl_err and not playlist
-            and _PREVIEW_LINE.search(out) and not existing
+            and _PREVIEW_LINE.search(out) and not media
         ):
             # The archive knows the post's files but kept only thumbnails:
             # gallery-dl will not save a thumbnail under the real filename, and
@@ -1096,7 +1054,7 @@ class Worker:
             result.preview = True
             result.handled = True
         elif (
-            exit_ok and not gdl_err and not playlist and not existing
+            exit_ok and not gdl_err and not playlist and not media and not skipped
             and not result.engine
             and made and not _PENDING_LINE.search(out)
             and not _PREVIEW_LINE.search(out)
@@ -1112,6 +1070,13 @@ class Worker:
             if dl_rule and dl_rule.description and not self.settings.dry_run:
                 self._write_description(final_dest, dl)
             result.text_only = True
+            result.handled = True
+        elif exit_ok and not gdl_err and not media and skipped and not result.engine:
+            # gallery-dl skipped what it found on disk (its archive is off, so
+            # this is a name that already exists). Nothing was fetched, so
+            # nothing is recorded: downloads.tsv stays the only record.
+            self._lane("[gallery-dl] nothing new to fetch - no record written")
+            result.noop = True
             result.handled = True
         return result
 
@@ -1202,6 +1167,10 @@ class Worker:
         args = ["--config-ignore", "-c", str(self.paths.gallery_conf)]
         if self.paths.gallery_runtime.exists():
             args += ["-c", str(self.paths.gallery_runtime)]
+        # downloads.tsv is the only record of what was downloaded, so the
+        # engine's own archive must not decide anything: it would skip a page the
+        # record does not know (or fetch one the record already has).
+        args += ["-o", "archive=null"]
         if quota_host(dl) == "exhentai.org":
             args += self._exhentai_quality()
         args += ["-D" if flat else "-d", str(dest)]
@@ -1496,7 +1465,7 @@ class Worker:
         playlist: Playlist | None,
         page_ids: list[str],
     ) -> None:
-        include_skipped = engine == "gallery-dl" and not playlist
+        include_skipped = False
         extensions = AV_EXT if str(engine or "").startswith("yt-dlp") else MEDIA_EXT
         records = file_records(
             self.text, dest, manifest,
@@ -1520,12 +1489,6 @@ class Worker:
                 lines.append(format_row(_row(self.knowledge.canon(page), hit, dest)))
         elif records:
             lines.append(format_row(_row(self.knowledge.canon(url), records, dest)))
-        elif engine == "gallery-dl" and not playlist and _SKIP_LINE.search(self.text):
-            # gallery-dl's archive says this URL was downloaded; the files may
-            # be on the other drive after a destination fallback. Record the
-            # URL without files so it is deduplicated from the queue, exactly
-            # as the archive considers it a duplicate.
-            lines.append(format_row(_row(self.knowledge.canon(url), [], dest)))
         if lines:
             try:
                 Path(archive).write_text(

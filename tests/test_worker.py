@@ -985,7 +985,8 @@ def test_a_killed_mega_download_keeps_its_partial_file(tmp_path, monkeypatch):
     assert 'partial data kept' in log
 
 
-def test_gallery_dl_skip_lines_with_files_on_disk_are_a_success(tmp_path, monkeypatch):
+def test_gallery_dl_skip_lines_are_not_a_download(tmp_path, monkeypatch):
+    """A file the engine skipped is not recorded: downloads.tsv is the record."""
     dest = tmp_path / 'dest'
     dest.mkdir()
     clip = dest / 'clip.mp4'
@@ -996,11 +997,11 @@ def test_gallery_dl_skip_lines_with_files_on_disk_are_a_success(tmp_path, monkey
     })
 
     assert verdict == 'OK|gallery-dl'
-    row = (root / 'lane1.archive').read_text(encoding='utf-8')
-    assert 'clip.mp4' in row
+    record = root / 'lane1.archive'
+    assert not record.exists() or 'clip.mp4' not in record.read_text(encoding='utf-8')
 
 
-def test_gallery_dl_archived_file_missing_here_is_fetched_again(
+def test_gallery_dl_archived_file_missing_here_is_not_recorded(
     tmp_path, monkeypatch
 ):
     """An archive row whose file is gone must not mark the post as downloaded."""
@@ -1025,9 +1026,9 @@ def test_gallery_dl_archived_file_missing_here_is_fetched_again(
         archive=tmp_path / "lane1.archive",
     )
 
-    assert len(calls) == 2          # the second one with the archive switched off
-    assert "archive=null" in calls[1]
-    assert verdict == "FAILED"      # nothing was fetched, so nothing is recorded
+    assert len(calls) == 1          # no retry: the record, not the disk, decides
+    assert "archive=null" in calls[0]
+    assert verdict == "OK|gallery-dl"   # handled, nothing written, nothing recorded
     record = tmp_path / "lane1.archive"
     assert not record.exists() or not record.read_text(encoding="utf-8").strip()
 
@@ -1767,8 +1768,8 @@ def test_a_post_with_no_files_is_parked_and_keeps_its_text(tmp_path, monkeypatch
     assert not (kept.parent / "info.json").exists()
 
 
-def test_an_archive_skip_with_nothing_on_disk_is_fetched_again(tmp_path, monkeypatch):
-    """The archive may claim a post whose files are gone; fetch it once more."""
+def test_gallery_dl_never_consults_its_own_archive(tmp_path, monkeypatch):
+    """downloads.tsv is the record, so the engine's archive must be switched off."""
     rule = parse_rule("pawchive.pw engine=gdl")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
@@ -1776,37 +1777,11 @@ def test_an_archive_skip_with_nothing_on_disk_is_fetched_again(tmp_path, monkeyp
 
     def fake(args, **kwargs):
         calls.append(list(args))
-        dest = Path(args[args.index("-d") + 1])
-        folder = dest / "37263429" / "170157088"
-        manifest = None
-        for index, arg in enumerate(args):
-            if (
-                arg == "--Print-to-file" and index + 2 < len(args)
-                and str(args[index + 1]).startswith("after:")
-            ):
-                manifest = Path(args[index + 2])
-            if "archive=null" in args:
-                folder.mkdir(parents=True, exist_ok=True)
-                target = folder / "photo.jpg"
-                target.write_bytes(b"x" * 5000)
-                if manifest:
-                    manifest.parent.mkdir(parents=True, exist_ok=True)
-                    manifest.write_text(str(target), encoding="utf-8")
-                return 0, ""
-            # first pass: the archive says downloaded, and the file is not there.
-            # gallery-dl still creates the target folder before skipping, which
-            # used to look like "something was produced".
-            folder.mkdir(parents=True, exist_ok=True)
-            text = f"# {folder / 'photo.jpg'}\n"
-            sink = kwargs.get("sink")
-            if sink:
-                for line in text.splitlines():
-                    sink(line)
-            return 0, text
+        return 0, ""
 
     monkeypatch.setattr(worker_module, "run", fake)
     worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
-    verdict = worker.download(
+    worker.download(
         "https://pawchive.pw/patreon/user/37263429/post/170157088",
         dest=tmp_path / "dest",
         lane_log=tmp_path / "lane1.log",
@@ -1814,11 +1789,8 @@ def test_an_archive_skip_with_nothing_on_disk_is_fetched_again(tmp_path, monkeyp
         archive=tmp_path / "lane1.archive",
     )
 
-    assert verdict == "OK|gallery-dl"
-    assert len(calls) == 2
-    assert "archive=null" in calls[1]
-    assert "archive=null" not in calls[0]
-    assert (tmp_path / "dest" / "37263429" / "170157088" / "photo.jpg").is_file()
+    assert calls
+    assert "archive=null" in calls[0]
 
 
 def test_an_archive_skip_with_files_on_disk_stays_a_success(tmp_path, monkeypatch):

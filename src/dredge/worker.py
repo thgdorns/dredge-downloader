@@ -532,6 +532,10 @@ class Worker:
         self._lock = threading.Lock()
         self._url = ""
         self._temps: list[Path] = []
+        # The /s/ link of each page a listing gave gallery-dl, and the file that
+        # records which page each saved file came from (gallery-dl's own num).
+        self._page_urls: dict[int, str] = {}
+        self._page_manifest: Path | None = None
         self._drive_names: dict[str, str] = {}
         self._quota_host = ""
         self._gone = False
@@ -983,6 +987,7 @@ class Worker:
         if links is None:
             self._lane("[gallery-dl] listing did not give every page - using the range")
             return []
+        self._page_urls = dict(zip(pages, links))
         return links
 
     def _exhentai_quality(self) -> list[str]:
@@ -1038,6 +1043,7 @@ class Worker:
         if page is not None:
             if page.isdigit():
                 page = str(max(1, int(page)))
+            self._page_urls = {}
             links = (
                 self._listing_links(dl, page)
                 if not playlist and args and args[-1] == dl else []
@@ -1047,7 +1053,16 @@ class Worker:
                     f"[gallery-dl] {len(links)} page(s) from the gallery listing - "
                     "no api walk"
                 )
-                args = ["--range", "1", *args[:-1], *links]
+                self._page_manifest = Path(f"{files_manifest}.num")
+                try:
+                    self._page_manifest.unlink()
+                except OSError:
+                    pass
+                args = [
+                    "--range", "1", *args[:-1],
+                    "--Print-to-file", "after:{num} {_path}", str(self._page_manifest),
+                    *links,
+                ]
             else:
                 self._lane(f"[gallery-dl] page {page} only")
                 args = ["--range", page, *args]
@@ -1621,6 +1636,8 @@ class Worker:
                 page = page.replace("{host}", playlist.host).replace("{service}", playlist.service)
                 page = page.replace("{user}", playlist.user).replace("{id}", post_id)
                 lines.append(format_row(_row(self.knowledge.canon(page), hit, dest)))
+        elif records and self._page_urls and engine == "gallery-dl":
+            lines.extend(self._page_rows(records, url, dest))
         elif records:
             lines.append(format_row(_row(self.knowledge.canon(url), records, dest)))
         if lines:
@@ -1632,6 +1649,36 @@ class Worker:
                 )
             except OSError:
                 pass
+
+    def _page_rows(self, records: list[FileRecord], url: str, dest: Path) -> list[str]:
+        """One row per page of a page-list run, keyed by the page's own /s/ URL.
+
+        The page a file came from is gallery-dl's ``num`` (the ``-###`` of the
+        image URL), read from the manifest it wrote - not parsed out of the file
+        name. Files without a page go on the gallery row as before.
+        """
+        numbers: dict[str, int] = {}
+        manifest = self._page_manifest
+        if manifest and manifest.is_file():
+            for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+                number, _, path = line.partition(" ")
+                if number.isdigit() and path:
+                    numbers[os.path.normcase(path.strip())] = int(number)
+        by_page: dict[int, list[FileRecord]] = {}
+        rest: list[FileRecord] = []
+        for record in records:
+            number = numbers.get(os.path.normcase(str(record.path)))
+            if number in self._page_urls:
+                by_page.setdefault(number, []).append(record)
+            else:
+                rest.append(record)
+        lines = [
+            format_row(_row(self.knowledge.canon(self._page_urls[number]), by_page[number], dest))
+            for number in sorted(by_page)
+        ]
+        if rest:
+            lines.append(format_row(_row(self.knowledge.canon(url), rest, dest)))
+        return lines
 
     def _apply_site_rules(self, rule: SiteRule, records: list[FileRecord]) -> list[FileRecord]:
         drop: list[FileRecord] = []

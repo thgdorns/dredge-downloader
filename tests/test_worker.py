@@ -590,6 +590,73 @@ def test_a_page_list_on_a_gallery_is_fetched_as_image_page_links(tmp_path, monke
     assert not any(a.startswith("https://e-hentai.org/g/") for a in argv)
 
 
+def _page_run(tmp_path, monkeypatch, *, write_numbers: bool):
+    rule = parse_rule("e-hentai.org engine=gdl")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    hashes = {459: "c339d6c4b6", 461: "52f2b498fb"}
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        dest = Path(args[args.index("-d") + 1])
+        folder = dest / "Artist" / "Title"
+        folder.mkdir(parents=True, exist_ok=True)
+        files_manifest = Path(args[args.index("after:{_path}") + 1])
+        numbers = Path(args[args.index("after:{num} {_path}") + 1])
+        links = [a for a in args if a.startswith("https://e-hentai.org/s/")]
+        file_lines, number_lines = [], []
+        # Written in reverse, and named by hash: nothing may depend on order or names.
+        for link in reversed(links):
+            page = int(link.rsplit("-", 1)[1])
+            saved = folder / f"{hashes[page]}.jpg"
+            saved.write_bytes(b"x" * 200_000)
+            file_lines.append(str(saved))
+            number_lines.append(f"{page} {saved}")
+        files_manifest.write_text("\n".join(file_lines) + "\n", encoding="utf-8")
+        if write_numbers:
+            numbers.write_text("\n".join(number_lines) + "\n", encoding="utf-8")
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    monkeypatch.setattr(
+        worker_module, "listing_page_links",
+        lambda url, cookies, pages, timeout=20.0: [
+            f"https://e-hentai.org/s/{hashes[p]}/4291178-{p}" for p in pages
+        ],
+    )
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    worker.download(
+        "https://e-hentai.org/g/4291178/30d5d03979/#?page=459,461",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+    return knowledge(rule), (tmp_path / "lane1.archive").read_text(encoding="utf-8")
+
+
+def test_a_page_list_writes_one_row_per_page_keyed_by_its_url(tmp_path, monkeypatch):
+    kb, text = _page_run(tmp_path, monkeypatch, write_numbers=True)
+    rows = [line.split("\t") for line in text.splitlines() if line.strip()]
+
+    urls = {row[1]: row for row in rows}
+    assert set(urls) == {
+        kb.canon("https://e-hentai.org/s/c339d6c4b6/4291178-459"),
+        kb.canon("https://e-hentai.org/s/52f2b498fb/4291178-461"),
+    }
+    assert urls[kb.canon("https://e-hentai.org/s/c339d6c4b6/4291178-459")][2] == "c339d6c4b6.jpg"
+    assert urls[kb.canon("https://e-hentai.org/s/52f2b498fb/4291178-461")][2] == "52f2b498fb.jpg"
+    assert all(url.rsplit("-", 1)[1].isdigit() for url in urls)
+    assert not any(row[1].endswith("#?page=459,461") or "/g/" in row[1] for row in rows)
+
+
+def test_files_without_a_page_stay_on_the_gallery_row(tmp_path, monkeypatch):
+    _, text = _page_run(tmp_path, monkeypatch, write_numbers=False)
+    rows = [line.split("\t") for line in text.splitlines() if line.strip()]
+
+    assert len(rows) == 1
+    assert set(rows[0][2].split(";")) == {"c339d6c4b6.jpg", "52f2b498fb.jpg"}
+
+
 def test_without_a_listing_the_page_list_is_still_a_range(tmp_path, monkeypatch):
     rule = parse_rule("e-hentai.org engine=gdl")
     paths = Paths(tmp_path)

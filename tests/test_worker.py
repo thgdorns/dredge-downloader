@@ -2210,6 +2210,40 @@ def test_a_429_waits_instead_of_failing_the_whole_host(tmp_path, monkeypatch):
     assert float(until) > 0
 
 
+def test_a_429_run_still_records_the_files_it_saved(tmp_path, monkeypatch):
+    """The burst 429 arrives after some files are already written.
+
+    A DEFER used to return before the rows were written, so the next pass saw
+    nothing recorded and walked the whole creator again - every file came back
+    as a ``.N`` copy instead of being recognised as done.
+    """
+    rule = parse_rule(
+        "example.com playlist=user postid=^(\\d+)_ "
+        "posturl=https://{host}/{service}/user/{user}/post/{id}"
+    )
+    verdict, root = run(
+        tmp_path, monkeypatch,
+        {"gdl": {
+            "rc": 1,
+            "files": ["111_A.jpg", "222_C.jpg"],
+            "text": "[downloader.http][warning] '429 Too Many Requests' for "
+                    "'https://file.example.com/data/x.jpg'",
+        }},
+        rule=rule,
+        url="https://example.com/patreon/user/someone",
+    )
+
+    assert verdict.startswith("DEFER|")
+    rows = [row for row in (root / "lane1.archive").read_text(encoding="utf-8").splitlines()
+            if row]
+    assert len(rows) == 2
+    first, second = (row.split("\t") for row in rows)
+    assert first[1].endswith("/post/111")
+    assert first[2] == "111_A.jpg"
+    assert second[1].endswith("/post/222")
+    assert second[2] == "222_C.jpg"
+
+
 def test_an_e_hentai_image_link_means_only_its_own_page():
     """The extractor expands /s/<gid>-106 to the end of the gallery, page first."""
     from dredge.worker import page_from_fragment

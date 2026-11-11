@@ -739,6 +739,14 @@ class Worker:
                     "[gallery-dl] the site answered 429 Too Many Requests - this "
                     "link and the rest of the host wait 15 minutes"
                 )
+                # Everything written before the first 429 is on disk. Without its
+                # rows the next pass sees nothing recorded and walks the whole
+                # creator again, which is how each file became a .N copy.
+                if not dry and archive:
+                    self._write_rows(
+                        archive, url, engine, final_dest, files_manifest, dl_rule,
+                        playlist, page_ids,
+                    )
                 return self._finish(
                     f"DEFER|{int(time.time()) + 900}|{quota_host(dl)}", result
                 )

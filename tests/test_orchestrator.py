@@ -1242,11 +1242,10 @@ def test_clipboard_drain_is_skipped_when_capture_is_off(tmp_path):
     assert paths.clip_inbox.exists()
 
 
-def test_the_clipboard_waits_in_the_inbox_while_paused(tmp_path, monkeypatch):
-    """A pause must not touch queue.txt: a copied URL waits in the inbox.
+def test_a_copied_url_reaches_queue_txt_while_paused(tmp_path, monkeypatch):
+    """A pause writes copied URLs to queue.txt, so each can be given its subfolder.
 
-    The point of the pause is that the four record files can be opened and
-    edited; draining the clipboard into queue.txt would defeat it.
+    Only queue.txt grows while paused; the pass that resumes reads it again.
     """
     from dredge import cli
     from dredge.engines import Engines
@@ -1265,12 +1264,11 @@ def test_the_clipboard_waits_in_the_inbox_while_paused(tmp_path, monkeypatch):
         pass
 
     def unpause(*args, **kwargs):
-        # the paused branch polls; once unpaused the loop tries a pass again
+        # the paused branch polls: the URL is in queue.txt by the first poll
+        assert records.read_lines(paths.queue) == ["https://example.com/a"]
         paths.paused.unlink(missing_ok=True)
 
     def resume(*args, **kwargs):
-        # still paused while the branch ran, so nothing has been queued yet
-        assert records.read_lines(paths.queue) == []
         raise Stop
 
     monkeypatch.setattr(cli.menu, "wait", unpause)
@@ -1279,10 +1277,8 @@ def test_the_clipboard_waits_in_the_inbox_while_paused(tmp_path, monkeypatch):
     with pytest.raises(Stop):
         cli.run_loop(runtime, knowledge, Engines())
 
-    assert records.read_lines(paths.queue) == []
-    # resuming is what moves it: the inbox is drained by the next pass
-    assert orchestrator.drain_clipboard(paths, settings)[0] == ["https://example.com/a"]
     assert records.read_lines(paths.queue) == ["https://example.com/a"]
+    assert records.read_lines(paths.clip_inbox) == []
 
 
 def test_a_pause_mid_pass_stops_new_lanes(tmp_path, monkeypatch):

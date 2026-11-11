@@ -307,8 +307,8 @@ def run_pass(
                 records_frozen = True
                 out(_line(
                     stamp,
-                    "paused: the queue and the record files are settled - "
-                    "nothing writes to them until you resume.",
+                    "paused: the queue is saved - copied URLs still go into "
+                    "queue.txt; the other record files are settled until you resume.",
                     "yellow",
                 ))
             if records_frozen and not active:

@@ -467,6 +467,157 @@ def test_a_drive_folder_name_is_cleaned(monkeypatch):
     assert worker_module.drive_folder_name('abc123') == "a_b_ c 'd'"
 
 
+def _listing_html(gid: str, first: int, count: int = 20) -> str:
+    cells = "".join(
+        f'<a href="https://e-hentai.org/s/{n:010x}/{gid}-{n}"><img></a>'
+        for n in range(first, first + count)
+    )
+    return f"<html>{cells}</html>"
+
+
+class _FakeOpener:
+    def __init__(self, pages: dict[str, str]):
+        self.pages = pages
+        self.opened: list[str] = []
+
+    def open(self, request, timeout=None):
+        url = request.full_url
+        self.opened.append(url)
+        if url not in self.pages:
+            raise OSError("no such listing")
+        return _Body(self.pages[url])
+
+
+class _Body:
+    def __init__(self, text: str):
+        self.text = text
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.text.encode("utf-8")
+
+
+def test_expand_pages_reads_lists_and_ranges():
+    from dredge.worker import expand_pages
+
+    assert expand_pages("3,459,461-463") == [3, 459, 461, 462, 463]
+    assert expand_pages("5,5,4") == [5, 4]
+    assert expand_pages("5-3") is None
+    assert expand_pages("1-900") is None
+    assert expand_pages("abc") is None
+
+
+def test_listing_links_take_one_request_per_twenty_pages(tmp_path, monkeypatch):
+    from dredge.worker import listing_page_links
+
+    gallery = "https://e-hentai.org/g/4291178/30d5d03979/"
+    pages = {
+        "https://e-hentai.org/g/4291178/30d5d03979/?p=0": _listing_html("4291178", 1),
+        "https://e-hentai.org/g/4291178/30d5d03979/?p=22": _listing_html("4291178", 441),
+        "https://e-hentai.org/g/4291178/30d5d03979/?p=23": _listing_html("4291178", 461),
+    }
+    opener = _FakeOpener(pages)
+    monkeypatch.setattr(
+        worker_module.urllib.request, "build_opener", lambda *handlers: opener,
+    )
+
+    links = listing_page_links(gallery, None, [3, 459, 461, 462])
+
+    assert links == [
+        f"https://e-hentai.org/s/{3:010x}/4291178-3",
+        f"https://e-hentai.org/s/{459:010x}/4291178-459",
+        f"https://e-hentai.org/s/{461:010x}/4291178-461",
+        f"https://e-hentai.org/s/{462:010x}/4291178-462",
+    ]
+    assert opener.opened == [
+        "https://e-hentai.org/g/4291178/30d5d03979/?p=0",
+        "https://e-hentai.org/g/4291178/30d5d03979/?p=22",
+        "https://e-hentai.org/g/4291178/30d5d03979/?p=23",
+    ]
+
+
+def test_listing_links_give_up_when_a_page_is_missing(tmp_path, monkeypatch):
+    from dredge.worker import listing_page_links
+
+    gallery = "https://e-hentai.org/g/4291178/30d5d03979/"
+    opener = _FakeOpener({
+        "https://e-hentai.org/g/4291178/30d5d03979/?p=0": _listing_html("4291178", 1, 5),
+    })
+    monkeypatch.setattr(
+        worker_module.urllib.request, "build_opener", lambda *handlers: opener,
+    )
+
+    assert listing_page_links(gallery, None, [3, 12]) is None
+
+
+def test_a_page_list_on_a_gallery_is_fetched_as_image_page_links(tmp_path, monkeypatch):
+    """The page list becomes /s/ links, one gallery-dl call with --range 1 each."""
+    rule = parse_rule("e-hentai.org engine=gdl")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        calls.append(list(args))
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    monkeypatch.setattr(
+        worker_module, "listing_page_links",
+        lambda url, cookies, pages, timeout=20.0: [
+            f"https://e-hentai.org/s/{p:010x}/4291178-{p}" for p in pages
+        ],
+    )
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    worker.download(
+        "https://e-hentai.org/g/4291178/30d5d03979/#?page=459,461",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert calls
+    argv = calls[0]
+    assert argv[argv.index("--range") + 1] == "1"
+    assert f"https://e-hentai.org/s/{459:010x}/4291178-459" in argv
+    assert f"https://e-hentai.org/s/{461:010x}/4291178-461" in argv
+    assert not any(a.startswith("https://e-hentai.org/g/") for a in argv)
+
+
+def test_without_a_listing_the_page_list_is_still_a_range(tmp_path, monkeypatch):
+    rule = parse_rule("e-hentai.org engine=gdl")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        calls.append(list(args))
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    monkeypatch.setattr(
+        worker_module, "listing_page_links", lambda url, cookies, pages, timeout=20.0: None,
+    )
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    worker.download(
+        "https://e-hentai.org/g/4291178/30d5d03979/#?page=459,461",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    argv = calls[0]
+    assert argv[argv.index("--range") + 1] == "459,461"
+    assert "https://e-hentai.org/g/4291178/30d5d03979/#?page=459,461" in argv
+
+
 def test_a_ppixiv_page_in_the_fragment_becomes_a_range(tmp_path, monkeypatch):
     """#ppixiv?page=5 means the fifth picture, and --range is 1-based too."""
     from dredge.worker import page_from_fragment

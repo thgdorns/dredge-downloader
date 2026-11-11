@@ -256,6 +256,72 @@ def gallery_posted(url: str, cookies: Path | None, timeout: float = 15.0) -> dat
         return None
 
 
+# A gallery listing page shows this many thumbnails, each linking to its image page.
+_LISTING_SIZE = 20
+_MAX_LISTED_PAGES = 300
+
+
+def expand_pages(selection: str) -> list[int] | None:
+    """``3,459,461-463`` as the page numbers it names, or ``None`` if it is too big."""
+    pages: list[int] = []
+    for item in selection.split(","):
+        if not item:
+            continue
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", item)
+        if not match:
+            return None
+        low = int(match.group(1))
+        high = int(match.group(2) or low)
+        if high < low or len(pages) + (high - low + 1) > _MAX_LISTED_PAGES:
+            return None
+        pages.extend(range(low, high + 1))
+    pages = list(dict.fromkeys(pages))
+    return pages or None
+
+
+def listing_page_links(
+    url: str, cookies: Path | None, pages: list[int], timeout: float = 20.0,
+) -> list[str] | None:
+    """The image-page link of each gallery page, read from the listing pages.
+
+    Listing page ``p`` shows pages ``20p+1`` to ``20p+20`` with a link to each one's
+    ``/s/<hash>/<gid>-<page>``. That is one request per 20 pages, where the
+    extractor's own api.php walk costs about two requests per page from the start
+    of the gallery. ``None`` when the listing cannot be read or lacks a wanted page,
+    so the caller falls back to gallery-dl's own range.
+    """
+    key = gallery_key(url)
+    if key is None:
+        return None
+    gid, token = key
+    host = urllib.parse.urlsplit(url).hostname
+    jar = http.cookiejar.MozillaCookieJar(str(cookies) if cookies else None)
+    if cookies:
+        try:
+            jar.load(ignore_discard=True, ignore_expires=True)
+        except (OSError, http.cookiejar.LoadError):
+            pass
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    links: dict[int, str] = {}
+    for index in sorted({(page - 1) // _LISTING_SIZE for page in pages}):
+        request = urllib.request.Request(
+            f"https://{host}/g/{gid}/{token}/?p={index}",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+        )
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                listing = response.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - a listing that fails falls back to the range
+            return None
+        for image_hash, number in re.findall(
+            rf"https?://[^/\"'\s]+/s/([0-9a-f]+)/{gid}-(\d+)", listing,
+        ):
+            links[int(number)] = f"https://{host}/s/{image_hash}/{gid}-{number}"
+    if any(page not in links for page in pages):
+        return None
+    return [links[page] for page in pages]
+
+
 def _off(value: str) -> bool:
     """Whether a ``dredge.conf`` switch is off (the same spellings as elsewhere)."""
     return value.strip().lower() in ("off", "no", "false", "0", "")
@@ -906,6 +972,19 @@ class Worker:
             _write_dates(path, self._dates)
         return posted
 
+    def _listing_links(self, dl: str, selection: str) -> list[str]:
+        """Image-page links for an e-hentai page list, or ``[]`` to use the range."""
+        if quota_host(dl) != "exhentai.org":
+            return []
+        pages = expand_pages(selection)
+        if pages is None:
+            return []
+        links = listing_page_links(dl, self.paths.cookies, pages)
+        if links is None:
+            self._lane("[gallery-dl] listing did not give every page - using the range")
+            return []
+        return links
+
     def _exhentai_quality(self) -> list[str]:
         """The original-or-resized choice for e-hentai, from ``dredge.conf``.
 
@@ -959,8 +1038,19 @@ class Worker:
         if page is not None:
             if page.isdigit():
                 page = str(max(1, int(page)))
-            self._lane(f"[gallery-dl] page {page} only")
-            args = ["--range", page, *args]
+            links = (
+                self._listing_links(dl, page)
+                if not playlist and args and args[-1] == dl else []
+            )
+            if links:
+                self._lane(
+                    f"[gallery-dl] {len(links)} page(s) from the gallery listing - "
+                    "no api walk"
+                )
+                args = ["--range", "1", *args[:-1], *links]
+            else:
+                self._lane(f"[gallery-dl] page {page} only")
+                args = ["--range", page, *args]
         if playlist and archive:
             result.pages_manifest = Path(str(archive) + ".pages")
             try:

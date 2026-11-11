@@ -134,6 +134,18 @@ def test_known_failed_is_skipped_unless_retrying():
     assert on.failed_skip == 0 and on.urls == [url]
 
 
+def test_a_recorded_post_that_failed_is_retried_as_a_partial():
+    """Some attachments saved (row) and the rest in fail.txt: fetch only the gap."""
+    url = "https://example.com/post/1234567"
+    keys = {"example.com/post/1234567"}
+    plan = build_plan(
+        [url], seen=keys, failed=keys, skip_always=set(), knowledge=knowledge(),
+    )
+    assert plan.downloaded == 0
+    assert plan.failed_skip == 0
+    assert plan.urls == [url]
+
+
 def test_duplicate_lines_are_kept_once_in_order():
     plan = build_plan(
         ["https://example.com/b", "https://example.com/a/", "https://www.example.com/a"],

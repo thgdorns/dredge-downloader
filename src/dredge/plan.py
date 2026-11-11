@@ -99,10 +99,21 @@ def build_plan(
         if not keys:
             continue
         ident = knowledge.seen_id(keys[0])
-        if archive_check and (url in seen or any(key in seen for key in keys)):
-            plan.downloaded += 1
-            continue
-        if archive_check and ident and ident in seen:
+        failed_match = (
+            url in failed
+            or any(key in failed for key in keys)
+            or bool(ident and ident in failed)
+        )
+        recorded = (
+            url in seen
+            or any(key in seen for key in keys)
+            or bool(ident and ident in seen)
+        )
+        # A post recorded AND failed is incomplete: some attachments were saved
+        # (the row) and the rest sits in fail.txt. Retrying it with skip=true
+        # fetches only the missing files, so it must not be dropped as downloaded.
+        partial = failed_match and recorded
+        if archive_check and not partial and recorded:
             plan.downloaded += 1
             continue
         if archive_check and (
@@ -112,11 +123,7 @@ def build_plan(
         ):
             plan.marked_skip += 1
             continue
-        if archive_check and not retry_failed and (
-            url in failed
-            or any(key in failed for key in keys)
-            or (ident and ident in failed)
-        ):
+        if archive_check and not retry_failed and not partial and failed_match:
             plan.failed_skip += 1
             continue
         if any(key in unique for key in keys):

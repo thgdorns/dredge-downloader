@@ -433,12 +433,12 @@ _REPORT_JS = """
     const needle = q.value.trim().toLowerCase();
     for (const row of all) {
       row.style.display =
-        !needle || row.innerText.toLowerCase().includes(needle) ? "" : "none";
+        !needle || row.textContent.toLowerCase().includes(needle) ? "" : "none";
     }
     const idx = key === "value" ? 0 : key === "paths" ? 1 : 2;
     const sorted = all.slice().sort(function (a, b) {
-      const x = a.cells[idx].innerText.toLowerCase();
-      const y = b.cells[idx].innerText.toLowerCase();
+      const x = a.cells[idx].textContent.toLowerCase();
+      const y = b.cells[idx].textContent.toLowerCase();
       return (x < y ? -1 : x > y ? 1 : 0) * dir;
     });
     for (const row of sorted) tbody.appendChild(row);
@@ -454,7 +454,12 @@ _REPORT_JS = """
       apply();
     });
   });
-  q.addEventListener("input", apply);
+  tbody.addEventListener("click", function (event) {
+  if (event.target.closest("a")) return;
+  const row = event.target.closest("tr.row");
+  if (row) row.classList.toggle("open");
+});
+q.addEventListener("input", apply);
   document.getElementById("reset").addEventListener("click", function () {
     q.value = "";
     key = "time";
@@ -595,8 +600,16 @@ def render_report(
             "th{position:sticky;top:0;background:#fff;cursor:pointer;user-select:none;"
             "white-space:nowrap}"
             "th.sorted.asc::after{content:' \\25B2'}th.sorted.desc::after{content:' \\25BC'}"
-            "td.value{white-space:pre-wrap;word-break:break-all}"
-            "td.paths{color:#555;word-break:break-word}"
+            "td.value,td.paths{max-width:0;overflow:hidden;text-overflow:ellipsis;"
+            "white-space:nowrap}"
+            "td.paths{color:#555}"
+            ".path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+            ".path.more{display:none}"
+            "tr.row{cursor:pointer}"
+            "tr.row.open td{max-width:none;overflow:visible;white-space:normal}"
+            "tr.row.open .path{overflow:visible;white-space:normal;word-break:break-all}"
+            "tr.row.open .path.more{display:block}"
+            ".count{color:#666;font-size:.9em}"
             ".author{color:#666;font-size:.9em}"
             ".hint{color:#666;margin:-.6rem 0 1rem;font-size:.9rem}"
             "a{color:#0645ad}code{font-size:.95em}"
@@ -608,7 +621,7 @@ def render_report(
         "</style></head><body>",
         f"<h1>{html.escape(title)}</h1>",
         f'<p class="meta">{len(grouped)} unique value(s) from {files} file(s); generated {stamp}</p>',
-        '<p class="hint">Copy a row\'s value as <code>value&lt;TAB&gt;author</code> for queue.txt.</p>',
+        '<p class="hint">Copy a row\'s value as <code>value&lt;TAB&gt;author</code> for queue.txt. Click a row to show every file.</p>',
         '<div class="controls">',
         '<input id="q" type="search" placeholder="Filter value or path..." aria-label="Filter">',
         '<button id="reset" type="button">Reset</button>',
@@ -618,9 +631,12 @@ def render_report(
         "</tr></thead><tbody>",
     ]
     for value, paths, when in grouped:
+        items = [path for path in paths.split(";") if path]
         cells = "".join(
-            f'<div class="path">{html.escape(path)}</div>'
-            for path in paths.split(";") if path
+            f'<div class="path{" more" if index else ""}">{html.escape(path)}'
+            + (f' <span class="count">({len(items)} files)</span>' if index == 0 and len(items) > 1 else "")
+            + "</div>"
+            for index, path in enumerate(items)
         )
         value_html = _value_html(value)
         author = next((a for a in (author_for(paths, r) for r in roots or []) if a), "")

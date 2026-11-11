@@ -164,8 +164,10 @@ def test_one_row_per_value_with_every_source(tmp_path):
     assert text.count('<td class="value">') == 2
     assert "https://example.com/one" in text
     assert "https://example.com/two" in text
-    assert text.count('a.jpg.json</div>') == 2      # both sidecars, one row per value
-    assert text.count('b.jpg.json</div>') == 2
+    visible = text.split('<script id="scan-data"')[0]
+    assert visible.count('a.jpg.json') == 2      # both sidecars, one row per value
+    assert visible.count('b.jpg.json') == 2
+    assert '<div class="path more">' in visible     # the rest of a row's files
     assert text.count("\tpost") == 2          # value<TAB>author in both rows
     assert 'class="author"' in text
 

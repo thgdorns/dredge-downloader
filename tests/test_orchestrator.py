@@ -1309,6 +1309,50 @@ def test_a_pause_mid_pass_stops_new_lanes(tmp_path, monkeypatch):
     assert records.read_lines(paths.queue) == ["https://example.com/two"]
 
 
+def test_a_429_retry_skips_the_files_the_first_attempt_saved(tmp_path, monkeypatch):
+    """The retry after a rate-limit must not enumerate copies of saved files.
+
+    A 429 run records the files it already wrote, then defers. Re-dispatching the
+    same link with skip=enumerate would write a numbered copy of every one of
+    them, so the retry has to skip what the record says is on disk.
+    """
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    records.write_lines(paths.queue, ["https://example.com/post/1"])
+    calls: list[bool] = []
+
+    class DeferringWorker(FakeWorker):
+        def download(self, url, **kwargs):
+            calls.append(kwargs.get("retry_partial", False))
+            if len(calls) == 1:
+                until = f"{time.time() + 0.2:.0f}|example.com"
+                Path(kwargs["result"]).write_text(
+                    f"DEFER|{until}", encoding="utf-8"
+                )
+                Path(kwargs["archive"]).write_text(
+                    "2026-01-01 00:00:00\texample.com/post/1\ta.png\t1\r\n",
+                    encoding="utf-8",
+                )
+                return f"DEFER|{until}"
+            return super().download(url, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "Worker", DeferringWorker)
+    stats = run_pass(
+        Runtime(paths, settings), Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(), out=lambda message: None,
+    )
+
+    assert stats is not None
+    assert len(calls) == 2
+    assert calls == [False, True]
+    # A restart must still see the post as unfinished.
+    assert records.read_lines(paths.fail) == ["https://example.com/post/1"]
+
+
 def test_a_completion_after_the_pause_writes_nothing(tmp_path, monkeypatch):
     """Once paused, the record files belong to the user.
 

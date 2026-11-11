@@ -276,6 +276,9 @@ def run_pass(
     # Queue lines waiting for e-hentai's off-peak window (see DEFER below), keyed
     # by the whole line so a page fragment is part of the identity.
     deferred: dict[str, float] = {}
+    # URLs a 429 run already recorded some files for. The retry after the window
+    # must skip those files instead of enumerating new copies of them.
+    partial_urls: set[str] = set()
     # The lane-start check below only runs when a link is dispatched. A pass
     # whose links were all dispatched while the disk had room fills it and then
     # sits with nothing pending, so the check never fires again: the pass hangs
@@ -431,7 +434,10 @@ def run_pass(
                           not runtime.archive_check, lane_log, lane_result, lane_archive, slot),
                     kwargs={
                         "spec": spec,
-                        "retry_partial": _partial_retry(runtime, knowledge, url),
+                        "retry_partial": (
+                            _partial_retry(runtime, knowledge, url)
+                            or bool(partial_urls.intersection(knowledge.keys(url)))
+                        ),
                     },
                     daemon=True,
                 )
@@ -646,6 +652,19 @@ def run_pass(
                     deferred[record_line] = max(
                         deferred.get(record_line, 0.0), until
                     )
+                    if rows:
+                        # Files saved before the 429 are on disk and recorded. The
+                        # retry must skip them; with skip=enumerate it would write
+                        # a numbered copy of each instead.
+                        partial_urls.update(knowledge.keys(url))
+                        # The rest of the post is still owed. fail.txt marks it
+                        # incomplete, so a restart retries it as a partial
+                        # (skip=true) instead of trusting the row as finished.
+                        if not records_frozen and not any(
+                            key in runtime.failed for key in knowledge.keys(url)
+                        ):
+                            records.append_lines(paths.fail, [record_line])
+                            _mark_failed(runtime, knowledge, url)
                     if host:
                         if host not in quota_until:
                             out(_line(

@@ -227,9 +227,9 @@ def show_tools_menu(runtime: Runtime) -> None:
     items = [
         menu.MenuItem(
             "1",
-            "url scan       JSON metadata in the default destination -> "
-            "reports/url-scan-*.html (the JSON is deleted; mega/mediafire/"
-            "drive links go to queue.txt)",
+            "url scan       JSON metadata in the default download folders -> "
+            "reports/url-scan.html and passwords.html, all results to date "
+            "(the JSON is deleted; mega/mediafire/drive links go to queue.txt)",
         ),
         menu.MenuItem("2", "record report  fail/skip/offline/downloads HTML in reports/ (opens them)"),
     ]

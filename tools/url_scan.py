@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Scan the default download folder for URLs and passwords, write HTML reports.
 
-This is the standalone URL hunter, wired to dredge: the folder defaults to the
-default destination in ``config/dredge.conf``, the reports land in
-``reports/url-scan-<stamp>.html`` and ``reports/passwords-<stamp>.html``, the
+This is the standalone URL hunter, wired to dredge: the folders default to the
+default destination in ``config/dredge.conf`` and its folder on each fallback
+drive. The reports are ``reports/url-scan.html`` and ``reports/passwords.html``:
+each scan adds to them and they hold every result to date, newest first. The
+per-scan files from before (``url-scan-<stamp>.*``) are read in once. The
 metadata it read is sent to the recycle bin afterwards (its only content of
 interest is what was just extracted), and both reports are opened at the end.
 
@@ -62,13 +64,26 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from dredge.config import Paths, Settings
-from dredge.destinations import apply_fallback
+from dredge.destinations import apply_fallback, drive_letters
 
 ROOT = Path(__file__).resolve().parent.parent
 
 # What a default scan reads: yt-dlp descriptions and the JSON sidecars
 # pawchive/kemono write next to every file.
 DEFAULT_EXTENSIONS = (".description", ".json")
+
+# One report per kind, rewritten by every scan with all results to date. The
+# rows are kept in a data block inside the page, so the HTML is the record.
+URL_REPORT = "url-scan.html"
+PASSWORD_REPORT = "passwords.html"
+_DATA_RE = re.compile(
+    r'<script id="scan-data" type="application/json">(.*?)</script>', re.DOTALL
+)
+_LEGACY_STAMP = re.compile(r"(?:url-scan|passwords)-(\d{8})-(\d{6})\.(?:html|tsv)$")
+_LEGACY_ROW = re.compile(
+    r'<tr class="row"><td class="value">(.*?)</td><td class="paths">(.*?)</td></tr>',
+    re.DOTALL,
+)
 
 # Links that are queued instead of reported: each one names a file the post is
 # handing out, so dredge fetches it directly into the folder the link was found
@@ -412,15 +427,15 @@ _REPORT_JS = """
   const tbody = table.tBodies[0];
   const all = Array.from(tbody.rows);
   const q = document.getElementById("q");
-  let key = "value";
-  let dir = 1;
+  let key = "time";
+  let dir = -1;
   function apply() {
     const needle = q.value.trim().toLowerCase();
     for (const row of all) {
       row.style.display =
         !needle || row.innerText.toLowerCase().includes(needle) ? "" : "none";
     }
-    const idx = key === "value" ? 0 : 1;
+    const idx = key === "value" ? 0 : key === "paths" ? 1 : 2;
     const sorted = all.slice().sort(function (a, b) {
       const x = a.cells[idx].innerText.toLowerCase();
       const y = b.cells[idx].innerText.toLowerCase();
@@ -442,8 +457,8 @@ _REPORT_JS = """
   q.addEventListener("input", apply);
   document.getElementById("reset").addEventListener("click", function () {
     q.value = "";
-    key = "value";
-    dir = 1;
+    key = "time";
+    dir = -1;
     document.querySelectorAll("th[data-key]").forEach(function (th) {
       th.classList.remove("sorted", "asc", "desc");
     });
@@ -452,6 +467,85 @@ _REPORT_JS = """
   apply();
 })();
 """
+
+
+def _stamp_time(name: str) -> str:
+    """``url-scan-20261110-194936.html`` -> ``2026-11-10 19:49:36``."""
+    match = _LEGACY_STAMP.search(name)
+    if not match:
+        return ""
+    day, clock = match.groups()
+    return f"{day[:4]}-{day[4:6]}-{day[6:]} {clock[:2]}:{clock[2:4]}:{clock[4:]}"
+
+
+def _legacy_rows(reports: Path, kind: str) -> list[tuple[str, str, str]]:
+    """Rows from the per-scan files written before there was one report per kind."""
+    prefix = "url-scan" if kind == "url" else "passwords"
+    found: list[tuple[str, str, str]] = []
+    names = sorted(reports.glob(f"{prefix}-*.html")) + sorted(reports.glob(f"{prefix}-*.tsv"))
+    for path in names:
+        when = _stamp_time(path.name)
+        if not when:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.suffix == ".tsv":
+            for line in text.splitlines():
+                value, _, source = line.partition("\t")
+                if value.strip() and source.strip():
+                    found.append((value.strip(), source.strip(), when))
+            continue
+        for value_cell, paths_cell in _LEGACY_ROW.findall(text):
+            value_cell = value_cell.split('<span class="author">', 1)[0]
+            link = re.search(r'<a href="([^"]*)"', value_cell)
+            code = re.search(r"<code>(.*?)</code>", value_cell, re.DOTALL)
+            if link:
+                value = html.unescape(link.group(1))
+            elif code:
+                value = html.unescape(code.group(1))
+            else:
+                value = html.unescape(value_cell.strip())
+            for source in re.findall(r'<div class="path">(.*?)</div>', paths_cell):
+                found.append((value, html.unescape(source), when))
+    return found
+
+
+def _stored_rows(path: Path) -> list[tuple[str, str, str]]:
+    """The results a report already holds, read back from its data block."""
+    if not path.exists():
+        return []
+    match = _DATA_RE.search(path.read_text(encoding="utf-8", errors="replace"))
+    if not match:
+        return []
+    return [(row["value"], row["path"], row["time"]) for row in json.loads(match.group(1))]
+
+
+def merge_results(*sources: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    """One row per (value, source file); the earliest time it was found wins."""
+    earliest: dict[tuple[str, str], str] = {}
+    for rows in sources:
+        for value, source, when in rows:
+            key = (value, source)
+            if key not in earliest or when < earliest[key]:
+                earliest[key] = when
+    return [(value, source, when) for (value, source), when in earliest.items()]
+
+
+def group_rows(flat: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    """One table row per value, newest first: ``(value, sources joined by ;, time)``."""
+    grouped: dict[str, list] = {}
+    for value, source, when in flat:
+        entry = grouped.setdefault(value, [[], when])
+        if source not in entry[0]:
+            entry[0].append(source)
+        entry[1] = min(entry[1], when)
+    rows = [(value, ";".join(sources), when) for value, (sources, when) in grouped.items()]
+    rows.sort(key=lambda row: row[2], reverse=True)
+    return rows
+
+
+def _data_json(flat: list[tuple[str, str, str]]) -> str:
+    data = [{"value": value, "path": source, "time": when} for value, source, when in flat]
+    return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
 
 
 def _value_html(value: str) -> str:
@@ -464,11 +558,12 @@ def _value_html(value: str) -> str:
 
 def render_report(
     title: str,
-    rows: list[tuple[str, str]],
+    flat: list[tuple[str, str, str]],
     *,
     files: int,
     generated: str | None = None,
-    root: Path | None = None,
+    roots: list[Path] | None = None,
+    show=lambda value: True,
 ) -> str:
     """One self-contained sortable/filterable HTML table.
 
@@ -476,6 +571,7 @@ def render_report(
     and the first subfolder it came from (the author), so the cell can be
     copied straight into ``queue.txt`` as ``value<TAB>author``.
     """
+    grouped = [row for row in group_rows(flat) if show(row[0])]
     stamp = generated or time.strftime("%Y-%m-%d %H:%M")
     parts = [
         "<!doctype html>",
@@ -511,33 +607,35 @@ def render_report(
         ),
         "</style></head><body>",
         f"<h1>{html.escape(title)}</h1>",
-        f'<p class="meta">{len(rows)} unique value(s) from {files} file(s); generated {stamp}</p>',
+        f'<p class="meta">{len(grouped)} unique value(s) from {files} file(s); generated {stamp}</p>',
         '<p class="hint">Copy a row\'s value as <code>value&lt;TAB&gt;author</code> for queue.txt.</p>',
         '<div class="controls">',
         '<input id="q" type="search" placeholder="Filter value or path..." aria-label="Filter">',
         '<button id="reset" type="button">Reset</button>',
         "</div>",
         '<table id="t"><thead><tr>',
-        '<th data-key="value">Value</th><th data-key="paths">Found in</th>',
+        '<th data-key="value">Value</th><th data-key="paths">Found in</th><th data-key="time" class="sorted desc">Found at</th>',
         "</tr></thead><tbody>",
     ]
-    for value, paths in rows:
+    for value, paths, when in grouped:
         cells = "".join(
             f'<div class="path">{html.escape(path)}</div>'
             for path in paths.split(";") if path
         )
         value_html = _value_html(value)
-        author = author_for(paths, root)
+        author = next((a for a in (author_for(paths, r) for r in roots or []) if a), "")
         if author:
             value_html += f'<span class="author">\t{html.escape(author)}</span>'
         parts.append(
             '<tr class="row">'
             f'<td class="value">{value_html}</td>'
             f'<td class="paths">{cells}</td>'
+            f'<td class="time">{html.escape(when)}</td>'
             "</tr>"
         )
     parts.extend([
         "</tbody></table>",
+        f'<script id="scan-data" type="application/json">{_data_json(flat)}</script>',
         "<script>",
         _REPORT_JS,
         "</script>",
@@ -549,14 +647,15 @@ def render_report(
 def write_html(
     path: Path,
     title: str,
-    rows: list[tuple[str, str]],
+    flat: list[tuple[str, str, str]],
     *,
     files: int,
-    root: Path | None = None,
+    roots: list[Path] | None = None,
+    show=lambda value: True,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        render_report(title, rows, files=files, root=root),
+        render_report(title, flat, files=files, roots=roots, show=show),
         encoding="utf-8",
         newline="",
     )
@@ -566,10 +665,30 @@ def write_html(
 # Dredge wiring
 # --------------------------------------------------------------------------
 
-def default_destination(root: Path) -> Path:
-    """The default destination in config/dredge.conf, fallback drive included."""
+def default_destinations(root: Path) -> list[Path]:
+    """The default destination and its folder on each fallback drive that exists."""
     settings = apply_fallback(Settings.load(Paths(root)))
-    return settings.destinations[settings.default_dest].path
+    base = Path(settings.destinations[settings.default_dest].path)
+    tail = base.relative_to(base.anchor)
+    found = [base]
+    for drive in drive_letters(",".join(settings.dest_fallback)):
+        found.append(Path(drive + "\\") / tail)
+    unique: list[Path] = []
+    for candidate in found:
+        if candidate.is_dir() and candidate not in unique:
+            unique.append(candidate)
+    return unique
+
+
+def folder_of(source: str, folders: list[Path]) -> Path | None:
+    """The scanned folder a source file sits under."""
+    for folder in folders:
+        try:
+            Path(source).relative_to(folder)
+        except ValueError:
+            continue
+        return folder
+    return None
 
 
 def open_report(path: Path) -> None:
@@ -687,11 +806,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "folder", nargs="?", default=None,
-        help="folder to scan (default: the default destination in dredge.conf)",
+        help="folder to scan (default: the default destination and its fallback-drive folders)",
     )
     parser.add_argument(
         "-o", "--output", default=None,
-        help="output HTML path (default: reports/url-scan-<stamp>.html)",
+        help="URL report path (default: reports/url-scan.html)",
     )
     parser.add_argument(
         "-e", "--ext", "--extensions", nargs="+", default=None,
@@ -771,12 +890,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.folder:
         folder = Path(args.folder).expanduser()
+        if not folder.exists():
+            print(f"error: no such folder: {folder}", file=sys.stderr)
+            return 2
+        folders = [folder.resolve()]
     else:
-        folder = default_destination(root)
-    if not folder.exists():
-        print(f"error: no such folder: {folder}", file=sys.stderr)
-        return 2
-    folder = folder.resolve()
+        folders = default_destinations(root)
+        if not folders:
+            print("error: no default download folder exists", file=sys.stderr)
+            return 2
 
     if args.output:
         output = Path(args.output).expanduser()
@@ -784,11 +906,10 @@ def main(argv: list[str] | None = None) -> int:
             output = (root / output).resolve()
         if output.suffix.lower() not in (".html", ".htm"):
             output = output.with_suffix(".html")
-        stamp = time.strftime("%Y%m%d-%H%M%S")
     else:
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        output = root / "reports" / f"url-scan-{stamp}.html"
-    passwords_output = output.parent / f"passwords-{stamp}.html"
+        output = root / "reports" / URL_REPORT
+    passwords_output = output.parent / PASSWORD_REPORT
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
 
     if args.ext is None:
         exts: set[str] | None = set(DEFAULT_EXTENSIONS)
@@ -796,12 +917,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         exts = normalise_extensions(args.ext)
         sidecar_only = False
-    files = iter_files(
-        folder, exts, not args.no_recursive, args.exclude, sidecar_only
-    )
+    files = list(dict.fromkeys(
+        path
+        for folder in folders
+        for path in iter_files(
+            folder, exts, not args.no_recursive, args.exclude, sidecar_only
+        )
+    ))
 
-    rows: list[tuple[str, str]] = []
-    password_rows: list[tuple[str, str]] = []
+    rows: list[tuple[str, str, str]] = []
+    password_rows: list[tuple[str, str, str]] = []
     scanned: list[Path] = []
     skipped_large = 0
     skipped_binary = 0
@@ -832,36 +957,49 @@ def main(argv: list[str] | None = None) -> int:
         for url in extract_urls(text):
             if args.html_entities:
                 url = html.unescape(url)
-            rows.append((url, full_path))
+            rows.append((url, full_path, now))
 
         if not args.no_passwords:
             for value in extract_passwords(text):
-                password_rows.append((value, full_path))
+                password_rows.append((value, full_path, now))
 
-    table = merge_rows(rows)
-    password_table = merge_rows(password_rows)
-    if not args.no_sort:
-        table.sort(key=lambda row: (row[1].split(";", 1)[0].lower(), row[0]))
-        password_table.sort(
-            key=lambda row: (row[1].split(";", 1)[0].lower(), row[0])
-        )
+    # Every report keeps all results to date: what it held, what the older
+    # per-scan files hold, and what this scan found.
+    stored_urls = merge_results(
+        _stored_rows(output), _legacy_rows(output.parent, "url"), rows,
+    )
+    stored_passwords = merge_results(
+        _stored_rows(passwords_output), _legacy_rows(output.parent, "passwords"),
+        password_rows,
+    )
 
-    # File-host links are the point of the scan: they are queued into the
-    # author folder they were found under (the first subfolder beneath the scan
-    # root), and leave the report.
-    report_rows: list[tuple[str, str]] = []
+    # File-host links are the point of the scan: they are queued into the author
+    # folder they were found under (the first subfolder beneath the scanned
+    # folder), and leave the report.
     queue_rows: list[tuple[str, str]] = []
-    for url, paths in table:
-        if args.no_queue or not is_filehost(url):
-            report_rows.append((url, paths))
-            continue
-        author = author_for(paths, folder)
-        destination = folder / author if author else folder
-        queue_rows.append((url, str(destination)))
+    if not args.no_queue:
+        for url, source, _ in rows:
+            if not is_filehost(url):
+                continue
+            home = folder_of(source, folders)
+            if home is None:
+                continue
+            author = author_of(Path(source), home)
+            destination = home / author if author else home
+            queue_rows.append((url, str(destination)))
 
-    write_html(output, "URL scan", report_rows, files=len(scanned), root=folder)
+    def url_shown(value: str) -> bool:
+        return args.no_queue or not is_filehost(value)
+
+    write_html(
+        output, "URL scan", stored_urls, files=len(scanned), roots=folders,
+        show=url_shown,
+    )
     if not args.no_passwords:
-        write_html(passwords_output, "Passwords", password_table, files=len(scanned))
+        write_html(
+            passwords_output, "Passwords", stored_passwords, files=len(scanned),
+            roots=folders,
+        )
 
     queued = 0
     already = 0
@@ -881,17 +1019,23 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.quiet:
         print(
-            f"scanned {len(files)} file(s) under {folder}, found "
-            f"{len(table)} URL(s) in {len(rows)} row(s)"
+            f"scanned {len(files)} file(s) in {len(folders)} folder(s): "
+            + "; ".join(str(f) for f in folders)
         )
-        print(f"report: {output}")
+        print(
+            f"found {len(rows)} URL row(s) in this scan; report holds "
+            f"{len(stored_urls)} result(s): {output}"
+        )
         if queued or queue_rows:
             print(
                 f"queued {queued} file-host link(s) into {queued_path}"
                 + (f" ({already} already queued)" if already else "")
             )
         if not args.no_passwords:
-            print(f"passwords: {len(password_table)} -> {passwords_output}")
+            print(
+                f"passwords: {len(password_rows)} found in this scan; report holds "
+                f"{len(stored_passwords)} result(s): {passwords_output}"
+            )
         if trashed:
             print(f"moved {trashed} metadata file(s) to the recycle bin")
         if leftovers:

@@ -80,7 +80,7 @@ def test_the_scan_ignores_attachment_urls(tmp_path):
     ])
 
     assert code == 0
-    report = next((tmp_path / "reports").glob("url-scan-*.html"))
+    report = (tmp_path / "reports" / "url-scan.html")
     text = report.read_text(encoding="utf-8")
     assert "https://example.com/post" in text
     assert "cdn.example.com" not in text
@@ -135,8 +135,8 @@ def test_the_scan_writes_a_password_report(tmp_path):
 
     assert code == 0
     reports = tmp_path / "reports"
-    urls = next(reports.glob("url-scan-*.html")).read_text(encoding="utf-8")
-    passwords = next(reports.glob("passwords-*.html")).read_text(encoding="utf-8")
+    urls = (reports / "url-scan.html").read_text(encoding="utf-8")
+    passwords = (reports / "passwords.html").read_text(encoding="utf-8")
     assert "https://example.com/post" in urls
     assert "hunter2" in passwords
     assert "example.com" not in passwords
@@ -158,14 +158,14 @@ def test_one_row_per_value_with_every_source(tmp_path):
         "--keep-metadata", "--no-open", "-q",
     ])
 
-    text = next((tmp_path / "reports").glob("url-scan-*.html")).read_text(
+    text = (tmp_path / "reports" / "url-scan.html").read_text(
         encoding="utf-8")
     assert text.count('<tr class="row">') == 2
     assert text.count('<td class="value">') == 2
     assert "https://example.com/one" in text
     assert "https://example.com/two" in text
-    assert text.count("a.jpg.json") == 2      # both sidecars, one row per value
-    assert text.count("b.jpg.json") == 2
+    assert text.count('a.jpg.json</div>') == 2      # both sidecars, one row per value
+    assert text.count('b.jpg.json</div>') == 2
     assert text.count("\tpost") == 2          # value<TAB>author in both rows
     assert 'class="author"' in text
 
@@ -191,11 +191,11 @@ def test_file_host_links_are_queued_into_their_folder(tmp_path):
         f"https://drive.google.com/file/d/abc/view\t{folder}",
         f"https://mega.nz/file/xyz#key\t{folder}",
     ]
-    report = next((tmp_path / "reports").glob("url-scan-*.html")).read_text(
+    report = (tmp_path / "reports" / "url-scan.html").read_text(
         encoding="utf-8")
     assert "example.com/keep" in report
-    assert "drive.google.com" not in report
-    assert "mega.nz" not in report
+    assert 'href="https://drive.google.com' not in report
+    assert 'href="https://mega.nz' not in report
 
 
 def test_no_queue_keeps_the_file_host_links_in_the_report(tmp_path):
@@ -212,7 +212,7 @@ def test_no_queue_keeps_the_file_host_links_in_the_report(tmp_path):
     ])
 
     assert not (tmp_path / "data" / "queue.txt").exists()
-    report = next((tmp_path / "reports").glob("url-scan-*.html")).read_text(
+    report = (tmp_path / "reports" / "url-scan.html").read_text(
         encoding="utf-8")
     assert "drive.google.com/file/d/abc/view" in report
 

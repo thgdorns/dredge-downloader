@@ -206,7 +206,7 @@ def show_dredge_menu(
             "1", "checks    records check, retry failed/skipped, skip failed, probe files, lanes, pause"
         ),
         menu.MenuItem("2", "files     downloads.tsv, queue.txt, fail.txt, offline.txt, skip.txt, run log"),
-        menu.MenuItem("3", "tools     url scan (JSON -> reports/), record report (fail/skip/offline/downloads HTML)"),
+        menu.MenuItem("3", "tools     url scan (JSON -> reports/), record report (fail/skip/offline/downloads HTML), duplicate sweep"),
     ]
     while True:
         choice = menu.select("dredge menu", items)
@@ -232,6 +232,11 @@ def show_tools_menu(runtime: Runtime) -> None:
             "(the JSON is deleted; mega/mediafire/drive links go to queue.txt)",
         ),
         menu.MenuItem("2", "record report  fail/skip/offline/downloads HTML in reports/ (opens them)"),
+        menu.MenuItem(
+            "3",
+            "duplicate sweep  delete <name>.N.<ext> copies in the download folders "
+            "(recycle bin)",
+        ),
     ]
     while True:
         choice = menu.select("tools", items, close="back")
@@ -241,6 +246,8 @@ def show_tools_menu(runtime: Runtime) -> None:
             run_url_scan(runtime)
         elif choice == "2":
             run_record_report(runtime)
+        elif choice == "3":
+            run_duplicate_sweep(runtime)
 
 
 def run_url_scan(runtime: Runtime) -> None:
@@ -269,6 +276,35 @@ def run_record_report(runtime: Runtime) -> None:
         return
     for name, path in written.items():
         _say(f"{name}: {path}", "green")
+
+
+def run_duplicate_sweep(runtime: Runtime) -> None:
+    """Run ``tools/duplicate-sweep.py``: list the copies, ask, then delete them."""
+    script = runtime.paths.tools / "duplicate-sweep.py"
+    if not script.exists():
+        _say(f"missing: {script}", "yellow")
+        return
+    _say("looking for <name>.N.<ext> copies in the download folders ...", "darkgray")
+    command = [sys.executable, str(script), "--root", str(runtime.paths.root)]
+    try:
+        code = subprocess.call(command)
+    except OSError as exc:
+        _say(f"could not run it: {exc}", "red")
+        return
+    if code != 0:
+        _say(f"duplicate sweep exited with {code}.", "red")
+        return
+    answer = menu.prompt_line("    delete these copies? (y/N) ").strip().lower()
+    if answer not in ("y", "yes"):
+        _say("nothing deleted.", "darkgray")
+        return
+    try:
+        code = subprocess.call([*command, "--apply"])
+    except OSError as exc:
+        _say(f"could not run it: {exc}", "red")
+        return
+    if code != 0:
+        _say(f"duplicate sweep exited with {code}.", "red")
 
 
 def retry_skipped(runtime: Runtime, knowledge: Knowledge) -> None:

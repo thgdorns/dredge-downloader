@@ -28,6 +28,7 @@ from .destinations import (
 from .engines import Engines, lane_status, lane_status_tail
 from .lanes import LaneBoard
 from .plan import build_plan, order_by_destination, read_queue, split_line
+from .tui import PAUSED_MESSAGE
 from .urls import Knowledge, quota_host
 from .worker import Worker
 
@@ -308,12 +309,7 @@ def run_pass(
                 if not settings.dry_run:
                     _save_queue(paths, remaining, ordered)
                 records_frozen = True
-                out(_line(
-                    stamp,
-                    "paused: the queue is saved - copied URLs still go into "
-                    "queue.txt; the other record files are settled until you resume.",
-                    "yellow",
-                ))
+                out(_line(stamp, PAUSED_MESSAGE, "yellow"))
             if records_frozen and not active:
                 # A pause always ends the pass: resuming re-reads the files, so
                 # whatever was edited in the meantime is what gets downloaded.
@@ -1239,11 +1235,16 @@ def _sleep(
     def open_menu() -> None:
         if board:
             board.stop()
+        was_paused = runtime.paths.paused.exists()
         try:
             show_dredge_menu(runtime, knowledge)
         finally:
             if board:
                 board.start()
+            # The menu clears the screen: say where the run stands again.
+            if was_paused and runtime.paths.paused.exists():
+                stamp_text = paint.blue(f"[{time.strftime('%H:%M:%S')}]")
+                say(f"{stamp_text} {paint.yellow(PAUSED_MESSAGE)}", runtime.paths)
 
     def toggle() -> None:
         stamp_text = paint.blue(f"[{time.strftime('%H:%M:%S')}]")

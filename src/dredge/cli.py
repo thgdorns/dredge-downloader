@@ -26,7 +26,7 @@ from .lock import AlreadyRunning, InstanceLock
 from .orchestrator import drain_clipboard, run_pass
 from .plan import split_line
 from .probe import run_mode
-from .tui import show_dredge_menu, toggle_paused
+from .tui import PAUSED_MESSAGE, show_dredge_menu, toggle_paused
 from .urls import Knowledge
 from .worker import Worker
 
@@ -481,6 +481,7 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
         if opened:
             return
         opened.append(True)
+        was_paused = paths.paused.exists()
         try:
             show_dredge_menu(
                 runtime, knowledge,
@@ -488,6 +489,10 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
             )
         finally:
             opened.clear()
+            # The menu clears the screen: say where the run stands again, so
+            # coming back to a paused queue is not a blank prompt.
+            if was_paused and paths.paused.exists():
+                print(f"{_ts()} {paint.yellow(PAUSED_MESSAGE)}")
 
     def toggle() -> None:
         try:
@@ -510,13 +515,7 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
     while True:
         if paths.paused.exists():
             if not runtime.pause_shown:
-                message = (
-                    "downloads are paused - copied URLs go straight to queue.txt, "
-                    "so each can get its subfolder (URL<TAB>name) before they "
-                    "resume. fail.txt, skip.txt and offline.txt are settled and "
-                    "safe to edit (P or menu 1 -> 7 resumes)."
-                )
-                print(f"{_ts()} {paint.yellow(message)}")
+                print(f"{_ts()} {paint.yellow(PAUSED_MESSAGE)}")
                 runtime.pause_shown = True
             # Only queue.txt grows while paused: a copied URL is written there
             # now, so it can be edited before the pass reads the queue again.

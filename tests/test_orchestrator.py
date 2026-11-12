@@ -1281,6 +1281,48 @@ def test_a_copied_url_reaches_queue_txt_while_paused(tmp_path, monkeypatch):
     assert records.read_lines(paths.clip_inbox) == []
 
 
+def test_returning_from_the_menu_says_the_run_is_still_paused(tmp_path, monkeypatch, capsys):
+    """The menu clears the screen, so coming back to a paused queue must say so.
+
+    One wording covers the pause key, the settle and this reprint, so the state
+    is never a blank prompt after the menu closes.
+    """
+    from dredge import cli
+    from dredge.engines import Engines
+    from dredge.tui import PAUSED_MESSAGE
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    runtime = Runtime(paths, settings)
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    paths.paused.touch()
+
+    monkeypatch.setattr(cli, "_start_capture", lambda runtime: None)
+    monkeypatch.setattr(cli, "show_dredge_menu", lambda *args, **kwargs: None)
+
+    class Stop(Exception):
+        pass
+
+    def menu_round_trip(seconds, on_menu=None, on_pause=None):
+        # open and close the menu while paused, then let the loop resume
+        on_menu()
+        paths.paused.unlink(missing_ok=True)
+
+    def resume(*args, **kwargs):
+        raise Stop
+
+    monkeypatch.setattr(cli.menu, "wait", menu_round_trip)
+    monkeypatch.setattr(cli, "run_pass", resume)
+
+    with pytest.raises(Stop):
+        cli.run_loop(runtime, knowledge, Engines())
+
+    printed = capsys.readouterr().out
+    # once when the paused loop starts, once when the menu hands the screen back
+    assert printed.count(PAUSED_MESSAGE) == 2
+
+
 def test_a_pause_mid_pass_stops_new_lanes(tmp_path, monkeypatch):
     paths = Paths(tmp_path)
     paths.ensure()

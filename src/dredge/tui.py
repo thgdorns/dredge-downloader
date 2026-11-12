@@ -23,6 +23,14 @@ def _say(message: str, color: str = "") -> None:
     print(f"    {paint.paint(message, color)}")
 
 
+# One wording for every "you are paused" moment: the pause key, the moment the
+# record files settle, and coming back from the menu while still paused.
+PAUSED_MESSAGE = (
+    "downloads paused - copied URLs go into queue.txt (URL<TAB>name); the record "
+    "files settle in a moment and are then safe to edit. P resumes."
+)
+
+
 def toggle_paused(runtime: Runtime, knowledge: Knowledge) -> tuple[bool, str]:
     """Pause or resume downloads; returns ``(now_paused, message)``.
 
@@ -43,7 +51,7 @@ def toggle_paused(runtime: Runtime, knowledge: Knowledge) -> tuple[bool, str]:
     pause.parent.mkdir(parents=True, exist_ok=True)
     pause.touch()
     runtime.pause_shown = True
-    return True, "downloads paused - the record files are settled in a moment; press P to resume."
+    return True, PAUSED_MESSAGE
 
 
 def show_checks_menu(

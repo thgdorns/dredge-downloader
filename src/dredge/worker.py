@@ -482,7 +482,13 @@ def file_records(
             continue
         seen.add(path)
         p = Path(path)
-        if not p.is_file():
+        if not have_manifest and not p.is_file():
+            # Parsed text also carries lines the engine printed before a fetch
+            # (a start line, a merged-away intermediate), so there only a file
+            # that is on disk counts. A manifest line is the engine's own
+            # report of a finished file: it is kept even when the file is not
+            # there under that name any more (pixiv ugoira: the zip it fetched
+            # is converted to a .webm and deleted).
             continue
         try:
             size = p.stat().st_size
@@ -1151,7 +1157,12 @@ class Worker:
             result.page_ids or media or (made and not skipped and not metadata_only)
         )
         partial = bool(media) and gdl_err and not playlist and not dry
-        if (exit_ok and not gdl_err and content) or partial:
+        # A non-zero exit is not proof that nothing was written: the pixiv ugoira
+        # postprocessor converts the fetched zip to a .webm after the download
+        # itself finished, and a kill or a failing ffmpeg leaves a clean log, a
+        # finished file the engine reported, and a non-zero code. The engine's
+        # own report wins over its exit status.
+        if ((exit_ok or media) and not gdl_err and content) or partial:
             result.engine = "gallery-dl"
             result.partial = partial
             if dl_rule and dl_rule.description and not playlist:

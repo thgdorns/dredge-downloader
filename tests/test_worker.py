@@ -1219,6 +1219,25 @@ def test_gallery_dl_skip_lines_are_not_a_download(tmp_path, monkeypatch):
     assert not record.exists() or 'clip.mp4' not in record.read_text(encoding='utf-8')
 
 
+def test_gallery_dl_reported_file_is_recorded_despite_a_nonzero_exit(
+    tmp_path, monkeypatch
+):
+    """A file the engine reported is a download even if the process failed.
+
+    A pixiv ugoira is fetched as a zip and converted to .webm afterwards; the
+    conversion prints nothing, so a stall kill leaves a clean log, a finished
+    file and a non-zero exit code. The engine's own report is the record.
+    """
+    verdict, root = run(tmp_path, monkeypatch, {
+        'gdl': {'rc': 1, 'files': ['clip.webm'], 'size': 4096},
+    })
+
+    assert verdict == 'OK|gallery-dl'
+    row = (root / 'lane1.archive').read_text(encoding='utf-8')
+    assert 'clip.webm' in row
+    assert '4096' in row
+
+
 def test_gallery_dl_archived_file_missing_here_is_not_recorded(
     tmp_path, monkeypatch
 ):

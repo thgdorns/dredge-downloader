@@ -48,6 +48,25 @@
       ]
     },
     {
+      "id": "gdl-ecchi-iwara",
+      "title": "ecchi.iwara.tv video pages are rewritten to iwara.tv/video/<id>: gallery-dl matches /videos/<id> as a tag feed",
+      "engine": "gallery-dl",
+      "added": "2026-10-23",
+      "where": [
+        "config/sites.txt:ecchi.iwara.tv",
+        "config/mirrors.txt"
+      ],
+      "retire_when": "gallery-dl extracts ecchi.iwara.tv/videos/<id> as that one video (gallery-dl -v says IwaraVideoExtractor, not IwaraTagExtractor); the rewrite can then go",
+      "issue": "https://github.com/mikf/gallery-dl/issues/9861",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 90,
+          "last_verified": "2026-11-14"
+        }
+      ]
+    },
+    {
       "id": "yt-locale",
       "title": "Locale tube hosts are rewritten to the bare domain before yt-dlp sees them",
       "engine": "yt-dlp",
@@ -157,7 +176,7 @@
     {
       "id": "gallery-dl#9861",
       "url": "https://github.com/mikf/gallery-dl/issues/9861",
-      "title": "ecchi.iwara.tv unsupported"
+      "title": "ecchi.iwara.tv: host accepted, /videos/<id> still a feed"
     }
   ]
 }

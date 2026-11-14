@@ -91,6 +91,7 @@ def test_checks_menu_reports_the_current_switches(tmp_path, monkeypatch):
     assert "lanes" in text
     assert "pause/resume" in text
     assert "strict mode     [OFF]" in text
+    assert "sleep on low disk  [OFF]" in text
     # ON is Gray, OFF is Yellow: the legacy menu warned about a disabled check
     assert colors[0] == "gray"
 
@@ -103,6 +104,20 @@ def test_strict_mode_option_toggles(tmp_path, monkeypatch):
     tui.show_checks_menu(runtime, knowledge)
 
     assert runtime.strict_generic is True
+
+
+def test_sleep_on_low_disk_option_toggles_for_this_run_only(tmp_path, monkeypatch):
+    paths, runtime, knowledge = setup(tmp_path)
+    answers = iter(["9", None])
+    monkeypatch.setattr(tui.menu, "select", lambda *a, **k: next(answers, None))
+
+    tui.show_checks_menu(runtime, knowledge)
+
+    # Opt-in per run: the switch lives on the runtime, never in dredge.conf,
+    # so every start begins with it off.
+    assert runtime.sleep_when_no_space is True
+    text = paths.settings.read_text(encoding="utf-8") if paths.settings.exists() else ""
+    assert "sleep_when_no_space" not in text
 
 
 def test_toggle_paused_flips_the_flag_and_reports_it(tmp_path):

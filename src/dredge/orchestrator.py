@@ -63,6 +63,9 @@ class PassStats:
     parked: int = 0
     log: Path | None = None
     started: datetime = field(default_factory=_local_now)
+    # True when the pass ended because no drive had dest_fallback_below_gb free:
+    # the caller can put the machine to sleep instead of starting another pass.
+    stopped_for_space: bool = False
 
     @property
     def ok_total(self) -> int:
@@ -286,6 +289,12 @@ def run_pass(
     # on lanes that cannot write, and the fallback drive is never used. Track
     # the destinations in use and re-check them on a timer as well.
     dest_roots: set[str] = set()
+    # Drives already announced as full in this pass. ``_fallback`` clears
+    # ``full_dests`` when it switches drives, which used to re-announce the same
+    # drive on every dispatch; and a queue line can name its own subfolder (a
+    # tab suffix), so one full drive can be reached by a dozen different paths.
+    # The message names only the drive, so one line per drive is enough.
+    space_warned: set[str] = set()
     space_at = time.monotonic()
     progress_at = time.monotonic()
     progress_last: dict[int, tuple[str, bool]] = {}
@@ -293,6 +302,23 @@ def run_pass(
     # Set when a pause is seen: the queue is written once more, then the four
     # text files are left alone for the rest of the pass (see the loop below).
     records_frozen = False
+    # Set when no destination drive has the configured free space left: no new
+    # link starts, and the pass ends once the running lanes are done.
+    stop_space = False
+
+    def stop_for_space() -> None:
+        """Announce once that no drive has room and end the pass after the lanes."""
+        nonlocal stop_space
+        if stop_space:
+            return
+        stop_space = True
+        stats.stopped_for_space = True
+        message = (
+            f"Stopping: no drive has {settings.dest_fallback_below_gb:.0f}+ GB free "
+            "- pausing pass."
+        )
+        out(_line(stamp, message, "red"))
+        _log_line(stats.log, f"[{stamp()}] {message}")
 
     board = _make_board(out)
     if board:
@@ -313,6 +339,10 @@ def run_pass(
             if records_frozen and not active:
                 # A pause always ends the pass: resuming re-reads the files, so
                 # whatever was edited in the meantime is what gets downloaded.
+                break
+            if stop_space and not active:
+                # Every drive is below the configured minimum: the pass ends as
+                # soon as the lanes that were already running have finished.
                 break
             if quota_until:
                 now_quota = time.time()
@@ -343,25 +373,41 @@ def run_pass(
                         root for root in dest_roots
                         if 0 <= free_gb(root) < SPACE_STOP_GB
                     )
+                    # Use the config threshold (dest_fallback_below_gb) rather
+                    # than SPACE_STOP_GB so the stop condition matches the
+                    # "minimum free disk space" configured for fallback. An
+                    # unmounted drive reports -1 and counts as full: nothing can
+                    # be written there anyway.
+                    all_below = all(
+                        free_gb(root) < settings.dest_fallback_below_gb
+                        for root in dest_roots
+                    )
                     fresh = [root for root in low if root not in full_dests]
                     if fresh:
                         root = fresh[0]
                         full_dests.add(root)
                         free = free_gb(root)
-                        message = (
-                            f"Stopping: only {free:.0f} GB free on "
-                            f"{Path(root).anchor} - its links stay queued."
-                        )
-                        out(_line(stamp, message, "yellow"))
-                        _log_line(stats.log, f"[{stamp()}] {message}")
+                        drive = str(Path(root).anchor).lower() or root
+                        if drive not in space_warned:
+                            space_warned.add(drive)
+                            message = (
+                                f"Stopping: only {free:.0f} GB free on "
+                                f"{Path(root).anchor} - its links stay queued."
+                            )
+                            out(_line(stamp, message, "yellow"))
+                            _log_line(stats.log, f"[{stamp()}] {message}")
                         refreshed = _fallback(runtime, settings, out, stamp)
                         if refreshed is not settings:
                             settings = refreshed
                             full_dests.clear()
                             space_checked.clear()
                             dest_roots.clear()
+                    if all_below:
+                        # Lanes already running finish; no new link starts, and
+                        # the loop below ends the pass once the last one is done.
+                        stop_for_space()
             queued_before = len(pending)
-            while len(active) < runtime.max_downloads and pending:
+            while len(active) < runtime.max_downloads and pending and not stop_space:
                 if paths.paused.exists():
                     break       # let running lanes finish, start nothing new
                 index = _take_next(
@@ -390,12 +436,15 @@ def run_pass(
                         free = free_gb(dest_root)
                         if 0 <= free < SPACE_STOP_GB:
                             full_dests.add(str(dest_root).lower())
-                            message = (
-                                f"Stopping: only {free:.0f} GB free on "
-                                f"{dest_root.anchor} ({target.name}) - its links stay queued."
-                            )
-                            out(_line(stamp, message, "yellow"))
-                            _log_line(stats.log, f"[{stamp()}] {message}")
+                            drive = str(dest_root.anchor).lower() or str(dest_root).lower()
+                            if drive not in space_warned:
+                                space_warned.add(drive)
+                                message = (
+                                    f"Stopping: only {free:.0f} GB free on "
+                                    f"{dest_root.anchor} ({target.name}) - its links stay queued."
+                                )
+                                out(_line(stamp, message, "yellow"))
+                                _log_line(stats.log, f"[{stamp()}] {message}")
                             refreshed = _fallback(runtime, settings, out, stamp)
                             if refreshed is not settings:
                                 settings = refreshed
@@ -552,6 +601,22 @@ def run_pass(
                             f"[{stamp()}] clipboard: {total} URL(s) skipped "
                             f"({parts}){detail}.",
                         )
+
+            if (
+                not active
+                and dest_roots
+                and all(
+                    free_gb(root) < settings.dest_fallback_below_gb
+                    for root in dest_roots
+                )
+            ):
+                # Every destination this pass touched is out of space and nothing
+                # is running. The links stay in queue.txt; without this the pass
+                # would end in under a second and the caller would start another
+                # one immediately, once per second, for as long as the disk is
+                # full. The 120 s check above cannot catch that: the pass is
+                # already over before it comes due.
+                stop_for_space()
 
             finished = [slot for slot, lane in active.items() if not lane.thread.is_alive()]
             for slot in finished:

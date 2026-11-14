@@ -1015,6 +1015,16 @@ class Worker:
             return ["-o", "original=true", "-o", "gp=stop"]
         return ["-o", "original=false"]
 
+    def _pixiv_ugoira_quality(self) -> list[str]:
+        """The quality choice for pixiv ugoira, from ``dredge.conf``.
+
+        ``high`` → keep original quality (``-o ugoira=copy`` or similar).
+        ``low``  → re‑encode to a smaller webm/mp4.
+        """
+        if _high_quality(self.settings.ugoira_quality):
+            return ["-o", "ugoira=copy"]
+        return ["-o", "ugoira=webm"]
+
     def _generic_sites(self) -> tuple[str, ...]:
         from .destinations import load_domains
 
@@ -1321,6 +1331,8 @@ class Worker:
         args += ["-o", "archive=null"]
         if quota_host(dl) == "exhentai.org":
             args += self._exhentai_quality()
+        if quota_host(dl).startswith("pixiv"):
+            args += self._pixiv_ugoira_quality()
         args += ["-D" if flat else "-d", str(dest)]
         if rule and rule.gdl:
             for option in rule.gdl:

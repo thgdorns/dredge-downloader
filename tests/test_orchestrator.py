@@ -1323,6 +1323,58 @@ def test_returning_from_the_menu_says_the_run_is_still_paused(tmp_path, monkeypa
     assert printed.count(PAUSED_MESSAGE) == 2
 
 
+def test_sleeping_for_space_happens_once_and_clears_the_switch(tmp_path, monkeypatch):
+    """The sleep is opt-in per run and fires at most once.
+
+    After the machine wakes it must not be suspended again while the drives are
+    still full, so the switch turns itself off before the wait starts.
+    """
+    from types import SimpleNamespace
+
+    from dredge import cli
+    from dredge.engines import Engines
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    runtime = Runtime(paths, settings)
+    runtime.sleep_when_no_space = True
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    records.write_lines(paths.queue, ["https://example.com/a"])
+
+    class Stop(Exception):
+        pass
+
+    calls = {"passes": 0, "sleeps": 0}
+
+    def fake_pass(runtime, knowledge, engines):
+        calls["passes"] += 1
+        if calls["passes"] > 1:
+            raise Stop          # second pass: the wait is over, end the loop
+        return SimpleNamespace(stopped_for_space=True)
+
+    def fake_sleep():
+        calls["sleeps"] += 1
+        return True
+
+    monkeypatch.setattr(cli, "_start_capture", lambda runtime: None)
+    monkeypatch.setattr(cli, "run_pass", fake_pass)
+    monkeypatch.setattr(cli.power, "sleep_now", fake_sleep)
+    # A drive with room, so the wait ends at once instead of polling for 60 s.
+    monkeypatch.setattr(cli, "_space_available", lambda settings: True)
+
+    def no_wait(*args, **kwargs):
+        raise Stop          # the wait must not poll: a drive has room
+
+    monkeypatch.setattr(cli.menu, "wait", no_wait)
+
+    with pytest.raises(Stop):
+        cli.run_loop(runtime, knowledge, Engines())
+
+    assert calls["sleeps"] == 1
+    assert runtime.sleep_when_no_space is False
+
+
 def test_a_pause_mid_pass_stops_new_lanes(tmp_path, monkeypatch):
     paths = Paths(tmp_path)
     paths.ensure()

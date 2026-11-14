@@ -17,14 +17,14 @@ import time
 import webbrowser
 from pathlib import Path
 
-from . import __version__, clipboard, cookies, menu, paint, records, state
+from . import __version__, clipboard, cookies, menu, paint, power, records, state
 from .archive import append_pending, merge_pending
 from .config import Paths, Runtime, Settings, write_gallery_runtime
-from .destinations import apply_fallback, load_domains
+from .destinations import apply_fallback, free_gb, load_domains
 from .engines import Engines, run
 from .lock import AlreadyRunning, InstanceLock
 from .orchestrator import drain_clipboard, run_pass
-from .plan import split_line
+from .plan import read_queue, split_line
 from .probe import run_mode
 from .tui import PAUSED_MESSAGE, show_dredge_menu, toggle_paused
 from .urls import Knowledge
@@ -471,6 +471,16 @@ def _clear_failure(paths: Paths, knowledge: Knowledge, url: str) -> None:
             records.write_lines(path, kept)
 
 
+def _space_available(settings: Settings) -> bool:
+    """True when some destination drive has ``dest_fallback_below_gb`` free."""
+    roots = {
+        str(Path(dest.path).anchor or dest.path)
+        for dest in settings.destinations.values()
+    }
+    roots.update(f"{drive}\\" for drive in settings.dest_fallback)
+    return any(free_gb(root) >= settings.dest_fallback_below_gb for root in roots)
+
+
 def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
     """The pass loop: one pass, then wait for the next queue line."""
     paths = runtime.paths
@@ -506,6 +516,21 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
     def pause(seconds: float) -> None:
         menu.wait(seconds, open_menu, on_pause=toggle)
 
+    def wait_for_space() -> None:
+        """Pause the run until a drive has room again - no exit, no new pass."""
+        threshold = settings.dest_fallback_below_gb
+        message = f"paused - no drive has {threshold:.0f}+ GB free; checking every 60 s."
+        print(f"{_ts()} {paint.yellow(message)}")
+        while True:
+            if not read_queue(paths.queue):
+                return              # nothing left to download
+            if _space_available(settings):
+                print(f"{_ts()} {paint.green('space available - resuming.')}")
+                return
+            if paths.paused.exists():
+                return              # a manual pause takes over from here
+            pause(60.0)
+
     if not settings.dry_run:
         state.update_archive_sets(runtime, knowledge)
     state.update_failed_set(runtime, knowledge)
@@ -521,10 +546,18 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
             # now, so it can be edited before the pass reads the queue again.
             added, _ = drain_clipboard(paths, settings)
             if added:
-                message = (
-                    f"clipboard: +{len(added)} URL(s) added to queue.txt - "
-                    "they download when downloads resume."
-                )
+                # A single copy names the link, so the line answers "which URL
+                # did it take?"; a batch keeps the count.
+                if len(added) == 1:
+                    message = (
+                        f"{split_line(added[0])[0]} added to queue - "
+                        "they download when downloads resume."
+                    )
+                else:
+                    message = (
+                        f"clipboard: +{len(added)} URL(s) added to queue.txt - "
+                        "they download when downloads resume."
+                    )
                 print(f"{_ts()} {paint.cyan(message)}")
             if settings.once:
                 break
@@ -544,6 +577,25 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
             continue
         if settings.once or settings.dry_run:
             break
+        if stats.stopped_for_space:
+            # No drive has room. Hold the queue here instead of ending the run
+            # or starting a pass that cannot write anything: the check repeats
+            # until a drive has room again, and Dredge resumes by itself.
+            # Read the switch from ``runtime`` and not from the ``settings``
+            # captured above: the menu can turn it on while the run is going,
+            # and ``_fallback`` may have replaced the object since.
+            if runtime.sleep_when_no_space:
+                # One sleep per run. The switch turns itself off here, so a wake
+                # that still finds every drive full keeps waiting instead of
+                # suspending the machine again; the menu shows it OFF again.
+                runtime.sleep_when_no_space = False
+                message = "no drive has room - putting the computer to sleep."
+                print(f"{_ts()} {paint.yellow(message)}")
+                if power.sleep_now():
+                    print(f"{_ts()} {paint.darkgray('awake again - checking the drives.')}")
+                else:
+                    print(f"{_ts()} {paint.red('could not suspend this machine.')}")
+            wait_for_space()
 
     if capture:
         capture.stop()

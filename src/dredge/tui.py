@@ -64,6 +64,7 @@ def show_checks_menu(
         paused = runtime.paths.paused.exists()
         fail_count = len(records.read_lines(runtime.paths.fail))
         skip_count = len(records.read_lines(runtime.paths.skip))
+        sleep_on = runtime.sleep_when_no_space
         items = [
             menu.MenuItem(
                 "1",
@@ -90,6 +91,11 @@ def show_checks_menu(
             menu.MenuItem(
                 "8", f"strict mode     [{'ON' if runtime.strict_generic else 'OFF'}]  "
                      "the generic tier only runs on hosts in generic-sites.txt"
+            ),
+            menu.MenuItem(
+                "9", f"sleep on low disk  [{'ON' if sleep_on else 'OFF'}]  "
+                     "put the PC to sleep once when no destination drive has room (this run only)",
+                color="gray" if sleep_on else "yellow",
             ),
         ]
         choice = menu.select("checks", items, close="back")
@@ -140,6 +146,17 @@ def show_checks_menu(
                      "extractor only counts on hosts in generic-sites.txt.")
             else:
                 _say("strict mode OFF - the generic tier may handle any host.")
+        elif choice == "9":
+            # Per run, never saved: a restart starts with this off again.
+            runtime.sleep_when_no_space = not sleep_on
+            if sleep_on:
+                _say("sleep on low disk OFF - the run keeps waiting for a drive to free up.",
+                     "darkgray")
+            else:
+                _say("sleep on low disk ON for this run - when every destination drive is "
+                     f"below {runtime.settings.dest_fallback_below_gb:.0f} GB free the PC is put "
+                     "to sleep once; the run resumes by itself when it wakes. Not saved: a "
+                     "restart starts with it off.", "green")
 
 
 def latest_run_log(logs: Path) -> Path | None:
@@ -211,7 +228,7 @@ def show_dredge_menu(
 ) -> None:
     items = [
         menu.MenuItem(
-            "1", "checks    records check, retry failed/skipped, skip failed, probe files, lanes, pause"
+            "1", "checks    records check, retry failed/skipped, skip failed, probe files, lanes, pause, sleep"
         ),
         menu.MenuItem("2", "files     downloads.tsv, queue.txt, fail.txt, offline.txt, skip.txt, run log"),
         menu.MenuItem("3", "tools     url scan (JSON -> reports/), record report (fail/skip/offline/downloads HTML), duplicate sweep"),
@@ -242,8 +259,8 @@ def show_tools_menu(runtime: Runtime) -> None:
         menu.MenuItem("2", "record report  fail/skip/offline/downloads HTML in reports/ (opens them)"),
         menu.MenuItem(
             "3",
-            "duplicate sweep  delete <name>.N.<ext> copies in the download folders "
-            "(recycle bin)",
+            "duplicate sweep  delete numbered copies and same-name/same-size "
+            "re-downloads in the download folders (recycle bin)",
         ),
     ]
     while True:
@@ -287,27 +304,27 @@ def run_record_report(runtime: Runtime) -> None:
 
 
 def run_duplicate_sweep(runtime: Runtime) -> None:
-    """Run ``tools/duplicate-sweep.py``: list the copies, ask, then delete them."""
+    """Run ``tools/duplicate-sweep.py``: delete the copies without asking."""
     script = runtime.paths.tools / "duplicate-sweep.py"
     if not script.exists():
         _say(f"missing: {script}", "yellow")
         return
-    _say("looking for <name>.N.<ext> copies in the download folders ...", "darkgray")
-    command = [sys.executable, str(script), "--root", str(runtime.paths.root)]
+    _say(
+        "deleting numbered copies and same-name/same-size re-downloads "
+        "in the download folders on every drive ...",
+        "darkgray",
+    )
+    command = [
+        sys.executable, str(script),
+        "--root", str(runtime.paths.root),
+        # --verify is not optional here: same name and same size is not proof of
+        # a copy (every post has an info.json of the same size, and a re-encoded
+        # ugoira matches its original), so the content is compared before
+        # anything is deleted. The sweep runs unattended from this menu.
+        "--quiet", "--verify", "--apply",
+    ]
     try:
         code = subprocess.call(command)
-    except OSError as exc:
-        _say(f"could not run it: {exc}", "red")
-        return
-    if code != 0:
-        _say(f"duplicate sweep exited with {code}.", "red")
-        return
-    answer = menu.prompt_line("    delete these copies? (y/N) ").strip().lower()
-    if answer not in ("y", "yes"):
-        _say("nothing deleted.", "darkgray")
-        return
-    try:
-        code = subprocess.call([*command, "--apply"])
     except OSError as exc:
         _say(f"could not run it: {exc}", "red")
         return

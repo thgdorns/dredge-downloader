@@ -306,6 +306,9 @@ class Settings:
     # copy and never spends anything. "high" asks for the original and lets the
     # link fail rather than fall back (``gp = "stop"`` in gallery-dl.conf).
     exhentai_quality: str = "low"
+    # Pixiv ugoira quality: ``high`` keeps the original (``-o ugoira=copy``),
+    # ``low`` re‑encodes to a smaller webm/mp4 file.
+    ugoira_quality: str = "high"
     # A gallery three to twelve months old is free outside peak hours (EHWiki:
     # 14:00-20:00 UTC Monday-Saturday, 05:00-20:00 UTC on Sunday). With this on,
     # such a link waits for the free window instead of paying GP for it.
@@ -388,7 +391,7 @@ def _read_conf(path: Path) -> tuple[dict[str, object], dict[str, dict[str, str]]
         "idle_seconds": int, "progress_every_seconds": int,
         "stall_seconds": int, "warn_page_listing": str,
         "quota_block_minutes": int, "preview_description": str,
-        "exhentai_quality": str, "save_gp_peak": str,
+        "exhentai_quality": str, "save_gp_peak": str, "ugoira_quality": str,
         "fold_batch_rows": int, "fold_batch_seconds": int,
     }
     out: dict[str, object] = {}
@@ -453,6 +456,9 @@ class Runtime:
     max_downloads: int = field(default=4)
     archive_check: bool = True
     strict_generic: bool = False
+    # Off at every start: sleeping on a full disk is opt-in per run from the
+    # checks menu, never a saved default.
+    sleep_when_no_space: bool = False
     pause_shown: bool = False
     # record sets, kept current by state.py
     seen: set[str] = field(default_factory=set)

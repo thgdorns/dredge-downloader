@@ -83,6 +83,31 @@ A MEGA folder link is saved into a folder named after the online folder
 (decrypted from the link's key, e.g. `VR`); links whose folders have the same
 name merge into one destination folder.
 
+## Run
+
+Installing the package creates a `dredge` command (a console script: `dredge.exe`
+on Windows, `dredge` on macOS and Linux). Point it at the folder that holds
+`config/`, `data/` and `logs/`; the current directory is the default and
+`DREDGE_ROOT` overrides it:
+
+```bash
+dredge --root /path/to/runtime
+```
+
+From a checkout that was never installed, the repository's launcher does the
+same thing with `src/` on the path and nothing else to install:
+
+```bash
+python run.py --root /path/to/runtime
+```
+
+A runtime folder can keep a `start-dredge.cmd` (Windows) or `start-dredge.sh`
+next to `config/`: both `cd` into their own folder and pass it as `--root`, so
+a double-click or `./start-dredge.sh` starts the same install. None of this
+needs a scheduled task - Dredge opens its own console and watches the clipboard
+of the session it was started in, which is why it must be started from the
+desktop you are using.
+
 ## Codespaces (Linux without a VM)
 
 Open the repository in a Codespace:

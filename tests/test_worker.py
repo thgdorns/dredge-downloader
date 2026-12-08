@@ -209,6 +209,72 @@ def test_an_incomplete_mega_folder_link_is_parked(tmp_path, monkeypatch):
     assert '#key' in log
 
 
+def test_an_unsupported_url_follows_its_redirect_once(tmp_path, monkeypatch):
+    """pawchive answers /patreon/post/<id> with 302 to the canonical post URL.
+
+    gallery-dl matches the URL it was given, so the short shape came out
+    "Unsupported URL" and went to fail.txt although it opens in a browser.
+    """
+    rule = parse_rule('pawchive.pw engine=gdl')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        calls.append(list(args))
+        text = "Unsupported URL: https://pawchive.pw/patreon/post/166153284"
+        if sink:
+            for line in text.splitlines():
+                sink(line)
+        return 1, text
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(paths, settings, Engines(gdl='gallery-dl'), knowledge(rule))
+    canonical = 'https://pawchive.pw/patreon/user/179582398/post/166153284'
+    monkeypatch.setattr(worker, '_redirect_target', lambda url: canonical)
+
+    verdict = worker.download(
+        'https://pawchive.pw/patreon/post/166153284',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'FAILED'
+    assert len(calls) == 2
+    assert canonical in calls[1]
+    log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
+    assert '[redirect]' in log
+    assert canonical in log
+
+
+def test_no_redirect_means_no_second_attempt(tmp_path, monkeypatch):
+    rule = parse_rule('pawchive.pw engine=gdl')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        calls.append(list(args))
+        return 1, 'Unsupported URL: https://pawchive.pw/patreon/post/1'
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(paths, settings, Engines(gdl='gallery-dl'), knowledge(rule))
+    monkeypatch.setattr(worker, '_redirect_target', lambda url: None)
+
+    verdict = worker.download(
+        'https://pawchive.pw/patreon/post/1',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'FAILED'
+    assert len(calls) == 1
+
+
 def test_eblocked_names_a_link_not_the_ip(tmp_path, monkeypatch):
     """One link blocked, the next downloads: EBLOCKED is not a host quota.
 

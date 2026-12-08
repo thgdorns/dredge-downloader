@@ -574,6 +574,11 @@ class Worker:
         self._site_rule: SiteRule | None = None
         # Set when an engine was killed for silence (or hit a hard timeout).
         self._stalled = False
+        # The site may answer the queued shape with a redirect to its canonical
+        # one (pawchive: /patreon/post/<id> -> /patreon/user/<uid>/post/<id>),
+        # and gallery-dl matches the URL it was given, not the redirect. Follow
+        # it once and run the chain again on the target.
+        self._redirected = False
         self._temps: list[Path] = []
         # The /s/ link of each page a listing gave gallery-dl, and the file that
         # records which page each saved file came from (gallery-dl's own num).
@@ -981,6 +986,23 @@ class Worker:
             verdict = "INVALID|megadl"
         elif self._gone or OFFLINE_RE.search(self.text):
             verdict = "OFFLINE"
+        elif (
+            not dry and not self._redirected
+            and re.search(r"Unsupported URL|is not a valid URL", self.text)
+        ):
+            target = self._redirect_target(dl)
+            if target:
+                self._redirected = True
+                verdict = self.download(
+                    target, dest=dest, flat=flat, dest_tpl=dest_tpl,
+                    ignore_records=ignore_records, retry_partial=retry_partial,
+                    refresh=refresh, lane_log=lane_log, result=result,
+                    archive=archive, slot=slot, queue_spec=queue_spec,
+                )
+                # After the retry: it truncates the lane log when it starts.
+                self._lane(f"[redirect] {dl} -> {target}")
+                return verdict
+            verdict = "FAILED"
         elif self._stalled and not dry and self.settings.timeout_block_minutes > 0:
             # The engine was killed because the host stopped answering. Retrying
             # at once only hits the same wall, so the link waits with its host
@@ -1603,6 +1625,34 @@ class Worker:
             if len(page) < 50:
                 break
         return posts
+
+    def _redirect_target(self, url: str) -> str | None:
+        """The URL a redirect lands on, or ``None`` when it does not move.
+
+        Used when the engines answer "Unsupported URL": the sites keep short
+        shapes that redirect to the canonical page (pawchive's
+        ``/patreon/post/<id>`` does), and gallery-dl matches the URL it was given
+        rather than the redirect.
+        """
+        import socket
+
+        original = socket.getaddrinfo
+
+        def ipv4(*args, **kwargs):
+            rows = original(*args, **kwargs)
+            v4 = [row for row in rows if row[0] == socket.AF_INET]
+            return v4 or rows
+
+        socket.getaddrinfo = ipv4
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "dredge"})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                final = response.geturl()
+        except (OSError, ValueError):
+            return None
+        finally:
+            socket.getaddrinfo = original
+        return final if final and final != url else None
 
     def _get_json(self, url: str) -> list | None:
         """GET a JSON list over IPv4: pawchive's AAAA records black-hole."""

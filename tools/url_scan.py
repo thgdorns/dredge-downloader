@@ -5,10 +5,10 @@ This is the standalone URL hunter, wired to dredge: the folders default to the
 default destination in ``config/dredge.conf`` and its folder on each fallback
 drive. The reports are ``reports/url-scan.html`` and ``reports/passwords.html``:
 each scan adds to them and they hold every result to date, newest first. The
-per-scan files from before (``url-scan-<stamp>.*``) are read in once. The JSON
-sidecars it read are sent to the recycle bin afterwards (their only content of
-interest is what was just extracted; a ``.description`` is kept, it is the post
-text), and both reports are opened at the end.
+per-scan files from before (``url-scan-<stamp>.*``) are read in once. The
+metadata it read (``*.description`` and the ``*.json`` sidecars) is sent to the
+recycle bin afterwards (its only content of interest is what was just
+extracted), and both reports are opened at the end.
 
 By default it reads the two sidecar kinds the downloaders leave behind:
 
@@ -882,7 +882,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--keep-metadata", action="store_true",
-        help="keep the scanned .json sidecars (default: send them to the recycle bin)",
+        help="keep the scanned .json/.description files (default: send them "
+             "to the recycle bin)",
     )
     parser.add_argument(
         "--no-passwords", action="store_true",
@@ -1027,11 +1028,13 @@ def main(argv: list[str] | None = None) -> int:
     trashed = 0
     leftovers: list[str] = []
     if not args.keep_metadata:
-        # Only the JSON sidecars are metadata: their content was the URLs and
-        # the files they name are already on disk. A .description is the post
-        # text itself, which Dredge keeps on purpose (the `description` rule), so
-        # scanning it must not send it to the recycle bin.
-        metadata = [path for path in scanned if path.suffix.lower() == ".json"]
+        # Both sidecar kinds are consumed by the scan: the JSON carries the
+        # URLs and the .description is the post text it came from. What matters
+        # is what was extracted, and that is in the report.
+        metadata = [
+            path for path in scanned
+            if path.suffix.lower() in (".json", ".description")
+        ]
         trashed, leftovers = recycle(metadata)
 
     if not args.quiet:

@@ -2229,6 +2229,31 @@ def test_a_429_waits_instead_of_failing_the_whole_host(tmp_path, monkeypatch):
     assert float(until) > 0
 
 
+def test_a_host_marked_ipv4_gets_gallery_dl_dash_4(tmp_path, monkeypatch):
+    """pawchive's AAAA black-holes; -4 is the only way to skip it (no config key)."""
+    rule = parse_rule("pawchive.pw engine=gdl ipv4")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    seen: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        seen.append(list(args))
+        return 1, "Unsupported URL"
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    worker.download(
+        "https://pawchive.pw/patreon/user/188393606/post/158747926",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert seen
+    assert "-4" in seen[0]
+
+
 def test_a_host_that_stops_answering_waits_instead_of_failing(tmp_path, monkeypatch):
     """pawchive held one API call open for 42 s; the watchdog kills at the limit.
 

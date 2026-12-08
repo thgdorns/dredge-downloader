@@ -39,3 +39,12 @@ def test_rewrite_key_is_kept_verbatim():
     assert rule.rewrite == (
         r"^https?://ecchi\.example/videos/(.*)$=>https://www.example/video/\1"
     )
+
+
+def test_the_ipv4_token_asks_gallery_dl_to_skip_ipv6():
+    rule = parse_rule("pawchive.pw serial ipv4")
+    assert rule is not None
+    assert rule.ipv4 is True
+    other = parse_rule("pawchive.pw serial")
+    assert other is not None
+    assert other.ipv4 is False

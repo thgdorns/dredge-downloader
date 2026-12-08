@@ -1372,6 +1372,12 @@ class Worker:
         target_file: Path | None = None,
     ) -> list[str]:
         args = ["--config-ignore", "-c", str(self.paths.gallery_conf)]
+        if rule and rule.ipv4:
+            # gallery-dl tries every AAAA address before IPv4, each with the
+            # full timeout. pawchive.pw publishes AAAA that black-holes from
+            # this network, so a request cost 42 s; -4 skips them (CLI-only:
+            # there is no force-ipv4 config key).
+            args.append("-4")
         if self.paths.gallery_runtime.exists():
             args += ["-c", str(self.paths.gallery_runtime)]
         # downloads.tsv is the only record of what was downloaded, so the

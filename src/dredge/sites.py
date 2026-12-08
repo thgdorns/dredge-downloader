@@ -34,6 +34,7 @@ class SiteRule:
     serial: bool = False
     lanes: int = 0                # cap when serial: 1 unless "serial=N" says more
     native: bool = False
+    ipv4: bool = False            # gallery-dl -4: its AAAA answer black-holes
     probe: tuple[str, ...] = ()
     gdl: tuple[str, ...] = ()
     yt: tuple[str, ...] = ()      # extra yt-dlp arguments for this host
@@ -109,6 +110,11 @@ def parse_rule(line: str) -> SiteRule | None:
             continue
         if token == "native":
             rule.native = True
+            continue
+        if token == "ipv4":
+            # The host publishes AAAA records that never answer here, and
+            # gallery-dl waits out the full timeout on each before IPv4.
+            rule.ipv4 = True
             continue
         key, sep, value = token.partition("=")
         if not sep:

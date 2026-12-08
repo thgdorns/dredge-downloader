@@ -1454,6 +1454,41 @@ def test_a_429_retry_skips_the_files_the_first_attempt_saved(tmp_path, monkeypat
     assert records.read_lines(paths.fail) == ["https://example.com/post/1"]
 
 
+def test_a_link_that_keeps_deferring_ends_in_fail_txt(tmp_path, monkeypatch):
+    """A host that answers every window with another one must not loop for ever.
+
+    datanodes.to redirects to a page the engines cannot read: every five-minute
+    window ended in the same deferral, and the pass announced both windows again
+    each time. After DEFER_LIMIT waits the link goes to fail.txt.
+    """
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    records.write_lines(paths.queue, ["https://example.com/post/1"])
+    calls: list[str] = []
+
+    class AlwaysDeferring(FakeWorker):
+        def download(self, url, **kwargs):
+            calls.append(url)
+            until = f"{time.time():.0f}|example.com"
+            Path(kwargs["result"]).write_text(f"DEFER|{until}", encoding="utf-8")
+            return f"DEFER|{until}"
+
+    monkeypatch.setattr(orchestrator, "Worker", AlwaysDeferring)
+    stats = run_pass(
+        Runtime(paths, settings), Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(), out=lambda message: None,
+    )
+
+    assert stats is not None
+    assert len(calls) == orchestrator.DEFER_LIMIT + 1
+    assert records.read_lines(paths.fail) == ["https://example.com/post/1"]
+    assert records.read_lines(paths.queue) == []
+
+
 def test_a_completion_after_the_pause_writes_nothing(tmp_path, monkeypatch):
     """Once paused, the record files belong to the user.
 

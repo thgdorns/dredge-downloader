@@ -36,6 +36,10 @@ SPACE_STOP_GB = 10
 # How often the free-space guard re-checks a destination already in use. The
 # lane-start check cannot see a disk that fills while its own lanes run.
 SPACE_RECHECK_SECONDS = 120
+# How many deferral windows one link may wait through before it is failed. A 429
+# and a GP window are real reasons to wait a few times; a host that redirects to
+# a page the engine cannot read comes back every five minutes for ever.
+DEFER_LIMIT = 3
 
 
 def _local_now() -> datetime:
@@ -272,6 +276,12 @@ def run_pass(
     # Queue lines waiting for e-hentai's off-peak window (see DEFER below), keyed
     # by the whole line so a page fragment is part of the identity.
     deferred: dict[str, float] = {}
+    # How many windows each line has already waited through. A link that keeps
+    # coming back to a window is not waiting for a quota, it is broken (a host
+    # that redirects to a download page yt-dlp cannot read does it every five
+    # minutes, forever); after DEFER_LIMIT waits it goes to fail.txt instead.
+    deferrals: dict[str, int] = {}
+    gave_up: set[str] = set()
     # URLs a 429 run already recorded some files for. The retry after the window
     # must skip those files instead of enumerating new copies of them.
     partial_urls: set[str] = set()
@@ -354,12 +364,15 @@ def run_pass(
                 if expired:
                     for line in expired:
                         del deferred[line]
-                    out(_line(
-                        stamp,
-                        "e-hentai: peak hours are over - its waiting links are "
-                        "free to download.",
-                        "green",
-                    ))
+                    # One line per host, not one per expired link: a batch of
+                    # them closing the same window used to print the same
+                    # (hardcoded "e-hentai") line once per link.
+                    for name in sorted({quota_host(split_line(line)[0]) for line in expired}):
+                        out(_line(
+                            stamp,
+                            f"{name}: its waiting links are free to download again.",
+                            "green",
+                        ))
             if not settings.dry_run and dest_roots:
                 now_space = time.monotonic()
                 if now_space - space_at >= SPACE_RECHECK_SECONDS:
@@ -700,6 +713,26 @@ def run_pass(
                         until = float(until_text)
                     except ValueError:
                         until = time.time() + 3600
+                    waits = deferrals.get(record_line, 0) + 1
+                    deferrals[record_line] = waits
+                    if waits > DEFER_LIMIT:
+                        # It waited its windows and came back to another one:
+                        # the link is not throttled, it cannot be fetched. Park
+                        # it in fail.txt so the pass stops re-running it (and
+                        # stops announcing the windows) every few minutes.
+                        if not records_frozen:
+                            records.append_lines(paths.fail, [record_line])
+                        stats.failed += 1
+                        _mark_failed(runtime, knowledge, lane.url)
+                        if host and host not in gave_up:
+                            gave_up.add(host)
+                            out(_line(
+                                stamp,
+                                f"{host}: waited {DEFER_LIMIT} window(s) and came "
+                                "back - its links go to fail.txt.",
+                                "red",
+                            ))
+                        continue
                     url = split_line(record_line)[0]
                     queued_canon.update(knowledge.keys(url))
                     if not records_frozen:
@@ -726,7 +759,7 @@ def run_pass(
                         if host not in quota_until:
                             out(_line(
                                 stamp,
-                                f"{host}: rate-limited - its links wait until "
+                                f"{host}: its links wait until "
                                 f"{time.strftime('%H:%M', time.localtime(until))}.",
                                 "yellow",
                             ))

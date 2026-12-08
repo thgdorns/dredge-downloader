@@ -62,6 +62,12 @@ _PENDING_LINE = re.compile(r"(?i)incomplete/missing file import")
 # hard timeout fired: the host stopped answering, which is throttling by another
 # name. The link waits with the host instead of being marked failed.
 _STALL_LINE = re.compile(r"\[dredge\] engine (?:stopped: no output|timed out)")
+# gallery-dl names the URL that got a status: '429 Too Many Requests' for 'URL'.
+# The kemono family answers a missing file with 429 and then 404 for that same
+# URL (upstream #9904), so a 429 that is followed by its 404 is a dead file, not
+# a rate limit.
+_TOO_MANY_URL = re.compile(r"429 Too Many Requests'? for '([^']+)'")
+_NOT_FOUND_URL = re.compile(r"404 Not Found'? for '([^']+)'")
 
 # Conditions an engine retries forever instead of failing. megatools sleeps for
 # minutes per chunk on a MEGA "509 over quota", so the lane would stay busy
@@ -1178,6 +1184,14 @@ class Worker:
         n_file_err = len(re.findall(r"\[download\]\[error\]", out))
         n_404 = len(re.findall(r"404 Not Found", out))
         throttled = bool(re.search(r"(?i)(too many requests|rate limit|too many attempts)", out))
+        if throttled:
+            # A 429 that is answered by a 404 for the same URL is the site's way
+            # of saying the file is missing, not a rate limit. Parking the host
+            # for it stops the whole queue for 15 minutes per missing picture.
+            blocked = set(_TOO_MANY_URL.findall(out))
+            missing = set(_NOT_FOUND_URL.findall(out))
+            if blocked and blocked <= missing:
+                throttled = False
         if throttled and not dry:
             # A 429 is about the IP, not the link: retrying the same file now
             # only deepens the block, and the rest of the host would get the

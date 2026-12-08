@@ -2292,6 +2292,37 @@ def test_a_host_that_stops_answering_waits_instead_of_failing(tmp_path, monkeypa
     assert int(until) - time.time() >= 4 * 60
 
 
+def test_a_429_for_a_missing_file_does_not_park_the_host(tmp_path, monkeypatch):
+    """pawchive answers a missing file with 429 and then 404 for that same URL."""
+    rule = parse_rule("pawchive.pw engine=gdl")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    url = "https://n4.pawchive.pw/data/18b/d7/x.jpg"
+    text = (
+        f"[downloader.http][warning] '429 Too Many Requests' for '{url}' (1/5)\n"
+        f"[downloader.http][warning] '404 Not Found' for '{url}'\n"
+        "[download][error] Failed to download 20221007.jpg"
+    )
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        if sink:
+            for line in text.splitlines():
+                sink(line)
+        return 1, text
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    verdict = worker.download(
+        "https://pawchive.pw/patreon/user/11883947/post/103104871",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert not verdict.startswith("DEFER")
+
+
 def test_a_429_run_still_records_the_files_it_saved(tmp_path, monkeypatch):
     """The burst 429 arrives after some files are already written.
 

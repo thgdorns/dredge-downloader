@@ -58,6 +58,10 @@ _PRIVATE_LINE = re.compile(r"(?i)\bprivate video\b")
 # The kemono family's warning for a post it knows but has not imported yet:
 # every file URL answers 404 until the mirror does the import.
 _PENDING_LINE = re.compile(r"(?i)incomplete/missing file import")
+# Dredge's own note in the engine output when the stall watchdog killed it or a
+# hard timeout fired: the host stopped answering, which is throttling by another
+# name. The link waits with the host instead of being marked failed.
+_STALL_LINE = re.compile(r"\[dredge\] engine (?:stopped: no output|timed out)")
 
 # Conditions an engine retries forever instead of failing. megatools sleeps for
 # minutes per chunk on a MEGA "509 over quota", so the lane would stay busy
@@ -147,6 +151,20 @@ def site_banned(url: str, timeout: float = 15.0) -> bool:
     except Exception:  # noqa: BLE001 - a probe must never break the download
         return False
     return bool(_BAN_NOTICE.search(page))
+
+
+def _stall_seconds(rule: SiteRule | None, default: float) -> float:
+    """The host's own ``stall=`` when it has one, else the configured setting.
+
+    A site that holds a request open for a minute (pawchive did: 42 s for one
+    API call) must not be killed by the global watchdog, which exists for hangs.
+    """
+    raw = rule.extra.get("stall", "") if rule else ""
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
 
 
 def page_from_fragment(url: str) -> str | None:
@@ -537,6 +555,11 @@ class Worker:
         self._log_path: Path | None = None
         self._lock = threading.Lock()
         self._url = ""
+        # The rule of the URL this worker is running: ``_engine_run`` reads its
+        # ``stall=`` so a slow host is not killed by the global watchdog.
+        self._site_rule: SiteRule | None = None
+        # Set when an engine was killed for silence (or hit a hard timeout).
+        self._stalled = False
         self._temps: list[Path] = []
         # The /s/ link of each page a listing gave gallery-dl, and the file that
         # records which page each saved file came from (gallery-dl's own num).
@@ -555,11 +578,19 @@ class Worker:
 
         Every engine call goes through here: an engine that prints nothing for
         ``stall_seconds`` is killed, so a silent hang (megatools waiting on a
-        blocked IP, a dead socket) cannot hold a lane forever.
+        blocked IP, a dead socket) cannot hold a lane forever. A host with
+        ``stall=`` in sites.txt gets its own, longer limit.
         """
         kwargs.setdefault("cwd", self.paths.root)
-        kwargs.setdefault("stall", self.settings.stall_seconds)
-        return run(args, **kwargs)
+        kwargs.setdefault(
+            "stall", _stall_seconds(self._site_rule, self.settings.stall_seconds)
+        )
+        rc, out = run(args, **kwargs)
+        if _STALL_LINE.search(out):
+            # Remember it for the verdict: whichever tier ends the link, a host
+            # that stopped answering must not be retried at once.
+            self._stalled = True
+        return rc, out
 
     def _lane(self, message: str) -> None:
         line = f"[{_clock()}] {message}"
@@ -671,6 +702,7 @@ class Worker:
 
         rule = self.knowledge.rule(resolved)
         dl_rule = self.knowledge.rule(dl) or rule
+        self._site_rule = dl_rule
         site_yt = list((dl_rule or rule).yt) if (dl_rule or rule) else []
 
         if not dry and probe_down(dl_rule, self.paths):
@@ -927,6 +959,23 @@ class Worker:
             verdict = "INVALID|megadl"
         elif self._gone or OFFLINE_RE.search(self.text):
             verdict = "OFFLINE"
+        elif self._stalled and not dry and self.settings.timeout_block_minutes > 0:
+            # The engine was killed because the host stopped answering. Retrying
+            # at once only hits the same wall, so the link waits with its host
+            # instead of being marked failed (pawchive held one call open 42 s).
+            minutes = self.settings.timeout_block_minutes
+            self._lane(
+                f"[dredge] the host stopped answering - this link and the rest "
+                f"of it wait {minutes} minutes"
+            )
+            if archive:
+                self._write_rows(
+                    archive, url, engine, final_dest, files_manifest, rule,
+                    playlist, page_ids,
+                )
+            return self._finish(
+                f"DEFER|{int(time.time()) + minutes * 60}|{quota_host(dl)}", result
+            )
         else:
             verdict = "FAILED"
 

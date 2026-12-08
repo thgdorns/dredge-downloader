@@ -2229,6 +2229,44 @@ def test_a_429_waits_instead_of_failing_the_whole_host(tmp_path, monkeypatch):
     assert float(until) > 0
 
 
+def test_a_host_that_stops_answering_waits_instead_of_failing(tmp_path, monkeypatch):
+    """pawchive held one API call open for 42 s; the watchdog kills at the limit.
+
+    A killed engine is the site throttling by silence, so the link and the rest
+    of the host wait ``timeout_block_minutes`` instead of failing one by one.
+    """
+    import time
+
+    rule = parse_rule("pawchive.pw engine=gdl stall=120")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    text = "[dredge] engine stopped: no output for 120s"
+    seen: dict[str, float] = {}
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        seen["stall"] = stall
+        if sink:
+            for line in text.splitlines():
+                sink(line)
+        return -9, text
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    verdict = worker.download(
+        "https://pawchive.pw/patreon/user/124264108/post/175192638",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert seen["stall"] == 120          # the host's stall=, not the 30 s default
+    _, until, host = verdict.split("|")
+    assert verdict.startswith("DEFER|")
+    assert host == "pawchive.pw"
+    assert int(until) - time.time() >= 4 * 60
+
+
 def test_a_429_run_still_records_the_files_it_saved(tmp_path, monkeypatch):
     """The burst 429 arrives after some files are already written.
 
@@ -2261,6 +2299,17 @@ def test_a_429_run_still_records_the_files_it_saved(tmp_path, monkeypatch):
     assert first[2] == "111_A.jpg"
     assert second[1].endswith("/post/222")
     assert second[2] == "222_C.jpg"
+
+
+def test_a_host_with_stall_gets_its_own_watchdog_limit():
+    """pawchive held one API call open for 42 s; stall= lets it finish."""
+    from dredge.worker import _stall_seconds
+
+    assert _stall_seconds(parse_rule("pawchive.pw serial stall=120"), 30) == 120
+    assert _stall_seconds(parse_rule("example.com"), 30) == 30
+    assert _stall_seconds(parse_rule("example.com stall=0"), 30) == 30
+    assert _stall_seconds(parse_rule("example.com stall=soon"), 30) == 30
+    assert _stall_seconds(None, 30) == 30
 
 
 def test_an_e_hentai_image_link_means_only_its_own_page():

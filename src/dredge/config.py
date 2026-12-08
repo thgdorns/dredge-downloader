@@ -316,6 +316,10 @@ class Settings:
     # After a host answers "out of quota" (MEGA's 509/EBLOCKED are per IP), the
     # rest of its links wait this many minutes instead of failing one by one.
     quota_block_minutes: int = 60
+    # A host that stops answering (a request held open until the watchdog kills
+    # the engine) is throttling just as surely as a 429: wait this many minutes
+    # before its next link, instead of retrying into the same wall at once.
+    timeout_block_minutes: int = 5
     # An engine that prints nothing for this long is killed: megatools and
     # friends can sit silently for minutes and hold a lane forever.
     stall_seconds: int = 30
@@ -390,7 +394,8 @@ def _read_conf(path: Path) -> tuple[dict[str, object], dict[str, dict[str, str]]
         "cookies_browser": str,
         "idle_seconds": int, "progress_every_seconds": int,
         "stall_seconds": int, "warn_page_listing": str,
-        "quota_block_minutes": int, "preview_description": str,
+        "quota_block_minutes": int, "timeout_block_minutes": int,
+        "preview_description": str,
         "exhentai_quality": str, "save_gp_peak": str, "ugoira_quality": str,
         "fold_batch_rows": int, "fold_batch_seconds": int,
     }

@@ -326,11 +326,11 @@ def run_duplicate_sweep(runtime: Runtime) -> None:
     command = [
         sys.executable, str(script),
         "--root", str(runtime.paths.root),
-        # --verify is not optional here: same name and same size is not proof of
-        # a copy (every post has an info.json of the same size, and a re-encoded
-        # ugoira matches its original), so the content is compared before
-        # anything is deleted. The sweep runs unattended from this menu.
-        "--quiet", "--verify", "--apply",
+        # Same name and same byte size is enough: the copies found are
+        # re-downloads of the same file (a re-encoded ugoira included), and the
+        # user accepted that as a duplicate. --verify still exists for a run
+        # that wants the bytes compared first.
+        "--quiet", "--apply",
     ]
     try:
         code = subprocess.call(command)

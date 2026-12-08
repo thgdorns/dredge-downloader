@@ -1205,7 +1205,6 @@ def _capture(
         if runtime.archive_check and not partial and (
             url in runtime.seen
             or any(key in runtime.seen for key in keys)
-            or any(key in runtime.seen for key in knowledge.base_keys(url))
             or (ident and ident in runtime.seen)
         ):
             reject("already downloaded")

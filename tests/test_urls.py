@@ -54,6 +54,20 @@ def test_a_broken_rewrite_is_ignored():
     assert apply_rewrite("https://example.com/a", "") == "https://example.com/a"
 
 
+def test_a_page_query_is_the_same_key_as_a_page_fragment():
+    """?page=9 and #?page=9 name the same page: one record, one download."""
+    assert canon("https://pawchive.pw/patreon/user/1/post/2?page=9") == (
+        "pawchive.pw/patreon/user/1/post/2?page=9"
+    )
+    assert canon("https://pawchive.pw/patreon/user/1/post/2#?page=9") == (
+        "pawchive.pw/patreon/user/1/post/2?page=9"
+    )
+    # a page range keeps its one spelling, like the fragment form
+    assert canon("https://pawchive.pw/patreon/user/1/post/2?page=10,4") == (
+        "pawchive.pw/patreon/user/1/post/2?page=4,10"
+    )
+
+
 def test_canon_keeps_the_viewer_page_from_the_fragment():
     """#ppixiv?page=5 selects one image, so pages are separate downloads."""
     assert canon("https://www.pixiv.net/artworks/151761889#ppixiv?page=5") == (

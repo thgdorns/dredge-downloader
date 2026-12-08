@@ -198,6 +198,20 @@ def canon(
         query = u[qi + 1:]
         u = u[:qi]
 
+    if query:
+        # ``?page=4`` means what ``#?page=4`` means: one page of a post is its
+        # own download, so it belongs in the key. Taken out of the query here
+        # and appended below, exactly like the fragment form.
+        kept: list[str] = []
+        for part in query.split("&"):
+            key, _, value = part.partition("=")
+            if key == "page" and re.fullmatch(r"[0-9][0-9,-]*", value):
+                if page is None:
+                    page = re.match(r"([0-9][0-9,-]*)", value)
+                continue
+            kept.append(part)
+        query = "&".join(kept)
+
     slash = u.find("/")
     if slash < 0:
         slash = len(u)
@@ -416,24 +430,6 @@ class Knowledge:
             key_param=rule.key if rule else "",
             mirrors=self.mirrors,
         )
-
-    def base_keys(self, url: str) -> tuple[str, ...]:
-        """Keys of the link without its page selection (the whole post).
-
-        Only for the kemono family (``playlist=user``): there the archive keeps
-        one row per post - the fold merges the pages into the row that came
-        first - so a page link of a recorded post is a duplicate even when the
-        row names another page. On pixiv and e-hentai a page selection is its own
-        download and must not be covered by the post's row.
-        """
-        rule = self.rule(url)
-        if not rule or rule.playlist != "user":
-            return ()
-        base = url.split("#", 1)[0]
-        base = re.sub(r"[?&]page=[0-9][0-9,-]*", "", base)
-        if not base or base == url:
-            return ()
-        return self.keys(base)
 
     def seen_id(self, url: str) -> str:
         """Auxiliary archive key (``id:<host>:<id>``) or ``""``.

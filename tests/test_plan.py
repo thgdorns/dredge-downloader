@@ -43,36 +43,34 @@ def test_two_pages_of_one_post_are_not_duplicates():
     assert len(again.urls) == 1 and again.duplicates == 1
 
 
-def test_a_page_link_of_a_recorded_kemono_post_is_a_duplicate():
-    """The kemono archive keeps one row per post, so its pages are not new."""
+def test_each_page_of_a_kemono_post_is_its_own_record():
+    """One record per page link: a page is not covered by the post's row."""
     kemono = Knowledge(
         rules={"pawchive.pw": parse_rule("pawchive.pw playlist=user")},
         global_rule=SiteRule(host="*"),
         mirrors=MirrorTable(),
     )
-    link = "https://pawchive.pw/patreon/user/70440969/post/138892693#?page=9"
+    page1 = "https://pawchive.pw/patreon/user/70440969/post/138892693#?page=1"
+    page9 = "https://pawchive.pw/patreon/user/70440969/post/138892693#?page=9"
 
-    # a page row covers the other pages of the same post
-    seen = set(kemono.keys("pawchive.pw/patreon/user/70440969/post/138892693?page=1"))
-    plan = build_plan(
-        [link], seen=seen, failed=set(), skip_always=set(), knowledge=kemono,
+    # the page in the query and in the fragment is one key
+    assert kemono.keys(page1) == kemono.keys(
+        "pawchive.pw/patreon/user/70440969/post/138892693?page=1"
     )
-    assert plan.urls == []
-    assert plan.downloaded == 1
 
-    # a whole-post row covers them too
-    seen = set(kemono.keys("pawchive.pw/patreon/user/70440969/post/138892693"))
+    # page 1 recorded: page 9 is still a different download
+    seen = set(kemono.keys(page1))
     plan = build_plan(
-        [link], seen=seen, failed=set(), skip_always=set(), knowledge=kemono,
+        [page9], seen=seen, failed=set(), skip_always=set(), knowledge=kemono,
     )
-    assert plan.urls == []
-    assert plan.downloaded == 1
+    assert plan.urls == [page9]
 
-    # and nothing recorded still downloads it
-    plan = build_plan(
-        [link], seen=set(), failed=set(), skip_always=set(), knowledge=kemono,
+    # ... and page 1 itself is the duplicate
+    again = build_plan(
+        [page1], seen=seen, failed=set(), skip_always=set(), knowledge=kemono,
     )
-    assert plan.urls == [link]
+    assert again.urls == []
+    assert again.downloaded == 1
 
 
 def test_a_whole_post_archive_row_does_not_cover_a_single_page():

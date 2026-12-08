@@ -584,6 +584,30 @@ def test_one_copy_delivered_twice_is_one_queue_line(tmp_path):
     assert rejected == {}
 
 
+def test_a_locked_archive_keeps_the_rows_pending(tmp_path):
+    """An editor holding downloads.tsv open must not end the run."""
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    runtime = Runtime(paths, settings)
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    records.write_lines(
+        paths.fold_pending,
+        ["2026-12-08 11:01:27\texample.com/post/1\tone.jpg\t1\tartist"],
+    )
+    paths.archive.write_text("", encoding="utf-8")
+
+    handle = paths.archive.open("r")
+    try:
+        assert orchestrator.flush_archive(runtime, knowledge) is None
+    finally:
+        handle.close()
+
+    assert records.read_lines(paths.fold_pending) == [
+        "2026-12-08 11:01:27\texample.com/post/1\tone.jpg\t1\tartist"
+    ]
+
+
 def test_a_link_queued_before_is_reported_as_such(tmp_path):
     """A link that was already waiting is a real answer, not a same-copy repeat."""
     paths = Paths(tmp_path)

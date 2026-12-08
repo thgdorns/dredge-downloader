@@ -208,16 +208,13 @@ def run_pass(
 
     if state.archive_signature(paths.archive) != runtime.arc_sig:
         state.update_archive_sets(runtime, knowledge)
-    merged = merge_pending(
-        paths.fold_pending, paths.archive, runtime.seen, runtime.archived, knowledge,
-        write=not settings.dry_run,
-    )
-    if not settings.dry_run:
-        runtime.arc_sig = state.archive_signature(paths.archive)
-    if merged.total:
+    # _fold, not merge_pending: an editor holding downloads.tsv open makes the
+    # replace fail, and that used to end the whole run (crash-20261208-113943).
+    merged = _fold(paths, runtime, knowledge, out, stamp)
+    if merged:
         out(_line(
             stamp,
-            f"archive: {merged.total} row(s) left pending by the last run were merged.",
+            f"archive: {merged} row(s) left pending by the last run were merged.",
             "darkgray",
         ))
 
@@ -1074,6 +1071,8 @@ def _fold(
     Notepad) refuses that, and the exception used to end the whole pass. The
     rows stay in fold-pending.tsv, so the next merge picks them up.
     """
+    if runtime.settings.dry_run:
+        return None
     try:
         merged = merge_pending(
             paths.fold_pending, paths.archive, runtime.seen, runtime.archived, knowledge

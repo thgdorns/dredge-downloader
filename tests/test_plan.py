@@ -43,6 +43,38 @@ def test_two_pages_of_one_post_are_not_duplicates():
     assert len(again.urls) == 1 and again.duplicates == 1
 
 
+def test_a_page_link_of_a_recorded_kemono_post_is_a_duplicate():
+    """The kemono archive keeps one row per post, so its pages are not new."""
+    kemono = Knowledge(
+        rules={"pawchive.pw": parse_rule("pawchive.pw playlist=user")},
+        global_rule=SiteRule(host="*"),
+        mirrors=MirrorTable(),
+    )
+    link = "https://pawchive.pw/patreon/user/70440969/post/138892693#?page=9"
+
+    # a page row covers the other pages of the same post
+    seen = set(kemono.keys("pawchive.pw/patreon/user/70440969/post/138892693?page=1"))
+    plan = build_plan(
+        [link], seen=seen, failed=set(), skip_always=set(), knowledge=kemono,
+    )
+    assert plan.urls == []
+    assert plan.downloaded == 1
+
+    # a whole-post row covers them too
+    seen = set(kemono.keys("pawchive.pw/patreon/user/70440969/post/138892693"))
+    plan = build_plan(
+        [link], seen=seen, failed=set(), skip_always=set(), knowledge=kemono,
+    )
+    assert plan.urls == []
+    assert plan.downloaded == 1
+
+    # and nothing recorded still downloads it
+    plan = build_plan(
+        [link], seen=set(), failed=set(), skip_always=set(), knowledge=kemono,
+    )
+    assert plan.urls == [link]
+
+
 def test_a_whole_post_archive_row_does_not_cover_a_single_page():
     knowledge = Knowledge(
         rules={"pixiv.net": parse_rule("pixiv.net id=\\d{6,}")},

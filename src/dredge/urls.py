@@ -417,6 +417,24 @@ class Knowledge:
             mirrors=self.mirrors,
         )
 
+    def base_keys(self, url: str) -> tuple[str, ...]:
+        """Keys of the link without its page selection (the whole post).
+
+        Only for the kemono family (``playlist=user``): there the archive keeps
+        one row per post - the fold merges the pages into the row that came
+        first - so a page link of a recorded post is a duplicate even when the
+        row names another page. On pixiv and e-hentai a page selection is its own
+        download and must not be covered by the post's row.
+        """
+        rule = self.rule(url)
+        if not rule or rule.playlist != "user":
+            return ()
+        base = url.split("#", 1)[0]
+        base = re.sub(r"[?&]page=[0-9][0-9,-]*", "", base)
+        if not base or base == url:
+            return ()
+        return self.keys(base)
+
     def seen_id(self, url: str) -> str:
         """Auxiliary archive key (``id:<host>:<id>``) or ``""``.
 

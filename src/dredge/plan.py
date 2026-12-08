@@ -107,6 +107,7 @@ def build_plan(
         recorded = (
             url in seen
             or any(key in seen for key in keys)
+            or any(key in seen for key in knowledge.base_keys(url))
             or bool(ident and ident in seen)
         )
         # A post recorded AND failed is incomplete: some attachments were saved

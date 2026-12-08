@@ -2292,6 +2292,78 @@ def test_a_host_that_stops_answering_waits_instead_of_failing(tmp_path, monkeypa
     assert int(until) - time.time() >= 4 * 60
 
 
+def test_a_creator_page_is_listed_through_the_api(tmp_path, monkeypatch):
+    """A creator page is expanded into new post URLs, not crawled again."""
+    rule = parse_rule("pawchive.pw playlist=user engine=gdl")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    known = knowledge(rule)
+    seen = set(known.keys("https://pawchive.pw/patreon/user/9/post/222"))
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), known, seen=seen)
+
+    monkeypatch.setattr(
+        worker, "_get_json",
+        lambda url: [{"id": "111"}, {"id": "222"}, {"id": "333"}],
+    )
+    calls: list[list[str]] = []
+    monkeypatch.setattr(worker_module, "run", lambda *a, **k: calls.append(a) or (1, ""))
+
+    verdict = worker.download(
+        "https://pawchive.pw/patreon/user/9",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+        queue_spec="SomeFolder",
+    )
+
+    assert verdict == "OK|expanded"
+    assert calls == []
+    staged = paths.staged_queue.read_text(encoding="utf-8").splitlines()
+    assert staged == [
+        "https://pawchive.pw/patreon/user/9/post/111\tSomeFolder",
+        "https://pawchive.pw/patreon/user/9/post/333\tSomeFolder",
+    ]
+
+
+def test_a_post_url_is_not_expanded_and_an_api_failure_falls_back(tmp_path, monkeypatch):
+    rule = parse_rule("pawchive.pw playlist=user engine=gdl")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        calls.append(list(args))
+        return 1, "Unsupported URL"
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+
+    # a post URL keeps the normal tier chain
+    post = worker.download(
+        "https://pawchive.pw/patreon/user/9/post/111",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+    assert calls
+    assert not post.startswith("OK|expanded")
+
+    # a creator page whose API does not answer is crawled instead
+    calls.clear()
+    monkeypatch.setattr(worker, "_get_json", lambda url: None)
+    creator = worker.download(
+        "https://pawchive.pw/patreon/user/9",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane2.log",
+        result=tmp_path / "lane2.result",
+        archive=tmp_path / "lane2.archive",
+    )
+    assert calls
+    assert not creator.startswith("OK|expanded")
+
+
 def test_a_429_for_a_missing_file_does_not_park_the_host(tmp_path, monkeypatch):
     """pawchive answers a missing file with 429 and then 404 for that same URL."""
     rule = parse_rule("pawchive.pw engine=gdl")

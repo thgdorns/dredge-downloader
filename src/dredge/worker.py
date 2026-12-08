@@ -547,6 +547,8 @@ class Worker:
         filehosts: tuple[str, ...] = (),
         shorteners: tuple[str, ...] = (),
         strict_generic: bool | None = None,
+        seen: set[str] | None = None,
+        skip_always: set[str] | None = None,
     ) -> None:
         self.paths = paths
         self.settings = settings
@@ -554,6 +556,10 @@ class Worker:
         self.knowledge = knowledge
         self.filehosts = filehosts
         self.shorteners = shorteners
+        # The pass's record sets, so a creator-page listing can skip posts that
+        # are already downloaded without staging thousands of dead links.
+        self.seen = seen or set()
+        self.skip_always = skip_always or set()
         self.strict = (
             settings.strict_generic if strict_generic is None else strict_generic
         )
@@ -727,6 +733,14 @@ class Worker:
                 verdict = self._expand_flat(dl, queue_spec)
                 if verdict:
                     return self._finish(verdict, result)
+
+        if dl_rule and dl_rule.playlist == "user" and not dry:
+            # A kemono-family creator page: list its posts through the API and
+            # queue the new ones, instead of crawling the page with gallery-dl
+            # (archive=null + skip=enumerate turns a re-crawl into .1/.2 copies).
+            verdict = self._expand_kemono(dl, queue_spec)
+            if verdict:
+                return self._finish(verdict, result)
 
         playlist = self.knowledge.playlist(resolved)
         page_ids: list[str] = []
@@ -1515,6 +1529,103 @@ class Worker:
                 time.sleep(0.2)
         self._lane("[expand] could not write queue-requeue.txt - crawling the page instead")
         return None
+
+    _CREATOR = re.compile(r"(?i)^/([^/]+)/user/([^/?#]+)/?$")
+
+    def _expand_kemono(self, dl: str, spec: str = "") -> str | None:
+        """List a kemono-family creator through the API instead of crawling it.
+
+        The creator page is one gallery-dl playlist run with ``archive=null``, so
+        every file already on disk is fetched again as a ``.1``/``.2`` copy and
+        nothing is recorded until the crawl ends. The API returns 50 posts per
+        page; only posts the records do not know are staged for the next pass.
+        """
+        parts = urllib.parse.urlsplit(dl)
+        match = self._CREATOR.match(parts.path)
+        if not match:
+            return None
+        service, user = match.groups()
+        base = f"{parts.scheme}://{parts.netloc}"
+        self._lane(f"[expand] listing {base}/{service}/user/{user} through the API")
+        posts = self._api_posts(base, service, user)
+        if posts is None:
+            self._lane("[expand] the API did not answer - crawling the page instead")
+            return None
+
+        items = []
+        for post in posts:
+            post_id = str(post.get("id") or "")
+            if not post_id:
+                continue
+            item = f"{base}/{service}/user/{user}/post/{post_id}"
+            keys = self.knowledge.keys(item)
+            if item in self.seen or any(key in self.seen for key in keys):
+                continue
+            if any(key in self.skip_always for key in keys):
+                continue
+            items.append(item)
+        if not items:
+            self._lane(f"[expand] {len(posts)} post(s) listed - nothing new")
+            return "OK|expanded"
+
+        staged = self.paths.staged_queue
+        payload = "".join(
+            (f"{item}\t{spec}" if spec else item) + "\r\n" for item in items
+        )
+        for _ in range(5):
+            try:
+                with staged.open("a", encoding="utf-8", newline="") as fh:
+                    fh.write(payload)
+                self._lane(
+                    f"[expand] {len(items)} new post URL(s) of {len(posts)} staged "
+                    "for the next pass"
+                )
+                return "OK|expanded"
+            except OSError:
+                time.sleep(0.2)
+        self._lane("[expand] could not write queue-requeue.txt - crawling the page instead")
+        return None
+
+    def _api_posts(self, base: str, service: str, user: str) -> list[dict] | None:
+        """Every post of a creator, 50 per API page; ``None`` on a failed call."""
+        posts: list[dict] = []
+        offset = 0
+        while True:
+            page = self._get_json(f"{base}/api/v1/{service}/user/{user}?o={offset}")
+            if page is None:
+                return None
+            if not page:
+                break
+            posts.extend(post for post in page if isinstance(post, dict))
+            offset += len(page)
+            if len(page) < 50:
+                break
+        return posts
+
+    def _get_json(self, url: str) -> list | None:
+        """GET a JSON list over IPv4: pawchive's AAAA records black-hole."""
+        import json
+        import socket
+
+        original = socket.getaddrinfo
+
+        def ipv4(*args, **kwargs):
+            rows = original(*args, **kwargs)
+            v4 = [row for row in rows if row[0] == socket.AF_INET]
+            return v4 or rows
+
+        socket.getaddrinfo = ipv4
+        try:
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "dredge", "Accept": "application/json"}
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                data = json.loads(response.read().decode("utf-8", "replace"))
+            return data if isinstance(data, list) else None
+        except (OSError, ValueError):
+            return None
+        finally:
+            socket.getaddrinfo = original
 
     def _filehost_engine(
         self,

@@ -466,6 +466,8 @@ def run_pass(
                     filehosts=filehosts,
                     shorteners=load_domains(paths.shorteners),
                     strict_generic=runtime.strict_generic,
+                    seen=runtime.seen,
+                    skip_always=runtime.skip_always,
                 )
                 thread = threading.Thread(
                     target=_run_worker,

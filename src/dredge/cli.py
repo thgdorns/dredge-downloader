@@ -23,7 +23,7 @@ from .config import Paths, Runtime, Settings, write_gallery_runtime
 from .destinations import apply_fallback, free_gb, load_domains
 from .engines import Engines, run
 from .lock import AlreadyRunning, InstanceLock
-from .orchestrator import drain_clipboard, run_pass
+from .orchestrator import drain_clipboard, flush_archive, run_pass
 from .plan import read_queue, split_line
 from .probe import run_mode
 from .tui import PAUSED_MESSAGE, show_dredge_menu, toggle_paused
@@ -542,6 +542,9 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
             if not runtime.pause_shown:
                 print(f"{_ts()} {paint.yellow(PAUSED_MESSAGE)}")
                 runtime.pause_shown = True
+                # A pause can last hours: the rows of the downloads that just
+                # finished belong in downloads.tsv before the files are edited.
+                flush_archive(runtime, knowledge)
             # Only queue.txt grows while paused: a copied URL is written there
             # now, so it can be edited before the pass reads the queue again.
             added, _ = drain_clipboard(paths, settings)

@@ -146,7 +146,7 @@ def sweep_folders(root: Path) -> list[Path]:
 
 
 def find_duplicates(
-    folders: list[Path], *, verify: bool
+    folders: list[Path], *, verify: bool, numbered_only: bool = False
 ) -> tuple[list[tuple[Path, Path, int]], int]:
     """``([(copy, kept_copy, size)], scanned_files)`` for everything to delete.
 
@@ -180,20 +180,21 @@ def find_duplicates(
         doomed[path] = (original, size)
 
     groups: dict[tuple[str, int], list[Path]] = {}
-    for path, size in files:
-        if path in doomed:
-            continue
-        groups.setdefault((path.name, size), []).append(path)
-    for (name, size), paths in groups.items():
-        if len(paths) < 2:
-            continue
-        keep = paths[0]         # the default destination is scanned first
-        keep_digest = digest(keep) if verify else ""
-        for path in paths[1:]:
-            if verify and digest(path) != keep_digest:
-                print(f"  kept   {path}  (same name and size as {keep}, different content)")
+    if not numbered_only:
+        for path, size in files:
+            if path in doomed:
                 continue
-            doomed[path] = (keep, size)
+            groups.setdefault((path.name, size), []).append(path)
+        for (name, size), paths in groups.items():
+            if len(paths) < 2:
+                continue
+            keep = paths[0]         # the default destination is scanned first
+            keep_digest = digest(keep) if verify else ""
+            for path in paths[1:]:
+                if verify and digest(path) != keep_digest:
+                    print(f"  kept   {path}  (same name and size as {keep}, different content)")
+                    continue
+                doomed[path] = (keep, size)
 
     found = [(path, keep, size) for path, (keep, size) in doomed.items()]
     return found, scanned
@@ -279,6 +280,11 @@ def main(argv: list[str] | None = None) -> int:
              "that is not a copy)",
     )
     parser.add_argument(
+        "--numbered-only", action="store_true",
+        help="only delete <name>.1.<ext> style copies; skip the same-name sweep "
+             "across folders",
+    )
+    parser.add_argument(
         "--quiet", action="store_true",
         help="only print the summary, not every copy found",
     )
@@ -300,7 +306,9 @@ def main(argv: list[str] | None = None) -> int:
         print("scanning:")
         for folder in folders:
             print(f"  {_display(folder)}")
-    found, scanned = find_duplicates(folders, verify=args.verify)
+    found, scanned = find_duplicates(
+        folders, verify=args.verify, numbered_only=args.numbered_only
+    )
 
     total = sum(size for _, _, size in found)
     if not args.quiet:

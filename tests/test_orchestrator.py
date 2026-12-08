@@ -584,23 +584,6 @@ def test_one_copy_delivered_twice_is_one_queue_line(tmp_path):
     assert rejected == {}
 
 
-def test_a_second_flavour_a_moment_later_is_silent(tmp_path):
-    """The other flavour can land in the next drain: same copy, no message."""
-    paths = Paths(tmp_path)
-    settings = Settings.load(paths, dest_default=tmp_path / "dest")
-    runtime = Runtime(paths, settings)
-    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
-    recent = {"example.com/a": time.monotonic()}
-
-    added, rejected = _capture(
-        ["https://example.com/a"], {"example.com/a"}, runtime, knowledge,
-        settings, recent,
-    )
-
-    assert added == []
-    assert rejected == {}
-
-
 def test_a_link_queued_before_is_reported_as_such(tmp_path):
     """A link that was already waiting is a real answer, not a same-copy repeat."""
     paths = Paths(tmp_path)

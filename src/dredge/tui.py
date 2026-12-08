@@ -51,6 +51,15 @@ def toggle_paused(runtime: Runtime, knowledge: Knowledge) -> tuple[bool, str]:
     pause.parent.mkdir(parents=True, exist_ok=True)
     pause.touch()
     runtime.pause_shown = True
+    # The downloads that just finished must be in downloads.tsv before their
+    # files are touched, and a paused Dredge may not finish another lane for
+    # hours. Imported here: orchestrator imports this module for the message.
+    from .orchestrator import flush_archive
+
+    try:
+        flush_archive(runtime, knowledge)
+    except OSError:
+        pass
     return True, PAUSED_MESSAGE
 
 

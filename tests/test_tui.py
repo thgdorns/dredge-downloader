@@ -106,6 +106,21 @@ def test_strict_mode_option_toggles(tmp_path, monkeypatch):
     assert runtime.strict_generic is True
 
 
+def test_pausing_writes_the_pending_rows(tmp_path):
+    """A pause folds fold-pending.tsv into downloads.tsv before it waits."""
+    paths, runtime, knowledge = setup(tmp_path)
+    records.write_lines(
+        paths.fold_pending,
+        ["2026-12-08 11:01:27\texample.com/post/1\tone.jpg\t123\tartist"],
+    )
+
+    paused, _message = tui.toggle_paused(runtime, knowledge)
+
+    assert paused is True
+    assert "example.com/post/1" in paths.archive.read_text(encoding="utf-8")
+    assert paths.fold_pending.read_text(encoding="utf-8") == ""
+
+
 def test_sleep_on_low_disk_option_toggles_for_this_run_only(tmp_path, monkeypatch):
     paths, runtime, knowledge = setup(tmp_path)
     answers = iter(["9", None])

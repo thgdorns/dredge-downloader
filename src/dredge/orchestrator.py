@@ -329,6 +329,9 @@ def run_pass(
                 # edited without anything overwriting the edits.
                 if not settings.dry_run:
                     _save_queue(paths, remaining, ordered)
+                    # The rows of the lanes that finished belong in the record
+                    # before the files are edited; the pause may last hours.
+                    _fold(paths, runtime, knowledge, out, stamp)
                 records_frozen = True
                 out(_line(stamp, PAUSED_MESSAGE, "yellow"))
             if records_frozen and not active:
@@ -1040,6 +1043,21 @@ def _mark_skip(runtime: Runtime, knowledge: Knowledge, url: str) -> None:
     ident = knowledge.seen_id(keys[0])
     if ident:
         runtime.skip_always.add(ident)
+
+
+def flush_archive(runtime: Runtime, knowledge: Knowledge) -> int | None:
+    """Fold ``fold-pending.tsv`` into ``downloads.tsv`` right now.
+
+    Used when the user pauses: the rows of the downloads that just finished
+    belong in the record before the files are touched, and a paused Dredge may
+    not finish another lane for hours.
+    """
+    if runtime.settings.dry_run:
+        return None
+    return _fold(
+        runtime.paths, runtime, knowledge, say,
+        lambda: time.strftime("%H:%M:%S"),
+    )
 
 
 def _fold(

@@ -72,9 +72,11 @@ _NOT_FOUND_URL = re.compile(r"404 Not Found'? for '([^']+)'")
 # Conditions an engine retries forever instead of failing. megatools sleeps for
 # minutes per chunk on a MEGA "509 over quota", so the lane would stay busy
 # until the quota resets; kill it and let the URL go to fail.txt instead.
+# EBLOCKED is not in here: measured 2026-12-08, it is returned for one link while
+# another from the same IP downloads, so it names the file (or its uploader), not
+# the IP.
 _QUOTA_STOP = (
-    r"(?i)(?:server returned 509|over ?quota|transfer quota|quota exceeded"
-    r"|EBLOCKED)"
+    r"(?i)(?:server returned 509|over ?quota|transfer quota|quota exceeded)"
 )
 
 # e-hentai/exhentai answer "you do not have enough GP" when the account cannot
@@ -1722,12 +1724,12 @@ class Worker:
             if re.search(r"(?i)over ?quota|transfer quota|quota exceeded", out):
                 self._lane(f"[{name}] MEGA transfer quota for this IP is spent - retry on a later run")
             if re.search(r"(?i)EBLOCKED|IP (?:is )?blocked", out):
-                # megatools answers EBLOCKED by sleeping for minutes per chunk,
-                # so the lane hangs instead of failing. _QUOTA_STOP kills it on
-                # sight; say why, because the link is fine.
+                # EBLOCKED names the link, not the IP: on 2026-12-08 two links
+                # of three answered it while the third downloaded from the same
+                # IP over IPv4 and IPv6. The link fails; the host keeps going.
                 self._lane(
-                    f"[{name}] MEGA blocked this IP - the links are fine, retry "
-                    "after the block lifts (hours, not minutes)"
+                    f"[{name}] MEGA blocked this link (the file or its uploader) - "
+                    "it goes to fail.txt; other MEGA links are unaffected"
                 )
             if re.search(_QUOTA_STOP, out):
                 # The quota is per IP, so this answer applies to every link on

@@ -209,6 +209,39 @@ def test_an_incomplete_mega_folder_link_is_parked(tmp_path, monkeypatch):
     assert '#key' in log
 
 
+def test_eblocked_names_a_link_not_the_ip(tmp_path, monkeypatch):
+    """One link blocked, the next downloads: EBLOCKED is not a host quota.
+
+    Measured 2026-12-08: of three MEGA links from the same IP, two answered
+    EBLOCKED and the third downloaded (over IPv4 and IPv6). Parking the whole
+    host for an hour blocked the working link too.
+    """
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+        return 1, (
+            "ERROR: Download failed for 'https://mega.nz/file/x#k': "
+            "API call 'g' failed: Server returned error EBLOCKED"
+        )
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(paths, settings, Engines(megadl='megatools'), knowledge(rule))
+    verdict = worker.download(
+        'https://mega.nz/file/x#k',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'FAILED'
+    log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
+    assert 'blocked this link' in log
+    assert 'blocked this IP' not in log
+
+
 def test_a_wrong_mega_key_is_parked_not_failed(tmp_path, monkeypatch):
     """A 22-character key from another folder decrypts nothing.
 
@@ -266,39 +299,6 @@ def test_a_deleted_mega_file_is_offline_not_failed(tmp_path, monkeypatch):
     assert verdict == 'OFFLINE'
     log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
     assert 'ENOENT' in log
-
-
-def test_a_blocked_mega_ip_fails_fast_and_says_so(tmp_path, monkeypatch):
-    """EBLOCKED makes megatools sleep for minutes; the lane must stop instead."""
-    import re
-
-    rule = parse_rule('mega.nz engine=megadl')
-    paths = Paths(tmp_path)
-    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
-    stops: list[str | None] = []
-
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
-        stops.append(stop_on)
-        return 1, (
-            "ERROR: Download failed for 'https://mega.nz/file/x#y': API call "
-            "'g' failed: Server returned error EBLOCKED"
-        )
-
-    monkeypatch.setattr(worker_module, 'run', fake)
-    worker = Worker(paths, settings, Engines(megadl='megatools'), knowledge(rule))
-    verdict = worker.download(
-        'https://mega.nz/file/x#y',
-        dest=tmp_path / 'dest',
-        lane_log=tmp_path / 'lane1.log',
-        result=tmp_path / 'lane1.result',
-        archive=tmp_path / 'lane1.archive',
-    )
-
-    assert verdict == 'QUOTA|mega.nz'
-    assert stops == [worker_module._QUOTA_STOP]
-    assert re.search(worker_module._QUOTA_STOP, 'Server returned error EBLOCKED')
-    log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
-    assert 'blocked this IP' in log
 
 
 def test_a_folderview_link_is_given_to_gdown_as_a_folder(tmp_path, monkeypatch):

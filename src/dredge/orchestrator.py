@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -1222,6 +1223,12 @@ def _capture(
         url, _ = split_line(line)
         if not url.lower().startswith(("http://", "https://")):
             reject("not a URL")
+            continue
+        parts = urllib.parse.urlsplit(url)
+        if parts.path in ("", "/") and not parts.query and not parts.fragment:
+            # A bare host is a site's front page, not a download (a stray
+            # "youtu.be" copy queued the whole home page).
+            reject("site home page")
             continue
         keys = knowledge.keys(url)
         if not keys:

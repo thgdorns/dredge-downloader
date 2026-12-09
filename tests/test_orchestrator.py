@@ -608,6 +608,21 @@ def test_a_locked_archive_keeps_the_rows_pending(tmp_path):
     ]
 
 
+def test_a_bare_host_copy_is_not_queued(tmp_path):
+    """A copied site front page is refused instead of queued as a feed."""
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    runtime = Runtime(paths, settings)
+    knowledge_ = Knowledge({}, SiteRule(host="*"), MirrorTable())
+
+    added, rejected = _capture(
+        ["https://youtu.be"], set(), runtime, knowledge_, settings,
+    )
+
+    assert added == []
+    assert rejected == {"site home page": 1}
+
+
 def test_a_link_queued_before_is_reported_as_such(tmp_path):
     """A link that was already waiting is a real answer, not a same-copy repeat."""
     paths = Paths(tmp_path)

@@ -114,6 +114,27 @@ def test_the_same_post_queued_in_two_shapes_is_one_download():
     assert plan.duplicates == 1
 
 
+def test_a_site_home_page_is_not_a_download():
+    """A bare host is a front page: the engines would list the whole feed.
+
+    A stray "youtu.be" line queued the YouTube home page; a fragment
+    (mega.nz/#!KEY) or a query (?p=123) can still carry the identity and is kept.
+    """
+    plan = build_plan(
+        [
+            "https://youtu.be",
+            "https://www.youtube.com",
+            "https://e-hentai.org/",
+            "https://mega.nz/#!abc",
+            "https://example.com/?p=123",
+        ],
+        seen=set(), failed=set(), skip_always=set(), knowledge=knowledge(),
+    )
+
+    assert plan.urls == ["https://mega.nz/#!abc", "https://example.com/?p=123"]
+    assert plan.unusable == 3
+
+
 def test_drops_unusable_lines():
     plan = build_plan(
         ["not a url", "ftp://example.com/x", "https://example.com/a"],

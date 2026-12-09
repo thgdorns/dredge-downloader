@@ -8,6 +8,7 @@ the same input.
 from __future__ import annotations
 
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -93,6 +94,14 @@ def build_plan(
         if not url or url.startswith("#"):
             continue
         if not _HTTP.match(url) or _UNUSABLE.search(url):
+            plan.unusable += 1
+            continue
+        parts = urllib.parse.urlsplit(url)
+        if parts.path in ("", "/") and not parts.query and not parts.fragment:
+            # A bare host is a site's front page, not a download: the engines
+            # treat it as a feed/playlist and pull everything listed there (a
+            # stray "youtu.be" line queued the whole home page). A fragment
+            # (mega.nz/#!KEY) or a query (?p=123) can still carry the identity.
             plan.unusable += 1
             continue
         keys = knowledge.keys(url)

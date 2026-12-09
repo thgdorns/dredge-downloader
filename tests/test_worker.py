@@ -8,7 +8,7 @@ from dredge.config import Paths, Settings
 from dredge.engines import Engines
 from dredge.sites import MirrorTable, SiteRule, parse_rule
 from dredge.urls import Knowledge
-from dredge.worker import Worker, gallery_key, gp_peak_until, peak_ends
+from dredge.worker import Worker, _no_formats_extractor, gallery_key, gp_peak_until, peak_ends
 
 
 def knowledge(rule: SiteRule | None = None) -> Knowledge:
@@ -1100,6 +1100,88 @@ def test_strict_mode_allows_a_listed_host(tmp_path, monkeypatch):
     }, strict=True)
 
     assert verdict == "OK|yt-dlp"
+
+
+def test_the_extractor_that_found_no_formats_is_the_one_to_exclude():
+    assert _no_formats_extractor(
+        "[Rule34Video] 4714072: No video formats found!"
+    ) == "Rule34Video"
+    assert _no_formats_extractor(
+        "[XHamster] xh5itE4: No video formats found!"
+    ) == "XHamster"
+    # "[generic]" and "[html5]" name a tier, not an extractor: nothing to exclude
+    assert _no_formats_extractor("[generic] abc: No video formats found!") == ""
+    assert _no_formats_extractor("[html5] abc: No video formats found!") == ""
+    assert _no_formats_extractor("ERROR: Unsupported URL: https://x/1") == ""
+
+
+def test_a_broken_extractor_is_excluded_on_a_second_generic_run(tmp_path, monkeypatch):
+    """yt-dlp dispatches by URL, so one extractor can hide a readable page.
+
+    Rule34Video's extractor matches the link and answers "No video formats
+    found" while the same page has 1080p for the generic extractor. The only
+    lever yt-dlp leaves is a second run with that name excluded, which is what
+    recovered 4/4 rule34video links in the 2026-12-09 audit.
+    """
+    failing = make_runner({
+        "gdl": {"rc": 1, "text": "[gallery-dl][error] Unsupported URL"},
+        "yt": {"rc": 1, "text": "[Rule34Video] 4714072: No video formats found!"},
+    })
+    working = make_runner({
+        "yt": {"rc": 0, "file": "clip.mp4", "extractor": "generic"},
+    })
+    retries: list[list[str]] = []
+
+    def fake(args, **kwargs):
+        if "all,-Rule34Video" in args:
+            retries.append(list(args))
+            return working(args, **kwargs)
+        return failing(args, **kwargs)
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    worker = Worker(paths, settings, Engines(yt="yt-dlp", gdl="gallery-dl"),
+                    knowledge())
+    verdict = worker.download(
+        "https://rule34video.com/video/4714072/waki-no-hito/",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|yt-dlp-generic"
+    assert len(retries) == 1
+    log = (tmp_path / "lane1.log").read_text(encoding="utf-8")
+    assert "retry without Rule34Video" in log
+
+
+def test_a_failure_without_an_extractor_name_is_not_retried(tmp_path, monkeypatch):
+    """A 403 has no extractor to exclude, so no second run is spent on it."""
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        if Path(str(args[0])).stem.lower() in ("gdl", "gallery-dl"):
+            return 1, "[gallery-dl][error] Unsupported URL"
+        return 1, "[generic] abc: Unable to download webpage: HTTP Error 403"
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    worker = Worker(paths, settings, Engines(yt="yt-dlp", gdl="gallery-dl"),
+                    knowledge())
+    verdict = worker.download(
+        "https://example.com/post/1",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "FAILED"
+    assert not [call for call in calls if "--ies" in call]
 
 
 def test_a_creator_page_is_one_row_per_post(tmp_path, monkeypatch):

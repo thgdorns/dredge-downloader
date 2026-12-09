@@ -48,6 +48,11 @@ _SKIP_LINE = re.compile(r"(?m)^#\s+(.+?)\s*$")
 # again. With no download archive that is the normal way a repeat is skipped, and
 # it is a success: the bytes are there.
 _ALREADY_LINE = re.compile(r"(?m)^\[download\]\s+.+ has already been downloaded")
+# A dedicated extractor that matches the URL but finds no formats blocks the
+# generic one: yt-dlp dispatches by URL, so "[Rule34Video] ... No video formats
+# found" is the whole answer even though the page is readable. The name is the
+# extractor to exclude on a second run.
+_NO_FORMATS = re.compile(r"\[([A-Za-z0-9_]+)\][^\r\n]*No video formats found")
 # The kemono family stores a post's files even when only the thumbnail was
 # archived; gallery-dl refuses to save that thumbnail as the real file and says
 # so. Nothing will ever fetch the original, so this is not a failure.
@@ -358,6 +363,21 @@ def _high_quality(value: str) -> bool:
     return value.strip().lower() in (
         "high", "original", "orig", "full", "on", "yes", "true", "1",
     )
+
+
+def _no_formats_extractor(text: str) -> str:
+    """The dedicated extractor that answered "No video formats found".
+
+    Excluding it on a second run lets the generic extractor read the same page
+    (rule34video's extractor matches the URL and finds nothing, while the page
+    carries 1080p). The engine also prints "[generic]" and "[html5]" tags for a
+    tier rather than an extractor, so those names are not candidates.
+    """
+    names = _NO_FORMATS.findall(text or "")
+    for name in reversed(names):
+        if name.lower() not in ("generic", "html5", "debug", "info", "warning"):
+            return name
+    return ""
 
 
 def _read_dates(path: Path) -> dict[str, str]:
@@ -957,6 +977,37 @@ class Worker:
             ):
                 engine = "yt-dlp-generic"
                 self._extractor = self._read_extractor(extractor_file)
+
+        # One dedicated extractor can block the generic one: yt-dlp picks it by
+        # URL, so "[Rule34Video] 4714072: No video formats found!" ends the link
+        # even though the exact same page is readable by the generic extractor.
+        # Excluding that name is the only lever yt-dlp offers (there is no
+        # --force-generic-extractor any more), and it recovered 4/4 rule34video
+        # links and an xh.partners short link in the 2026-12-09 audit.
+        if (
+            not engine and not blocked and not dry and not pinned
+            and generic_allowed and self.engines.yt
+        ):
+            broken = _no_formats_extractor(self.text)
+            if broken:
+                self._lane(
+                    f"[yt-dlp-generic] {resolved} (retry without {broken}: "
+                    "its extractor found no formats)"
+                )
+                rc, _ = self._engine_run(
+                    [self.engines.yt, "--ignore-config", "--config-locations",
+                     str(self.paths.ytdlp_generic_conf), *ignore_args, *refresh_args,
+                     *site_yt, *common3, *manifest_args, *target_args,
+                     *progress_args, *extractor_args, "--ies", f"all,-{broken}",
+                     *sim, dl],
+                    cwd=self.paths.root, sink=self._sink,
+                )
+                if rc == 0 and (
+                    produced(final_dest, sig0, self.text, dry)
+                    or _ALREADY_LINE.search(self.text)
+                ):
+                    engine = "yt-dlp-generic"
+                    self._extractor = self._read_extractor(extractor_file)
 
         # A yt-dlp tier counts only if a media file is actually on disk: a
         # manifest can list page assets (.js, .css) or preview images, which

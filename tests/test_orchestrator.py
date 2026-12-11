@@ -1262,6 +1262,7 @@ def test_a_completion_after_the_pause_writes_nothing(tmp_path, monkeypatch):
     class SlowPausingWorker(FakeWorker):
         def download(self, url, **kwargs):
             if "slow" in url:
+                time.sleep(0.2)       # let the pass dispatch the other lane
                 paths.paused.touch()
                 time.sleep(0.1)
             else:

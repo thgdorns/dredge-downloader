@@ -109,6 +109,115 @@ def test_retry_with_nothing_to_move_changes_nothing(tmp_path):
     assert not paths.queue.exists() or paths.queue.read_text(encoding="utf-8") == ""
 
 
+def test_retry_one_moves_only_that_line(tmp_path):
+    paths = root(tmp_path)
+    paths.fail.write_text(
+        "https://example.com/f1\nhttps://example.com/f2\n", encoding="utf-8"
+    )
+
+    assert actions.retry_one(paths, "https://example.com/f2") is True
+    assert paths.fail.read_text(encoding="utf-8").splitlines() == ["https://example.com/f1"]
+    assert paths.queue.read_text(encoding="utf-8").strip() == "https://example.com/f2"
+    assert actions.retry_one(paths, "https://example.com/f2") is False
+
+
+def test_skip_one_takes_it_out_of_the_queue_or_the_failed_list(tmp_path):
+    paths = root(tmp_path)
+    paths.queue.write_text("https://example.com/q1\nhttps://example.com/q2\n", encoding="utf-8")
+    paths.fail.write_text("https://example.com/f1\n", encoding="utf-8")
+
+    assert actions.skip_one(paths, "https://example.com/q1") is True
+    assert actions.skip_one(paths, "https://example.com/f1") is True
+    assert actions.skip_one(paths, "https://example.com/nope") is False
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == ["https://example.com/q2"]
+    assert paths.fail.read_text(encoding="utf-8").strip() == ""
+    assert paths.skip.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/q1", "https://example.com/f1",
+    ]
+
+
+def test_single_line_edits_are_refused_while_a_pass_runs(tmp_path):
+    paths = root(tmp_path)
+    paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
+    paths.queue.write_text("https://example.com/q1\n", encoding="utf-8")
+    paths.fail.write_text("https://example.com/f1\n", encoding="utf-8")
+
+    with pytest.raises(actions.PanelError):
+        actions.retry_one(paths, "https://example.com/f1")
+    with pytest.raises(actions.PanelError):
+        actions.skip_one(paths, "https://example.com/q1")
+
+
+def test_start_engine_spawns_the_launcher_and_returns_its_pid(tmp_path, monkeypatch):
+    paths = root(tmp_path)
+    (paths.root / "start-dredge.cmd").write_text("@echo off\n", encoding="utf-8")
+    spawned: list[list[str]] = []
+
+    def fake_popen(argv, **kwargs):
+        spawned.append(list(argv))
+        return object()
+
+    checks = {"n": 0}
+
+    def fake_running(paths_arg):
+        checks["n"] += 1
+        return checks["n"] > 1          # not running on the first check, then yes
+
+    monkeypatch.setattr(actions.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(actions.model, "running", fake_running)
+    monkeypatch.setattr(actions.model, "lock_pid", lambda paths_arg: "4321")
+    monkeypatch.setattr(actions.time, "sleep", lambda seconds: None)
+
+    assert actions.start_engine(paths) == 4321
+    assert spawned and spawned[0][1:] == ["/c", str(paths.root / "start-dredge.cmd")]
+
+
+def test_start_engine_refuses_a_second_instance(tmp_path, monkeypatch):
+    paths = root(tmp_path)
+    monkeypatch.setattr(actions.model, "running", lambda paths_arg: True)
+
+    with pytest.raises(actions.PanelError):
+        actions.start_engine(paths)
+
+
+def test_stop_engine_pauses_waits_and_kills(tmp_path, monkeypatch):
+    paths = root(tmp_path)
+    paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
+    killed: list[str] = []
+    monkeypatch.setattr(actions, "_extractors_running", lambda: 0)
+    monkeypatch.setattr(actions, "_lane_writing", lambda paths_arg: False)
+    monkeypatch.setattr(actions, "_terminate", lambda pid: killed.append(pid))
+
+    assert actions.stop_engine(paths) == "stopped"
+    assert paths.paused.exists()
+    assert killed == [str(os.getpid())]
+
+
+def test_stop_engine_reports_a_timeout_but_still_stops(tmp_path, monkeypatch):
+    paths = root(tmp_path)
+    paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
+    killed: list[str] = []
+    monkeypatch.setattr(actions, "_extractors_running", lambda: 1)
+    monkeypatch.setattr(actions, "_lane_writing", lambda paths_arg: False)
+    monkeypatch.setattr(actions, "_terminate", lambda pid: killed.append(pid))
+
+    message = actions.stop_engine(paths, timeout=0.05, poll=0.01)
+
+    assert "timeout" in message
+    assert killed == [str(os.getpid())]
+
+
+def test_stop_engine_on_a_stopped_instance_does_nothing(tmp_path, monkeypatch):
+    paths = root(tmp_path)
+    paths.lock.write_bytes(b"0" + b"0")
+    killed: list[str] = []
+    monkeypatch.setattr(actions, "_terminate", lambda pid: killed.append(pid))
+
+    assert actions.stop_engine(paths) == "not running"
+    assert killed == []
+    assert not paths.paused.exists()
+
+
 def test_reports_page_points_at_the_generated_file(tmp_path):
     paths = root(tmp_path)
 

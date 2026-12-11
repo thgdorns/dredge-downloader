@@ -110,6 +110,29 @@ def test_retry_with_nothing_to_move_changes_nothing(tmp_path):
     assert not paths.queue.exists() or paths.queue.read_text(encoding="utf-8") == ""
 
 
+def test_probe_mega_offline_moves_dead_links(tmp_path, monkeypatch):
+    paths = root(tmp_path)
+    paths.fail.write_text(
+        "https://mega.nz/file/dead#a\n"
+        "https://mega.nz/file/live#b\n"
+        "https://example.com/x\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        actions, "_mega_probe",
+        lambda tool, url, timeout: "offline" if "dead" in url else "alive",
+    )
+
+    checked, moved = actions.probe_mega_offline(paths, "megatools")
+
+    assert (checked, moved) == (2, 1)
+    assert paths.offline.read_text(encoding="utf-8").strip() == "https://mega.nz/file/dead#a"
+    assert paths.fail.read_text(encoding="utf-8").splitlines() == [
+        "https://mega.nz/file/live#b",
+        "https://example.com/x",
+    ]
+
+
 def test_retry_one_moves_only_that_line(tmp_path):
     paths = root(tmp_path)
     paths.fail.write_text(

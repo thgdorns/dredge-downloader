@@ -26,6 +26,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -156,6 +157,59 @@ def reports_page(paths: Paths) -> Path | None:
     """The downloads report written by ``dredge-report``, when it exists."""
     page = paths.root / "reports" / "downloads.html"
     return page if page.exists() else None
+
+
+# -- dead MEGA links -------------------------------------------------------
+
+
+def _mega_probe(tool: str, url: str, timeout: float) -> str:
+    """``offline`` / ``alive`` / ``unknown`` for one MEGA link.
+
+    A live link starts writing ``.megatmp.<id>`` at once, so a timeout with that
+    file present means alive. A dead one answers immediately: MEGA returns
+    ``EBLOCKED`` for a removed or blocked file (measured: links that download
+    from the same IP are unaffected), and ``ENOENT`` for a name that is gone.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            done = subprocess.run(
+                [tool, "dl", "--path", tmp, "--no-ask-password", "--ignore-config-file",
+                 "--no-progress", "--limit-speed", "32", url],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout, creationflags=_NO_WINDOW, check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                started = any(Path(tmp).iterdir())
+            except OSError:
+                started = False
+            return "alive" if started else "unknown"
+        text = f"{done.stderr or ''}\n{done.stdout or ''}".lower()
+        if "eblocked" in text or "enoent" in text or "not found" in text:
+            return "offline"
+        return "alive" if done.returncode == 0 else "unknown"
+
+
+def probe_mega_offline(
+    paths: Paths, tool: str, timeout: float = 20.0,
+) -> tuple[int, int]:
+    """Move failed mega.nz links that MEGA says are dead into ``offline.txt``.
+
+    Returns ``(checked, moved)``. Only the failed list is touched: a link that
+    still downloads is left for a retry.
+    """
+    lines = read_lines(paths.fail)
+    mega = [line for line in lines if "mega.nz/" in line]
+    dead: list[str] = []
+    for line in mega:
+        url = line.partition("\t")[0].strip()
+        if _mega_probe(tool, url, timeout) == "offline":
+            dead.append(line)
+    if dead:
+        keep = [line for line in lines if line not in dead]
+        append_lines(paths.offline, dead)
+        write_lines(paths.fail, keep)
+    return len(mega), len(dead)
 
 
 # -- the engine process ----------------------------------------------------

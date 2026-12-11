@@ -31,7 +31,12 @@ from ..urls import Knowledge
 _PROGRESS = re.compile(r"^dredge-(yt|gdl)\s+(.+?)\s*$")
 # "[22:20:05] [yt-dlp] https://..." is the lane announcing the link it took.
 # The scheme is required: "[download] Destination: ..." must not become a URL.
-_LANE_URL = re.compile(r"^\[[^\]]+\]\s+\[[^\]]+\]\s+(https?://\S+)")
+# The tag tells which engine took it when there is no progress marker (megadl
+# writes none): "[00:51:39] [megadl] https://mega.nz/folder/...".
+_LANE_URL = re.compile(r"^\[[^\]]+\]\s+\[([^\]]+)\]\s+(https?://\S+)")
+_FILEHOST_TAGS = {"megadl", "mdrs", "gdown", "filehost"}
+# megatools prints "Name.mp4: 12.34% - 5 bytes of 100 MiB" while it downloads.
+_MEGA_PROGRESS = re.compile(r"^(.+?):\s+[\d.]+%\s+-\s+")
 # A lane that has not written its log for this long is idle (its last link is
 # still in the file, which is why the panel hides it).
 _LANE_ACTIVE_SECONDS = 120.0
@@ -146,11 +151,18 @@ def read_lane(paths: Paths, slot: int) -> Lane | None:
     text = _read(paths.lane_log(slot))
     engine = ""
     url = ""
+    megatools_file = ""
     done = total = speed = 0.0
     for line in text.splitlines():
         taken = _LANE_URL.match(line)
         if taken:
-            url = taken.group(1)
+            url = taken.group(2)
+            if taken.group(1).lower() in _FILEHOST_TAGS and not engine:
+                engine = "megatools"
+            continue
+        mega = _MEGA_PROGRESS.match(line)
+        if mega:
+            megatools_file = mega.group(1).strip()
             continue
         match = _PROGRESS.match(line)
         if not match:
@@ -165,10 +177,12 @@ def read_lane(paths: Paths, slot: int) -> Lane | None:
             done = number(parts[0]) if parts else 0.0
             speed = number(parts[1]) if len(parts) > 1 else 0.0
             total = number(parts[2]) if len(parts) > 2 else 0.0
-    target = Path(_read(paths.lane_target(slot)).strip()).name
+    target = Path(_read(paths.lane_target(slot)).strip()).name or megatools_file
     verdict = _read(paths.lane_result(slot)).strip()
     dest = _read(paths.lane_dest(slot)).strip()
-    if not engine and not target and not verdict:
+    # A megadl lane has no progress marker and writes no target/verdict until it
+    # ends; without this it was dropped from the panel while it was downloading.
+    if not engine and not target and not verdict and not url:
         return None
     # A lane is downloading while its log keeps being written *and* its last
     # line is not the verdict. The result-file mtime cannot decide this: the
@@ -329,6 +343,23 @@ def archive_last_row(paths: Paths) -> str:
     except OSError:
         return ""
     return ""
+
+
+def load_archive(paths: Paths) -> list[tuple[str, str, str, str, str]]:
+    """``downloads.tsv`` as (time, url, names, sizes, author) tuples, newest first."""
+    rows: list[tuple[str, str, str, str, str]] = []
+    try:
+        with paths.archive.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            for line in handle:
+                fields = line.rstrip("\r\n").split("\t")
+                if len(fields) < 2 or not fields[1]:
+                    continue
+                while len(fields) < 5:
+                    fields.append("")
+                rows.append((fields[0], fields[1], fields[2], fields[3], fields[4]))
+    except OSError:
+        return []
+    return rows
 
 
 def folder_label(line: str, knowledge: Knowledge | None, settings: Settings | None) -> str:

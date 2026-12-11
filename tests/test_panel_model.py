@@ -92,6 +92,29 @@ def test_a_lane_that_just_finished_is_not_active(tmp_path):
     assert lane.active is False
 
 
+def test_a_megadl_lane_shows_its_url_and_file(tmp_path):
+    """megadl writes no progress marker, no target and no verdict until it ends."""
+    import time
+
+    paths = root(tmp_path)
+    log = paths.logs / "lane1.log"
+    log.write_text(
+        "[00:51:39] [filehost] writing into 1080p\\\n"
+        "[00:51:39] [megadl] https://mega.nz/folder/abc#key\n"
+        "Ariake - Black Mamba HD (China Pink Ver.).mp4: 0.00% - 0 bytes of 595.5 MiB\n",
+        encoding="utf-8",
+    )
+    now = time.time()
+    os.utime(log, (now, now))
+
+    lane = model.read_lane(paths, 1)
+    assert lane is not None
+    assert lane.active is True
+    assert lane.engine == "megatools"
+    assert lane.url == "https://mega.nz/folder/abc#key"
+    assert lane.target.startswith("Ariake - Black Mamba")
+
+
 def test_lane_reads_gallery_dl_field_order(tmp_path):
     """gallery-dl prints bytes, bytes/s, total (a different order from yt-dlp)."""
     paths = root(tmp_path)

@@ -14,18 +14,28 @@ import argparse
 import html as html_lib
 import re
 import sys
+import threading
+import time
+import urllib.parse
 
 try:
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+    from nicegui import app as nicegui_app
     from nicegui import run as nicegui_run
     from nicegui import ui
 except ImportError:  # pragma: no cover - only when the optional extra is absent
     ui = None  # type: ignore[assignment]
     nicegui_run = None  # type: ignore[assignment]
+    nicegui_app = None  # type: ignore[assignment]
+    HTTPException = None  # type: ignore[assignment,misc]
+    FileResponse = None  # type: ignore[assignment,misc]
 
 from ..config import Paths, Settings
+from ..engines import Engines
 from ..sites import MirrorTable, SiteRule, load_rules
 from ..urls import Knowledge
-from . import actions, model
+from . import actions, files, model
 
 _REFRESH = 1.0
 # The hard stop: pause, give the running extractors five seconds, then kill.
@@ -56,9 +66,38 @@ _ACTIONS_COLUMN = {"name": "actions", "label": "", "field": "actions", "align": 
 _URL_TOKEN = re.compile(r"https?://[^\s<>\"']+")
 
 
+def _linkify(text: str) -> str:
+    """Escape a line and turn its URLs into anchors."""
+    parts: list[str] = []
+    last = 0
+    for match in _URL_TOKEN.finditer(text):
+        parts.append(html_lib.escape(text[last:match.start()]))
+        url = match.group(0)
+        parts.append(
+            f'<a href="{html_lib.escape(url)}" target="_blank" '
+            f'rel="noopener noreferrer" class="text-blue-4">{html_lib.escape(url)}</a>'
+        )
+        last = match.end()
+    parts.append(html_lib.escape(text[last:]))
+    return "".join(parts)
+
+
+def _file_link(name: str, resolve) -> str:
+    """The downloaded file name as a link to the file, kept white."""
+    escaped = html_lib.escape(name)
+    href = resolve(name) if resolve else None
+    if not href:
+        return escaped
+    return (
+        f'<a href="{html_lib.escape(href)}" target="_blank" rel="noopener noreferrer" '
+        f'style="color:#fff;text-decoration:underline">{escaped}</a>'
+    )
+
+
 def _render_log(lines: tuple[str, ...] | list[str],
-                warnings: tuple[str, ...] | list[str] = ()) -> str:
-    """Run-log lines as escaped HTML with the URLs as real links.
+                warnings: tuple[str, ...] | list[str] = (),
+                resolve=None) -> str:
+    """Run-log lines as escaped HTML with URLs and file names as real links.
 
     ``warnings`` (the reconstructed "host: its links wait until HH:MM" lines) are
     rendered first, in amber, because that is the answer to "why is nothing
@@ -69,18 +108,11 @@ def _render_log(lines: tuple[str, ...] | list[str],
         for warning in warnings
     ]
     for line in lines:
-        parts: list[str] = []
-        last = 0
-        for match in _URL_TOKEN.finditer(line):
-            parts.append(html_lib.escape(line[last:match.start()]))
-            url = match.group(0)
-            parts.append(
-                f'<a href="{html_lib.escape(url)}" target="_blank" '
-                f'rel="noopener noreferrer" class="text-blue-4">{html_lib.escape(url)}</a>'
-            )
-            last = match.end()
-        parts.append(html_lib.escape(line[last:]))
-        rendered.append("".join(parts))
+        if " -> " in line:
+            head, tail = line.rsplit(" -> ", 1)
+            rendered.append(f"{_linkify(head)} -> {_file_link(tail, resolve)}")
+        else:
+            rendered.append(_linkify(line))
     return "<br>".join(rendered)
 
 
@@ -152,6 +184,32 @@ def build(paths: Paths) -> None:
     )
     lane_count = max(1, min(16, int(settings.max_downloads or 1)))
 
+    # The run log names files but not their folders (a creator layout adds one,
+    # a queue line can name its own), so the panel keeps a basename index of the
+    # destinations and serves a found file through /file.
+    file_index = files.NameIndex([dest.path for dest in settings.destinations.values()])
+    threading.Thread(target=file_index.rebuild, daemon=True).start()
+    engines = Engines.discover(settings)
+
+    def refresh_index() -> None:
+        while True:
+            time.sleep(600)
+            file_index.rebuild()
+
+    threading.Thread(target=refresh_index, daemon=True).start()
+
+    @nicegui_app.get("/file")
+    def panel_file(name: str):
+        path = file_index.find(name)
+        if path is None:
+            raise HTTPException(status_code=404, detail="no file with that name")
+        return FileResponse(path)
+
+    def file_href(name: str) -> str | None:
+        if file_index.find(name) is None:
+            return None
+        return "/file?name=" + urllib.parse.quote(name)
+
     @ui.page("/")
     def index() -> None:
         ui.dark_mode(True)
@@ -200,17 +258,18 @@ def build(paths: Paths) -> None:
             ).props("dense flat").classes("w-full")
             if any(column["name"] == "url" for column in columns):
                 view.add_slot("body-cell-url", _URL_SLOT)
-            with view.add_slot("body-cell-actions"), view.cell("actions"), ui.row().classes(
-                "gap-0 flex-nowrap"
-            ):
-                for action_key, label, icon in buttons:
-                    ui.button(label, icon=icon).props(
-                        "dense flat size=sm no-caps"
-                    ).on(
-                        "click",
-                        js_handler="() => emit(props.row)",
-                        handler=lambda event, k=action_key: handle_row(tab, event.args, k),
-                    )
+            if buttons:
+                with view.add_slot("body-cell-actions"), view.cell("actions"), ui.row().classes(
+                    "gap-0 flex-nowrap"
+                ):
+                    for action_key, label, icon in buttons:
+                        ui.button(label, icon=icon).props(
+                            "dense flat size=sm no-caps"
+                        ).on(
+                            "click",
+                            js_handler="() => emit(props.row)",
+                            handler=lambda event, k=action_key: handle_row(tab, event.args, k),
+                        )
             return view
 
         with ui.header().classes("items-center gap-3 px-3 py-1"):
@@ -269,6 +328,11 @@ def build(paths: Paths) -> None:
                     buttons=[("skip", "skip", "block"), ("delete", "delete", "delete")],
                 )
             with ui.tab_panel(fail_tab).classes("p-0"):
+                with ui.row().classes("w-full items-center gap-2 px-2 py-1"):
+                    ui.button("check mega offline", on_click=lambda: mega_check()).props(
+                        "dense flat size=sm"
+                    )
+                    mega_label = ui.label("").classes("text-xs opacity-70")
                 fail_table = table(
                     [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="url", tab="fail",
                     buttons=[("retry", "retry", "refresh"), ("skip", "skip", "block"),
@@ -285,7 +349,69 @@ def build(paths: Paths) -> None:
                     buttons=[("retry", "retry", "refresh")],
                 )
             with ui.tab_panel(history_tab).classes("p-0"):
-                ui.label("The archive view (downloads.tsv) comes later.").classes("text-xs p-3")
+                with ui.row().classes("w-full items-center gap-2 p-2"):
+                    history_search = ui.input(
+                        placeholder="filter URL or file name",
+                        on_change=lambda _: history_search_changed(),
+                    ).props("dense outlined clearable").classes("w-96")
+                    history_status = ui.label("loading archive...").classes("text-xs opacity-70")
+                    history_prev = ui.button("prev", on_click=lambda: history_page(-1)).props(
+                        "dense flat size=sm"
+                    )
+                    history_next = ui.button("next", on_click=lambda: history_page(1)).props(
+                        "dense flat size=sm"
+                    )
+                history_table = table(
+                    [
+                        {"name": "time", "label": "date", "field": "time", "align": "left"},
+                        _URL_COLUMN,
+                        {"name": "names", "label": "files", "field": "names", "align": "left"},
+                        {"name": "author", "label": "author", "field": "author", "align": "left"},
+                    ],
+                    key="url", tab="history", buttons=[], per_page=0,
+                )
+
+        history: dict[str, object] = {"rows": [], "page": 0, "ready": False, "shown": False}
+
+        def load_history() -> None:
+            history["rows"] = model.load_archive(paths)
+            history["ready"] = True
+
+        threading.Thread(target=load_history, daemon=True).start()
+
+        def history_page(step: int) -> None:
+            history["page"] = int(history["page"]) + step
+            history_slice()
+
+        def history_search_changed(_event=None) -> None:
+            history["page"] = 0
+            history_slice()
+
+        def history_slice() -> None:
+            rows = history["rows"] or []
+            query = (history_search.value or "").strip().lower()
+            if query:
+                filtered = [
+                    row for row in rows
+                    if query in row[1].lower() or query in row[2].lower()
+                ]
+            else:
+                filtered = list(rows)
+            per_page = 50
+            pages = max(1, (len(filtered) + per_page - 1) // per_page)
+            page = max(0, min(int(history["page"]), pages - 1))
+            history["page"] = page
+            chunk = filtered[page * per_page:(page + 1) * per_page]
+            history_table.rows = [
+                {"time": row[0], "url": row[1], "names": row[2], "author": row[4]}
+                for row in chunk
+            ]
+            history_table.update()
+            history_status.set_text(
+                f"{len(filtered):,} of {len(rows):,} rows · page {page + 1}/{pages}"
+            )
+            history_prev.enabled = page > 0
+            history_next.enabled = page + 1 < pages
 
         with ui.dialog() as close_dialog, ui.card().classes("bg-grey-9"):
             ui.label("Close Dredge?").classes("text-sm font-bold")
@@ -340,6 +466,19 @@ def build(paths: Paths) -> None:
             ui.notify(result, type="positive")
             refresh()
 
+        async def mega_check() -> None:
+            if not engines.megadl:
+                ui.notify("megatools not found", type="negative")
+                return
+            note = ui.notification("probing failed MEGA links...", spinner=True)
+            checked, moved = await nicegui_run.io_bound(
+                actions.probe_mega_offline, paths, engines.megadl
+            )
+            note.dismiss()
+            mega_label.set_text(f"{moved} of {checked} moved to offline")
+            ui.notify(f"{moved} link(s) moved to offline", type="positive")
+            refresh()
+
         def set_rows(view: ui.table, rows: list[dict]) -> None:
             if view.rows != rows:
                 view.rows = rows
@@ -392,8 +531,14 @@ def build(paths: Paths) -> None:
                     f"{'   finished' if snap.run.finished else '   running'}"
                 )
                 if (snap.run.tail, snap.run.waits) != shown["tail"]:
-                    log_box.set_content(_render_log(snap.run.tail, snap.run.waits))
+                    log_box.set_content(
+                        _render_log(snap.run.tail, snap.run.waits, resolve=file_href)
+                    )
                     shown["tail"] = (snap.run.tail, snap.run.waits)
+
+            if history["ready"] and not history["shown"]:
+                history_slice()
+                history["shown"] = True
 
         refresh()
         ui.timer(_REFRESH, refresh)

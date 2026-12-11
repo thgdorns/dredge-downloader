@@ -354,11 +354,9 @@ def run_pass(
                 now_quota = time.time()
                 for name in [h for h, until in quota_until.items() if until <= now_quota]:
                     del quota_until[name]
-                    out(_line(
-                        stamp,
-                        f"{name}: quota window over - trying its links again.",
-                        "green",
-                    ))
+                    message = f"{name}: quota window over - trying its links again."
+                    out(_line(stamp, message, "green"))
+                    _log_line(stats.log, f"[{stamp()}] {message}")
             if deferred:
                 now_defer = time.time()
                 expired = [ln for ln, until in deferred.items() if until <= now_defer]
@@ -369,11 +367,9 @@ def run_pass(
                     # them closing the same window used to print the same
                     # (hardcoded "e-hentai") line once per link.
                     for name in sorted({quota_host(split_line(line)[0]) for line in expired}):
-                        out(_line(
-                            stamp,
-                            f"{name}: its waiting links are free to download again.",
-                            "green",
-                        ))
+                        message = f"{name}: its waiting links are free to download again."
+                        out(_line(stamp, message, "green"))
+                        _log_line(stats.log, f"[{stamp()}] {message}")
             if not settings.dry_run and dest_roots:
                 now_space = time.monotonic()
                 if now_space - space_at >= SPACE_RECHECK_SECONDS:
@@ -758,12 +754,12 @@ def run_pass(
                             _mark_failed(runtime, knowledge, url)
                     if host:
                         if host not in quota_until:
-                            out(_line(
-                                stamp,
+                            message = (
                                 f"{host}: its links wait until "
-                                f"{time.strftime('%H:%M', time.localtime(until))}.",
-                                "yellow",
-                            ))
+                                f"{time.strftime('%H:%M', time.localtime(until))}."
+                            )
+                            out(_line(stamp, message, "yellow"))
+                            _log_line(stats.log, f"[{stamp()}] {message}")
                         quota_until[host] = max(quota_until.get(host, 0.0), until)
                     pending.append(lane.index - 1)   # lane.index is 1-based
                     continue

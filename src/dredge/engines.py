@@ -251,9 +251,23 @@ def run(
         watchdog.start()
     try:
         assert proc.stdout is not None
-        for raw in proc.stdout:
+        # Read characters, not lines: megatools reports progress with \r and never
+        # a \n, so "for raw in proc.stdout" saw nothing for minutes, the stall
+        # watchdog killed a perfectly healthy transfer, and every MEGA link
+        # bounced through the 5-minute host deferral instead of downloading.
+        pending: list[str] = []
+        while True:
+            char = proc.stdout.read(1)
+            if not char:
+                break
             heartbeat[0] = time.monotonic()
-            line = raw.rstrip("\r\n")
+            if char not in "\r\n":
+                pending.append(char)
+                continue
+            line = "".join(pending)
+            pending.clear()
+            if not line:
+                continue
             lines.append(line)
             if sink:
                 sink(line)
@@ -261,6 +275,11 @@ def run(
                 lines.append("[dredge] engine stopped: it cannot make progress")
                 proc.kill()
                 break
+        if pending:
+            line = "".join(pending)
+            lines.append(line)
+            if sink:
+                sink(line)
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()

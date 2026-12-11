@@ -65,6 +65,25 @@ def test_an_engine_that_keeps_printing_is_not_killed(tmp_path):
     assert text.strip().endswith("5")
 
 
+def test_carriage_return_progress_keeps_the_watchdog_alive(tmp_path):
+    """megatools reports progress with \\r: it is output and it is a line."""
+    code = (
+        "import sys, time\n"
+        "for i in range(6):\n"
+        "    sys.stdout.write(f'p{i}\\r')\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(0.2)\n"
+    )
+    seen: list[str] = []
+    rc, text = run(
+        [sys.executable, "-c", code], cwd=tmp_path, stall=1.0, sink=seen.append,
+    )
+
+    assert rc == 0
+    assert "no output for" not in text
+    assert seen == ["p0", "p1", "p2", "p3", "p4", "p5"]
+
+
 def test_the_stall_setting_is_read_from_the_config(tmp_path):
     from dredge.config import Paths, Settings
 

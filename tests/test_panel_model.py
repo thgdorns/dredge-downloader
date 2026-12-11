@@ -1,0 +1,155 @@
+"""The panel model: parsing Dredge's files into a snapshot (no UI involved)."""
+
+import os
+from pathlib import Path
+
+from dredge.config import Paths
+from dredge.panel import model
+
+
+def root(tmp_path: Path) -> Paths:
+    paths = Paths(tmp_path)
+    paths.ensure()
+    return paths
+
+
+def test_number_reads_plain_and_suffixed_values():
+    assert model.number("600492900") == 600492900
+    assert model.number("1.83M") == 1.83 * 1024**2
+    assert model.number("388.75K") == 388.75 * 1024
+    assert model.number("2G") == 2 * 1024**3
+    assert model.number("100%") == 100
+    assert model.number("") == 0
+    assert model.number("n/a") == 0
+
+
+def test_lane_reads_yt_progress_target_and_verdict(tmp_path):
+    paths = root(tmp_path)
+    (paths.logs / "lane2.log").write_text(
+        "[12:00:00] [yt-dlp] https://example.com/v/1\n"
+        "dredge-yt 500 1000 2048\n"
+        "dredge-yt 750 1000 4096\n",
+        encoding="utf-8",
+    )
+    paths.lane_target(2).write_text(r"E:\Downloads\creator\clip.mp4", encoding="utf-8")
+    paths.lane_result(2).write_text("OK|yt-dlp\n", encoding="utf-8")
+
+    lane = model.read_lane(paths, 2)
+    assert lane is not None
+    assert lane.engine == "yt-dlp"
+    assert (lane.done, lane.total, lane.speed) == (750, 1000, 4096)
+    assert lane.percent == 75
+    assert lane.target == "clip.mp4"
+    assert lane.verdict == "OK|yt-dlp"
+
+
+def test_lane_reads_gallery_dl_field_order(tmp_path):
+    """gallery-dl prints bytes, bytes/s, total (a different order from yt-dlp)."""
+    paths = root(tmp_path)
+    (paths.logs / "lane1.log").write_text(
+        "dredge-gdl 1.83M 388.75K 1.83M 100\n", encoding="utf-8"
+    )
+
+    lane = model.read_lane(paths, 1)
+    assert lane is not None
+    assert lane.engine == "gallery-dl"
+    assert round(lane.done / 1024**2, 2) == 1.83
+    assert round(lane.speed / 1024, 2) == 388.75
+    assert round(lane.total / 1024**2, 2) == 1.83
+    assert lane.percent == 100
+
+
+def test_an_unused_lane_is_not_reported(tmp_path):
+    paths = root(tmp_path)
+    (paths.logs / "lane3.log").write_text("", encoding="utf-8")
+
+    assert model.lane_slots(paths) == [3]
+    assert model.read_lane(paths, 3) is None
+
+
+def test_lock_pid_and_running(tmp_path):
+    paths = root(tmp_path)
+    paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
+
+    assert model.lock_pid(paths) == str(os.getpid())
+    assert model.running(paths) is True
+
+    paths.lock.write_bytes(b"0" + b"0")
+    assert model.running(paths) is False
+
+
+def test_read_run_counts_verdicts_and_detects_the_end(tmp_path):
+    paths = root(tmp_path)
+    run = paths.logs / "run-20261210-120000.log"
+    run.write_text(
+        "[2026-12-10 12:00:00] dredge run - 3 links queued\n"
+        "[12:00:05] OK|yt-dlp  https://example.com/1  -> a.mp4\n"
+        "[12:00:06] FAILED  https://example.com/2\n"
+        "[12:00:07] OK|yt-dlp-generic  https://example.com/3  -> b.mp4\n"
+        "[2026-12-10 12:00:09] Finished in 0:00:09. Ok\n",
+        encoding="utf-8",
+    )
+
+    info = model.read_run(run)
+    assert info.started == "2026-12-10 12:00:00"
+    assert info.queued == 3
+    assert info.counts == {"OK": 2, "FAILED": 1}
+    assert info.finished is True
+    assert info.tail[-1].startswith("[12:00:07] OK|yt-dlp-generic")
+
+
+def test_newest_run_is_the_last_written(tmp_path):
+    paths = root(tmp_path)
+    first = paths.logs / "run-20261210-100000.log"
+    second = paths.logs / "run-20261210-120000.log"
+    first.write_text("", encoding="utf-8")
+    second.write_text("", encoding="utf-8")
+    os.utime(first, (1, 1))
+    os.utime(second, (2, 2))
+
+    assert model.newest_run(paths) == second
+
+
+def test_archive_rows_are_cached_by_mtime(tmp_path):
+    paths = root(tmp_path)
+    paths.archive.write_text(
+        "2026-12-10 10:00:00\turl-a\ta.mp4\t10\t\n"
+        "2026-12-10 09:00:00\turl-b\tb.mp4\t20\t\n",
+        encoding="utf-8",
+    )
+
+    assert model.archive_rows(paths) == 2
+    assert model.archive_last_row(paths) == "2026-12-10 10:00:00"
+
+    paths.archive.write_text(
+        "2026-12-10 11:00:00\turl-c\tc.mp4\t30\t\n", encoding="utf-8"
+    )
+    os.utime(paths.archive, (1_000_000, 1_000_000))
+    assert model.archive_rows(paths) == 1
+    assert model.archive_last_row(paths) == "2026-12-10 11:00:00"
+
+
+def test_snapshot_collects_the_records_lanes_and_run(tmp_path):
+    paths = root(tmp_path)
+    paths.queue.write_text("https://example.com/q1\n", encoding="utf-8")
+    paths.fail.write_text("https://example.com/f1\nhttps://example.com/f2\n", encoding="utf-8")
+    paths.skip.write_text("https://example.com/s1\n", encoding="utf-8")
+    paths.offline.write_text("https://example.com/o1\n", encoding="utf-8")
+    paths.paused.touch()
+    (paths.logs / "lane1.log").write_text("dredge-yt 10 20 30\n", encoding="utf-8")
+    (paths.logs / "run-20261210-120000.log").write_text(
+        "[2026-12-10 12:00:00] dredge run - 1 links queued\n"
+        "[12:00:05] OK|yt-dlp  https://example.com/q1  -> a.mp4\n",
+        encoding="utf-8",
+    )
+
+    snap = model.snapshot(paths)
+
+    assert snap.paused is True
+    assert snap.running is False
+    assert snap.queue == ("https://example.com/q1",)
+    assert len(snap.fail) == 2
+    assert snap.skip == ("https://example.com/s1",)
+    assert snap.offline == ("https://example.com/o1",)
+    assert [lane.slot for lane in snap.lanes] == [1]
+    assert snap.run is not None and snap.run.counts == {"OK": 1}

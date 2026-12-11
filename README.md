@@ -108,6 +108,28 @@ needs a scheduled task - Dredge opens its own console and watches the clipboard
 of the session it was started in, which is why it must be started from the
 desktop you are using.
 
+## Panel (optional web UI)
+
+`pip install "dredge[ui]"` adds a local web panel that runs *next to* Dredge and
+never starts a second instance:
+
+```bash
+dredge-panel --root /path/to/runtime          # opens http://127.0.0.1:8765
+dredge-panel --root /path/to/runtime --port 9000 --no-browser
+```
+
+It shows the queue, failed/skipped/offline lists, the archive size and newest
+row, the lanes with live progress and the last run's verdicts. The controls are
+the same file changes the console menu makes: *Queue* appends to
+`data/state/clip-inbox.txt` (the clipboard path, so `queue.txt` is never written
+by a second process), *Pause* creates or removes `data/state/paused`, and
+*Retry failed* moves `fail.txt` back into the queue - refused while a pass is
+running, because a pass rewrites the queue from memory.
+
+`dredge/panel/model.py` reads the files and imports no UI toolkit, and
+`dredge/panel/actions.py` holds the file changes, so a different front-end (Qt,
+say) would reuse both and only replace `app.py`.
+
 ## Codespaces (Linux without a VM)
 
 Open the repository in a Codespace:

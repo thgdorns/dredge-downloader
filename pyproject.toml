@@ -19,11 +19,15 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
+# The panel (dredge-panel) is the only consumer: the console app keeps its four
+# dependencies and works without it.
+ui = ["nicegui>=4.0"]
 
 [project.scripts]
 dredge = "dredge.cli:main"
 dredge-watch = "dredge.watch:main"
 dredge-report = "dredge.report:main"
+dredge-panel = "dredge.panel.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,0 +1,289 @@
+"""A read-only snapshot of Dredge's files, for any front-end.
+
+Nothing here imports a UI toolkit: the panel page (NiceGUI today, Qt tomorrow)
+renders these dataclasses and calls :mod:`dredge.panel.actions`. Keeping the
+parsing here means both front-ends show exactly the same numbers.
+
+The files are the ones a running Dredge already owns: the four record files, the
+lock (pid), ``state/paused``, the lane logs with their progress markers, and the
+newest ``run-*.log``. Nothing is written from this module.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..config import Paths
+from ..records import read_lines
+
+# Both engines print progress markers the lane log keeps verbatim:
+#   yt-dlp      "dredge-yt  <bytes> <total> <bytes/s>"
+#   gallery-dl  "dredge-gdl <bytes> <bytes/s> <total> [percent]"
+# (see write_gallery_runtime: {0}=bytes, {1}=bytes/s, {2}=total, {3}=percent)
+_PROGRESS = re.compile(r"^dredge-(yt|gdl)\s+(.+?)\s*$")
+_RUN_HEADER = re.compile(r"^\[([^\]]+)\]\s+dredge run - (\d+) links queued")
+_VERDICT = re.compile(
+    r"^\[[^\]]+\]\s+"
+    r"(OK|PARTIAL|FAILED|OFFLINE|PARKED|DEFER|PRIVATE|EMPTY|PREVIEW|PENDING|AUTH|INVALID)\b"
+)
+_FINISHED = re.compile(r"Finished in")
+_UNITS = {"k": 1024.0, "m": 1024.0**2, "g": 1024.0**3, "t": 1024.0**4}
+
+# Reading the 170k-row archive is only worth it when the file changes.
+_ROW_CACHE: dict[str, tuple[float, int]] = {}
+
+
+def number(text: str) -> float:
+    """Parse ``600492900``, ``1.83M`` or ``388.75K`` (gallery-dl prints suffixes)."""
+    value = text.strip().rstrip("%")
+    if not value:
+        return 0.0
+    suffix = value[-1].lower()
+    try:
+        if suffix in _UNITS:
+            return float(value[:-1]) * _UNITS[suffix]
+        return float(value)
+    except ValueError:
+        return 0.0
+
+
+@dataclass(frozen=True)
+class Lane:
+    """One lane log, as last written (an idle lane keeps its last link)."""
+
+    slot: int
+    engine: str = ""
+    done: float = 0.0
+    total: float = 0.0
+    speed: float = 0.0
+    target: str = ""
+    verdict: str = ""
+
+    @property
+    def percent(self) -> float:
+        if self.total <= 0:
+            return 0.0
+        return min(100.0, max(0.0, self.done * 100.0 / self.total))
+
+
+@dataclass(frozen=True)
+class RunInfo:
+    """The newest ``run-*.log``: header, verdict counts and the last verdicts."""
+
+    name: str
+    started: str = ""
+    queued: int = 0
+    counts: dict[str, int] | None = None
+    finished: bool = False
+    tail: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Everything a panel needs for one refresh."""
+
+    paused: bool = False
+    running: bool = False
+    pid: str = ""
+    queue: tuple[str, ...] = ()
+    fail: tuple[str, ...] = ()
+    skip: tuple[str, ...] = ()
+    offline: tuple[str, ...] = ()
+    lanes: tuple[Lane, ...] = ()
+    run: RunInfo | None = None
+    archive_rows: int = 0
+    archive_bytes: int = 0
+    archive_last: str = ""
+    fold_pending: int = 0
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+
+
+def lane_slots(paths: Paths) -> list[int]:
+    """Lane numbers that have a log on disk (``max_downloads`` can change)."""
+    slots: list[int] = []
+    try:
+        names = [p.name for p in paths.logs.glob("lane*.log")]
+    except OSError:
+        return slots
+    for name in names:
+        digits = name.removeprefix("lane").removesuffix(".log")
+        if digits.isdigit():
+            slots.append(int(digits))
+    return sorted(slots)
+
+
+def read_lane(paths: Paths, slot: int) -> Lane | None:
+    """Parse one lane's progress, target and last verdict; ``None`` when empty."""
+    text = _read(paths.lane_log(slot))
+    engine = ""
+    done = total = speed = 0.0
+    for line in text.splitlines():
+        match = _PROGRESS.match(line)
+        if not match:
+            continue
+        parts = match.group(2).split()
+        engine = "yt-dlp" if match.group(1) == "yt" else "gallery-dl"
+        if match.group(1) == "yt":
+            done = number(parts[0]) if parts else 0.0
+            total = number(parts[1]) if len(parts) > 1 else 0.0
+            speed = number(parts[2]) if len(parts) > 2 else 0.0
+        else:
+            done = number(parts[0]) if parts else 0.0
+            speed = number(parts[1]) if len(parts) > 1 else 0.0
+            total = number(parts[2]) if len(parts) > 2 else 0.0
+    target = Path(_read(paths.lane_target(slot)).strip()).name
+    verdict = _read(paths.lane_result(slot)).strip()
+    if not engine and not target and not verdict:
+        return None
+    return Lane(
+        slot=slot, engine=engine, done=done, total=total, speed=speed,
+        target=target, verdict=verdict,
+    )
+
+
+def lock_pid(paths: Paths) -> str:
+    """The pid a running instance wrote at offset 1 of the lock file.
+
+    Byte 0 is the OS lock and cannot be read by another process, so the pid is
+    read from offset 1 (an idle/stale file keeps the last pid and must be
+    checked with :func:`pid_alive`).
+    """
+    try:
+        with paths.lock.open("rb") as handle:
+            handle.seek(1)
+            return handle.read(32).decode("ascii", "replace").strip()
+    except OSError:
+        return ""
+
+
+def pid_alive(pid: str) -> bool:
+    if not pid.isdigit():
+        return False
+    value = int(pid)
+    if sys.platform == "win32":
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, value)
+        if not handle:
+            return False
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return True
+    try:
+        os.kill(value, 0)
+    except OSError:
+        return False
+    return True
+
+
+def running(paths: Paths) -> bool:
+    """Is a live Dredge instance holding the lock?"""
+    pid = lock_pid(paths)
+    return bool(pid) and pid_alive(pid)
+
+
+def newest_run(paths: Paths) -> Path | None:
+    try:
+        logs = sorted(paths.logs.glob("run-*.log"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return None
+    return logs[-1] if logs else None
+
+
+def read_run(path: Path, tail: int = 12) -> RunInfo:
+    """Parse a run log: header, verdict counts, whether it finished, last lines."""
+    counts: dict[str, int] = {}
+    started = ""
+    queued = 0
+    finished = False
+    verdict_lines: list[str] = []
+    for line in _read(path).splitlines():
+        header = _RUN_HEADER.match(line)
+        if header:
+            started = header.group(1)
+            queued = int(header.group(2))
+            continue
+        verdict = _VERDICT.match(line)
+        if verdict:
+            counts[verdict.group(1)] = counts.get(verdict.group(1), 0) + 1
+            verdict_lines.append(line.strip())
+            continue
+        if _FINISHED.search(line):
+            finished = True
+    return RunInfo(
+        name=path.name, started=started, queued=queued, counts=counts,
+        finished=finished, tail=tuple(verdict_lines[-tail:]),
+    )
+
+
+def archive_rows(paths: Paths) -> int:
+    """Rows in ``downloads.tsv``, cached by mtime (the file is ~26 MB)."""
+    path = paths.archive
+    try:
+        stamp = path.stat().st_mtime
+    except OSError:
+        return 0
+    cached = _ROW_CACHE.get(str(path))
+    if cached and cached[0] == stamp:
+        return cached[1]
+    rows = 0
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            for _ in handle:
+                rows += 1
+    except OSError:
+        return 0
+    _ROW_CACHE[str(path)] = (stamp, rows)
+    return rows
+
+
+def archive_last_row(paths: Paths) -> str:
+    """The timestamp of the newest archive row: ``downloads.tsv`` is newest-first."""
+    try:
+        with paths.archive.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            for line in handle:
+                fields = line.split("\t")
+                if len(fields) > 1 and fields[0].strip():
+                    return fields[0].strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def snapshot(paths: Paths) -> Snapshot:
+    """Read everything the panel shows in one pass. Cheap: small files only."""
+    lanes = tuple(
+        lane for slot in lane_slots(paths) if (lane := read_lane(paths, slot)) is not None
+    )
+    run_path = newest_run(paths)
+    try:
+        archive_bytes = paths.archive.stat().st_size
+    except OSError:
+        archive_bytes = 0
+    try:
+        fold_pending = sum(1 for line in _read(paths.fold_pending).splitlines() if line.strip())
+    except OSError:
+        fold_pending = 0
+    return Snapshot(
+        paused=paths.paused.exists(),
+        running=running(paths),
+        pid=lock_pid(paths),
+        queue=tuple(read_lines(paths.queue)),
+        fail=tuple(read_lines(paths.fail)),
+        skip=tuple(read_lines(paths.skip)),
+        offline=tuple(read_lines(paths.offline)),
+        lanes=lanes,
+        run=read_run(run_path) if run_path else None,
+        archive_rows=archive_rows(paths),
+        archive_bytes=archive_bytes,
+        archive_last=archive_last_row(paths),
+        fold_pending=fold_pending,
+    )

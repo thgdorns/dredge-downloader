@@ -60,12 +60,32 @@ _URL_SLOT = """
 
 _PAGE_CSS = """
 <style>
-  .nicegui-content { padding: 6px; gap: 6px; }
+  .nicegui-content {
+    max-width: 1500px; width: 100%; margin: 0 auto; padding: 6px 32px; gap: 6px;
+  }
+  .nicegui-header {
+    max-width: 1500px; margin: 0 auto;
+    padding-left: 32px !important; padding-right: 32px !important;
+  }
   /* Fixed layout so the percentages below are honoured and the table always
      fits the page; long URLs and file names wrap instead of scrolling. */
   .q-table { table-layout: fixed; width: 100%; }
-  .q-table tbody td { padding: 1px 8px; font-size: 12px; white-space: normal;
-                      overflow-wrap: anywhere; }
+  .q-table--dense .q-table tbody tr { height: 24px !important; }
+  .q-table tbody td {
+    height: 24px !important; padding: 0 8px; font-size: 12px;
+    white-space: normal; overflow-wrap: anywhere; border-bottom: 0;
+  }
+  .q-table tbody tr:hover { background: rgba(255, 255, 255, 0.045); }
+  /* The row actions appear only under the pointer (or keyboard focus); keeping
+     them in the layout means no column jumps and no per-row JavaScript. */
+  .q-table tbody td .row {
+    opacity: 0; pointer-events: none; transition: opacity 0.1s linear;
+  }
+  .q-table tbody tr:hover td .row,
+  .q-table tbody tr:focus-within td .row { opacity: 1; pointer-events: auto; }
+  @media (hover: none) {
+    .q-table tbody td .row { opacity: 1; pointer-events: auto; }
+  }
   .q-table thead th { padding: 2px 8px; font-size: 11px; }
   .q-tab { min-height: 34px; }
   /* Quasar paints these at 10px inline; the four page jumps need to be hit. */
@@ -77,22 +97,22 @@ _PAGE_CSS = """
     min-width: 34px; min-height: 34px; padding: 2px;
   }
   .tbl-lanes th:nth-child(1) { width: 3%; }
-  .tbl-lanes th:nth-child(2) { width: 30%; }
+  .tbl-lanes th:nth-child(2) { width: 29%; }
   .tbl-lanes th:nth-child(3) { width: 7%; }
   .tbl-lanes th:nth-child(4) { width: 7%; }
   .tbl-lanes th:nth-child(5) { width: 11%; }
   .tbl-lanes th:nth-child(6) { width: 5%; }
-  .tbl-lanes th:nth-child(7) { width: 27%; }
-  .tbl-lanes th:nth-child(8) { width: 10%; }
+  .tbl-lanes th:nth-child(7) { width: 26%; }
+  .tbl-lanes th:nth-child(8) { width: 12%; }
   .tbl-queue th:nth-child(1), .tbl-fail th:nth-child(1),
   .tbl-skip th:nth-child(1), .tbl-offline th:nth-child(1),
-  .tbl-clipboard th:nth-child(1) { width: 70%; }
+  .tbl-clipboard th:nth-child(1) { width: 64%; }
   .tbl-queue th:nth-child(2), .tbl-fail th:nth-child(2),
   .tbl-skip th:nth-child(2), .tbl-offline th:nth-child(2),
   .tbl-clipboard th:nth-child(2) { width: 14%; }
   .tbl-queue th:nth-child(3), .tbl-fail th:nth-child(3),
   .tbl-skip th:nth-child(3), .tbl-offline th:nth-child(3),
-  .tbl-clipboard th:nth-child(3) { width: 16%; }
+  .tbl-clipboard th:nth-child(3) { width: 22%; }
   .tbl-history th:nth-child(1) { width: 11%; }
   .tbl-history th:nth-child(2) { width: 48%; }
   .tbl-history th:nth-child(3) { width: 32%; }

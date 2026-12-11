@@ -106,6 +106,9 @@ def show_checks_menu(
                      "put the PC to sleep once when no destination drive has room (this run only)",
                 color="gray" if sleep_on else "yellow",
             ),
+            menu.MenuItem(
+                "c", "clipboard.txt   open it, edit, then add its links to the queue"
+            ),
         ]
         choice = menu.select("checks", items, close="back")
         if choice is None:
@@ -166,6 +169,10 @@ def show_checks_menu(
                      f"below {runtime.settings.dest_fallback_below_gb:.0f} GB free the PC is put "
                      "to sleep once; the run resumes by itself when it wakes. Not saved: a "
                      "restart starts with it off.", "green")
+        elif choice == "c":
+            moved = state.edit_clipboard(runtime.paths)
+            if moved:
+                _say(f"{moved} link(s) queued - they download on the next pass.", "green")
 
 
 def latest_run_log(logs: Path) -> Path | None:

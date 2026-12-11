@@ -175,6 +175,7 @@ copy config\gallery-dl.conf.example config\gallery-dl.conf
 | `--dry-run` | `--simulate` only: asks the engines, writes no records |
 | `--menu` | open the console menu at startup |
 | `--retry-failed` | try URLs already in `fail.txt` / `offline.txt` again |
+| `--edit-clipboard` | open `data/clipboard.txt`, then offer its links to the queue (also menu `c`) |
 | `--probe` / `--probe-files` | probe mode: list a copied page, queue its new item (or file) URLs, keep downloads paused for review |
 | `--max-downloads N` | concurrent lanes (default 4) |
 | `--no-capture` | do not watch the clipboard |

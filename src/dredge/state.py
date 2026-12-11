@@ -7,7 +7,11 @@ The legacy script kept these as script-scope hashtables (``$seen``, ``$failed``,
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from . import records
@@ -50,12 +54,87 @@ def add_queue_lines(path: str | Path, urls: list[str]) -> int:
     return records.append_lines(path, urls)
 
 
-def read_clip_inbox(path: str | Path) -> list[str]:
-    """Drain the clipboard inbox atomically (another writer may hold it)."""
+def migrate_clipboard(paths: Paths) -> None:
+    """Move a pre-2026-12-11 ``clip-inbox.txt`` into ``data/clipboard.txt``."""
+    old = paths.state / "clip-inbox.txt"
+    if not old.exists():
+        return
+    lines = records.read_lines(old)
+    if lines:
+        records.append_lines(paths.clipboard, lines)
+    try:
+        old.unlink()
+    except OSError:
+        pass
+
+
+def open_in_editor(path: Path) -> None:
+    """Open a file in the user's editor and wait until the editor closes.
+
+    Notepad on Windows always exists and blocks until its window closes, which
+    is exactly the "done editing" signal this flow needs; ``$EDITOR`` wins when
+    it is set.
+    """
+    editor = os.environ.get("EDITOR")
+    if sys.platform == "win32":
+        argv = [editor] if editor else ["notepad.exe"]
+    else:
+        argv = [editor or "nano"]
+    try:
+        subprocess.run([*argv, str(path)], check=False)
+    except OSError:
+        if sys.platform == "win32":
+            os.startfile(str(path))  # last resort: the association, no wait
+
+
+def _ask(prompt: str) -> str:
+    """``input()`` that returns "" on EOF, so a redirected run cannot crash."""
+    try:
+        return input(prompt)
+    except EOFError:
+        return ""
+
+
+def edit_clipboard(
+    paths: Paths,
+    *,
+    opener: Callable[[Path], None] | None = None,
+    ask: Callable[[str], str] | None = None,
+    out: Callable[[str], None] = print,
+) -> int:
+    """Open ``data/clipboard.txt``, then offer what it holds to the queue.
+
+    Copied links are staged, not queued: editing the file is how a URL gets its
+    subfolder (``URL<TAB>folder``), and answering "y" at the prompt is the only
+    thing that moves the lines into ``queue.txt``. Returns how many moved.
+    """
+    migrate_clipboard(paths)
+    paths.clipboard.parent.mkdir(parents=True, exist_ok=True)
+    paths.clipboard.touch(exist_ok=True)
+    opener = opener or open_in_editor
+    ask = ask or _ask
+    out(f"opening {paths.clipboard} - edit, save and close the editor to continue.")
+    opener(paths.clipboard)
+    lines = records.read_lines(paths.clipboard)
+    if not lines:
+        out("clipboard.txt is empty - nothing queued.")
+        return 0
+    answer = ask(f"Add {len(lines)} link(s) from clipboard.txt to queue.txt? [y/N] ")
+    if answer.strip().lower() not in ("y", "yes"):
+        out("left in clipboard.txt.")
+        return 0
+    records.append_lines(paths.queue, lines)
+    records.write_lines(paths.clipboard, [])
+    out(f"{len(lines)} link(s) moved to queue.txt.")
+    return len(lines)
+
+
+def take_clipboard(path: str | Path) -> list[str]:
+    """Take the clipboard file atomically (probe mode's explicit drain)."""
     p = Path(path)
     if not p.exists():
         return []
-    taken = p.with_suffix(p.suffix + ".draining")
+    taken = p.with_suffix(p.suffix + ".taken")
     try:
         p.replace(taken)
     except OSError:
@@ -71,7 +150,7 @@ def read_clip_inbox(path: str | Path) -> list[str]:
 
 def wait_for_change(
     queue: Path,
-    inbox: Path,
+    inbox: Path | None,
     seconds: float = 0.25,
     sleep=None,
 ) -> None:
@@ -89,7 +168,7 @@ def wait_for_change(
     except OSError:
         signature = 0
     while True:
-        if inbox.exists():
+        if inbox is not None and inbox.exists():
             return
         try:
             if queue.stat().st_mtime_ns != signature:

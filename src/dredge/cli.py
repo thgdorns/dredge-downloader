@@ -23,7 +23,7 @@ from .config import Paths, Runtime, Settings, write_gallery_runtime
 from .destinations import apply_fallback, free_gb, load_domains
 from .engines import Engines, run
 from .lock import AlreadyRunning, InstanceLock
-from .orchestrator import drain_clipboard, flush_archive, run_pass
+from .orchestrator import flush_archive, run_pass
 from .plan import read_queue, split_line
 from .probe import run_mode
 from .tui import PAUSED_MESSAGE, show_dredge_menu, toggle_paused
@@ -51,6 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="probe mode: list copied creator pages and queue their items")
     parser.add_argument("--probe-files", action="store_true",
                         help="probe mode, file level: queue each picture/attachment URL")
+    parser.add_argument("--edit-clipboard", action="store_true",
+                        help="open data/clipboard.txt, then offer its links to the queue")
     parser.add_argument("--max-downloads", type=int, default=None, metavar="N",
                         help="concurrent downloads (default: config or 4)")
     parser.add_argument("--idle-seconds", type=int, default=None, metavar="N",
@@ -101,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
     _safe_console()
     args = build_parser().parse_args(argv)
     paths = Paths.from_root(args.root)
+    if args.edit_clipboard:
+        return state.edit_clipboard(paths)
     settings = Settings.load(
         paths,
         dry_run=True if args.dry_run else None,
@@ -535,6 +539,7 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
         state.update_archive_sets(runtime, knowledge)
     state.update_failed_set(runtime, knowledge)
 
+    state.migrate_clipboard(paths)
     capture = _start_capture(runtime)
 
     while True:
@@ -545,23 +550,6 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
                 # A pause can last hours: the rows of the downloads that just
                 # finished belong in downloads.tsv before the files are edited.
                 flush_archive(runtime, knowledge)
-            # Only queue.txt grows while paused: a copied URL is written there
-            # now, so it can be edited before the pass reads the queue again.
-            added, _ = drain_clipboard(paths, settings)
-            if added:
-                # A single copy names the link, so the line answers "which URL
-                # did it take?"; a batch keeps the count.
-                if len(added) == 1:
-                    message = (
-                        f"{split_line(added[0])[0]} added to queue - "
-                        "they download when downloads resume."
-                    )
-                else:
-                    message = (
-                        f"clipboard: +{len(added)} URL(s) added to queue.txt - "
-                        "they download when downloads resume."
-                    )
-                print(f"{_ts()} {paint.cyan(message)}")
             if settings.once:
                 break
             pause(1.0)
@@ -573,9 +561,9 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
             if settings.once or settings.dry_run:
                 print(paint.darkgray("Queue is empty."))
                 break
-            print(f"{_ts()} {paint.darkgray('queue is empty - waiting for new links (clipboard or queue.txt).')}")
+            print(f"{_ts()} {paint.darkgray('queue is empty - waiting for new links (queue.txt).')}")
             state.wait_for_change(
-                paths.queue, paths.clip_inbox, max(1, settings.idle_seconds), sleep=pause
+                paths.queue, None, max(1, settings.idle_seconds), sleep=pause
             )
             continue
         if settings.once or settings.dry_run:
@@ -612,7 +600,7 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
 
 
 def _start_capture(runtime: Runtime) -> clipboard.Capture | None:
-    """Start the clipboard watcher that feeds clip-inbox.txt, when enabled."""
+    """Start the clipboard watcher that feeds data/clipboard.txt, when enabled."""
     settings = runtime.settings
     if settings.dry_run or settings.no_capture:
         return None
@@ -623,9 +611,13 @@ def _start_capture(runtime: Runtime) -> clipboard.Capture | None:
         )
         print(f"{_ts()} {paint.yellow(message)}")
         return None
-    capture = clipboard.Capture(runtime.paths.clip_inbox)
+    capture = clipboard.Capture(runtime.paths.clipboard)
     capture.start()
-    print(f"{_ts()} {paint.darkgray('clipboard capture on: copy a URL and it joins the queue.')}")
+    message = (
+        "clipboard capture on: a copied URL waits in clipboard.txt until you "
+        "queue it (panel)."
+    )
+    print(f"{_ts()} {paint.darkgray(message)}")
     return capture
 
 

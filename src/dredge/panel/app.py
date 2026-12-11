@@ -11,22 +11,34 @@ tabs. Every URL is a link; every row carries the buttons its list allows.
 from __future__ import annotations
 
 import argparse
+import hmac
 import html as html_lib
+import os
 import re
+import secrets
+import subprocess
 import sys
 import threading
+import urllib.parse
+from pathlib import Path
 
 try:
+    from fastapi import HTTPException
+    from fastapi.responses import Response
+    from nicegui import app as nicegui_app
     from nicegui import run as nicegui_run
     from nicegui import ui
 except ImportError:  # pragma: no cover - only when the optional extra is absent
     ui = None  # type: ignore[assignment]
     nicegui_run = None  # type: ignore[assignment]
+    nicegui_app = None  # type: ignore[assignment]
+    HTTPException = None  # type: ignore[assignment,misc]
+    Response = None  # type: ignore[assignment,misc]
 
 from ..config import Paths, Settings
 from ..engines import Engines
-from ..paint import file_uri
 from ..sites import MirrorTable, SiteRule, load_rules
+from ..state import migrate_clipboard
 from ..urls import Knowledge
 from . import actions, model
 
@@ -62,11 +74,14 @@ _PAGE_CSS = """
   .tbl-lanes th:nth-child(7) { width: 13%; }
   .tbl-lanes th:nth-child(8) { width: 10%; }
   .tbl-queue th:nth-child(1), .tbl-fail th:nth-child(1),
-  .tbl-skip th:nth-child(1), .tbl-offline th:nth-child(1) { width: 70%; }
+  .tbl-skip th:nth-child(1), .tbl-offline th:nth-child(1),
+  .tbl-clipboard th:nth-child(1) { width: 70%; }
   .tbl-queue th:nth-child(2), .tbl-fail th:nth-child(2),
-  .tbl-skip th:nth-child(2), .tbl-offline th:nth-child(2) { width: 14%; }
+  .tbl-skip th:nth-child(2), .tbl-offline th:nth-child(2),
+  .tbl-clipboard th:nth-child(2) { width: 14%; }
   .tbl-queue th:nth-child(3), .tbl-fail th:nth-child(3),
-  .tbl-skip th:nth-child(3), .tbl-offline th:nth-child(3) { width: 16%; }
+  .tbl-skip th:nth-child(3), .tbl-offline th:nth-child(3),
+  .tbl-clipboard th:nth-child(3) { width: 16%; }
   .tbl-history th:nth-child(1) { width: 11%; }
   .tbl-history th:nth-child(2) { width: 48%; }
   .tbl-history th:nth-child(3) { width: 32%; }
@@ -83,6 +98,11 @@ _URL_TOKEN = re.compile(r"https?://[^\s<>\"']+")
 _MULTI = re.compile(r"^(\d+) files in (.+)$")
 # The engine's own wait messages, highlighted in the log pane.
 _HIGHLIGHT = ("wait until", "out of quota", "quota window over", "free to download again")
+
+# A secret per panel process: browsers refuse http -> file:// navigation, so the
+# file link asks the panel to open the path with the OS. The token stops another
+# page on the machine from triggering /open with a crafted path.
+_OPEN_TOKEN = {"value": ""}
 
 
 def _linkify(text: str) -> str:
@@ -101,30 +121,42 @@ def _linkify(text: str) -> str:
     return "".join(parts)
 
 
-def _anchor(uri: str, label: str) -> str:
-    """A white file/folder link (the user asked to keep the log font)."""
+def _open_href(value: str) -> str | None:
+    """A panel link that opens the path with the OS (browsers block file://)."""
+    text = value.strip()
+    if not text or not Path(text).is_absolute():
+        return None
+    href = "/open?path=" + urllib.parse.quote(text)
+    if _OPEN_TOKEN["value"]:
+        href += "&token=" + _OPEN_TOKEN["value"]
+    return href
+
+
+def _open_anchor(href: str, label: str) -> str:
+    """A white link that asks the panel to open the file, keeping the log font."""
     return (
-        f'<a href="{html_lib.escape(uri)}" target="_blank" rel="noopener noreferrer" '
+        f'<a href="{html_lib.escape(href)}" onclick="fetch(this.href);return false;" '
         f'style="color:#fff;text-decoration:underline">{html_lib.escape(label)}</a>'
     )
 
 
 def _file_link(tail: str) -> str:
-    """The engine's "-> ..." tail as a link: the file, or its folder for a batch.
+    """The engine's "-> ..." tail: open the file, or its folder for a batch.
 
-    The path comes straight from the run log (the engine writes the absolute
-    path for one file and the folder for several), so there is nothing to look
-    up: ``file://`` only.
+    The path comes straight from the run log (a file for one, its folder for
+    several). A plain ``file://`` link would be refused by the browser - "Not
+    allowed to load local resource" - because the panel is served over http, so
+    the click goes to ``/open`` and the server hands the path to the OS.
     """
     text = tail.strip()
     multi = _MULTI.match(text)
     if multi:
-        uri = file_uri(multi.group(2).strip())
-        return _anchor(uri, f"{multi.group(1)} files") if uri else html_lib.escape(text)
-    uri = file_uri(text)
-    return _anchor(uri, text.replace("\\", "/").rsplit("/", 1)[-1]) if uri else (
-        html_lib.escape(text)
-    )
+        href = _open_href(multi.group(2).strip())
+        return _open_anchor(href, f"{multi.group(1)} files") if href else html_lib.escape(text)
+    href = _open_href(text)
+    if not href:
+        return html_lib.escape(text)
+    return _open_anchor(href, text.replace("\\", "/").rsplit("/", 1)[-1])
 
 
 def _render_log(lines: tuple[str, ...] | list[str]) -> str:
@@ -209,6 +241,23 @@ def build(paths: Paths) -> None:
     """Define the page; ``ui.run`` is the caller's job (:func:`main`)."""
 
     settings = Settings.load(paths, dest_default=None, dest_flat=None)
+    migrate_clipboard(paths)
+
+    _OPEN_TOKEN["value"] = secrets.token_urlsafe(16)
+
+    @nicegui_app.get("/open")
+    def open_path(path: str, token: str = ""):
+        """Open a log's path with the OS (browsers block file:// from http pages)."""
+        if not hmac.compare_digest(token, _OPEN_TOKEN["value"]):
+            raise HTTPException(status_code=403, detail="bad token")
+        target = Path(path)
+        if not target.is_absolute() or not target.exists():
+            raise HTTPException(status_code=404, detail="not there")
+        if sys.platform == "win32":
+            os.startfile(str(target))
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return Response(status_code=204)
     knowledge = Knowledge(
         rules=load_rules(str(paths.sites)),
         global_rule=SiteRule(host="*"),
@@ -231,12 +280,20 @@ def build(paths: Paths) -> None:
                 ui.notify("this row has no URL", type="warning")
                 return
             try:
-                if key == "delete":
-                    source = {
-                        "lanes": paths.queue, "queue": paths.queue,
-                        "fail": paths.fail, "skip": paths.skip,
-                    }.get(tab)
-                    removed = bool(source) and actions.delete_line(paths, source, line)
+                if tab == "clipboard" and key == "queue":
+                    moved = actions.queue_clipboard(paths, line)
+                    done, kind = ("queued", "positive") if moved else (
+                        "not in the clipboard any more", "warning"
+                    )
+                elif key == "delete":
+                    if tab == "clipboard":
+                        removed = actions.delete_clipboard(paths, line)
+                    else:
+                        source = {
+                            "lanes": paths.queue, "queue": paths.queue,
+                            "fail": paths.fail, "skip": paths.skip,
+                        }.get(tab)
+                        removed = bool(source) and actions.delete_line(paths, source, line)
                     done, kind = ("removed", "positive") if removed else (
                         "not in that list any more", "warning"
                     )
@@ -296,6 +353,7 @@ def build(paths: Paths) -> None:
         archive_label = ui.label("").classes("text-[11px] opacity-60")
 
         with ui.tabs().classes("w-full") as tabs:
+            clipboard_tab = ui.tab("Clipboard")
             lanes_tab = ui.tab("Lanes")
             queue_tab = ui.tab("Queue")
             fail_tab = ui.tab("Failed")
@@ -303,7 +361,14 @@ def build(paths: Paths) -> None:
             offline_tab = ui.tab("Offline")
             history_tab = ui.tab("History")
 
-        with ui.tab_panels(tabs, value=lanes_tab).classes("w-full"):
+        with ui.tab_panels(tabs, value=clipboard_tab).classes("w-full"):
+            with ui.tab_panel(clipboard_tab).classes("p-0"):
+                clipboard_table = table(
+                    [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="url",
+                    tab="clipboard",
+                    buttons=[("queue", "queue", "playlist_add"),
+                             ("delete", "delete", "delete")],
+                )
             with ui.tab_panel(lanes_tab).classes("p-0"):
                 lanes_table = table(
                     [
@@ -497,12 +562,13 @@ def build(paths: Paths) -> None:
             paused_badge.set_visibility(snap.paused)
             stopped_row.set_visibility(not snap.running)
             stopped_label.set_text(
-                "Dredge is not running - links wait in the inbox and nothing downloads. "
-                f"Start it here; queue {len(snap.queue)} + inbox {len(snap.inbox)} waiting."
+                "Dredge is not running - links wait in the clipboard and nothing downloads. "
+                f"Start it here; queue {len(snap.queue)} + clipboard {len(snap.clipboard)} waiting."
             )
             counts_label.set_text(
                 f"lanes {sum(1 for lane in snap.lanes if lane.active)}  "
-                f"queue {len(snap.queue)}  failed {len(snap.fail)}  "
+                f"clipboard {len(snap.clipboard)}  queue {len(snap.queue)}  "
+                f"failed {len(snap.fail)}  "
                 f"skipped {len(snap.skip)}  offline {len(snap.offline)}"
             )
             archive_label.set_text(
@@ -523,6 +589,7 @@ def build(paths: Paths) -> None:
             pause_button.set_background_color("#1565c0" if snap.paused else "#f2c037")
             set_rows(lanes_table, _lane_rows(snap, settings, lane_count))
             lanes_hint.set_visibility(not any(lane.active for lane in snap.lanes))
+            set_rows(clipboard_table, _url_rows(snap.clipboard, knowledge, settings))
             set_rows(queue_table, _url_rows(snap.queue, knowledge, settings))
             set_rows(fail_table, _url_rows(snap.fail, knowledge, settings))
             set_rows(skip_table, _url_rows(snap.skip, knowledge, settings))

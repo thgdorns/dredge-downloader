@@ -32,12 +32,13 @@ def test_a_wait_message_is_highlighted():
     assert "mega.nz: its links wait until 02:31." in rendered
 
 
-def test_a_single_file_path_becomes_a_file_link():
+def test_a_single_file_path_becomes_an_open_link():
     rendered = _render_log(
         [r"OK|yt-dlp  https://example.com/1 -> E:\Downloads\creator\clip one.mp4"]
     )
 
-    assert 'href="file:///E:/Downloads/creator/clip%20one.mp4"' in rendered
+    assert 'href="/open?path=E%3A%5CDownloads%5Ccreator%5Cclip%20one.mp4' in rendered
+    assert "onclick=\"fetch(this.href);return false;\"" in rendered
     assert ">clip one.mp4</a>" in rendered
     assert "color:#fff" in rendered
 
@@ -47,13 +48,13 @@ def test_a_batch_links_its_folder():
         [r"OK|gallery-dl  https://example.com/2 -> 40 files in E:\Downloads\creator"]
     )
 
-    assert 'href="file:///E:/Downloads/creator"' in rendered
+    assert 'href="/open?path=E%3A%5CDownloads%5Ccreator' in rendered
     assert ">40 files</a>" in rendered
 
 
 def test_a_bare_name_without_a_path_stays_text():
     rendered = _render_log(["OK|yt-dlp  https://example.com/3 -> clip.mp4"])
 
-    assert "file://" not in rendered
+    assert "/open" not in rendered
     assert "clip.mp4</a>" not in rendered
     assert "clip.mp4" in rendered

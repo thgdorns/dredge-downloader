@@ -599,6 +599,17 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
     return 0
 
 
+def _stage_message(urls: list[str]) -> str:
+    """The console line for a copy that landed in clipboard.txt."""
+    if len(urls) == 1:
+        url = urls[0].split("\t")[0]
+        return f"{url} added to clipboard.txt. Press (M)enu -> (C) to queue"
+    return (
+        f"{len(urls)} URL(s) added to clipboard.txt. "
+        "Press (M)enu -> (C) to queue"
+    )
+
+
 def _start_capture(runtime: Runtime) -> clipboard.Capture | None:
     """Start the clipboard watcher that feeds data/clipboard.txt, when enabled."""
     settings = runtime.settings
@@ -614,15 +625,7 @@ def _start_capture(runtime: Runtime) -> clipboard.Capture | None:
 
     def _staged(urls: list[str]) -> None:
         """Say it as it happens: a copy lands in clipboard.txt, not in the queue."""
-        if len(urls) == 1:
-            url = urls[0].split("\t")[0]
-            message = f"clipboard: staged {url} in clipboard.txt (menu c to queue)."
-        else:
-            message = (
-                f"clipboard: +{len(urls)} URL(s) staged in clipboard.txt "
-                "(menu c to queue)."
-            )
-        print(f"{_ts()} {paint.cyan(message)}", flush=True)
+        print(f"{_ts()} {paint.cyan(_stage_message(urls))}", flush=True)
 
     def _duplicates(urls: list[str]) -> None:
         """A copy the file already has is dropped; say so instead of silence."""

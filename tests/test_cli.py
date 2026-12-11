@@ -117,3 +117,26 @@ def test_an_unchanged_engine_opens_nothing(tmp_path, monkeypatch):
     cli.update_engines(paths, cli.Engines(yt="yt-dlp", gdl="gallery-dl"))
 
     assert opened == []
+
+
+def test_a_staged_copy_names_the_url_and_the_menu_keys():
+    url = "https://pawchive.pw/patreon/user/207417458/post/176508105#?page=243"
+
+    assert cli._stage_message([url]) == (
+        f"{url} added to clipboard.txt. Press (M)enu -> (C) to queue"
+    )
+
+
+def test_a_staged_line_keeps_only_its_url():
+    assert cli._stage_message(["https://example.com/a\tRicerice"]) == (
+        "https://example.com/a added to clipboard.txt. "
+        "Press (M)enu -> (C) to queue"
+    )
+
+
+def test_a_staged_batch_reports_the_count():
+    assert cli._stage_message(
+        ["https://example.com/a", "https://example.com/b"]
+    ) == (
+        "2 URL(s) added to clipboard.txt. Press (M)enu -> (C) to queue"
+    )

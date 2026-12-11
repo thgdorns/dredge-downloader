@@ -148,8 +148,21 @@ def test_the_top_level_menu_offers_the_clipboard(tmp_path, monkeypatch):
     monkeypatch.setattr(tui.menu, "select", fake_select)
     tui.show_dredge_menu(runtime, knowledge)
 
-    assert "c" in keys
+    assert keys[0] == "c"
     assert any("clipboard.txt" in label for label in labels)
+
+
+def test_the_checks_menu_no_longer_offers_the_clipboard(tmp_path, monkeypatch):
+    _, runtime, knowledge = setup(tmp_path)
+    keys: list[str] = []
+
+    def fake_select(title, items, close="close"):
+        keys.extend(item.key for item in items)
+
+    monkeypatch.setattr(tui.menu, "select", fake_select)
+    tui.show_checks_menu(runtime, knowledge)
+
+    assert "c" not in keys
 
 
 def test_choosing_c_opens_the_clipboard_and_queues_it(tmp_path, monkeypatch):

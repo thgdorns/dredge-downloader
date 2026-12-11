@@ -13,10 +13,8 @@ from __future__ import annotations
 import argparse
 import hmac
 import html as html_lib
-import os
 import re
 import secrets
-import subprocess
 import sys
 import threading
 import urllib.parse
@@ -40,7 +38,7 @@ from ..engines import Engines
 from ..sites import MirrorTable, SiteRule, load_rules
 from ..state import migrate_clipboard
 from ..urls import Knowledge
-from . import actions, model
+from . import actions, model, opener
 
 _REFRESH = 1.0
 # The hard stop: pause, give the running extractors five seconds, then kill.
@@ -262,10 +260,7 @@ def build(paths: Paths) -> None:
         target = Path(path)
         if not target.is_absolute() or not target.exists():
             raise HTTPException(status_code=404, detail="not there")
-        if sys.platform == "win32":
-            os.startfile(str(target))
-        else:
-            subprocess.Popen(["xdg-open", str(target)])
+        opener.open_path(target)
         return Response(status_code=204)
     knowledge = Knowledge(
         rules=load_rules(str(paths.sites)),

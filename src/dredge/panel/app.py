@@ -66,12 +66,12 @@ _PAGE_CSS = """
   .q-table thead th { padding: 2px 8px; font-size: 11px; }
   .q-tab { min-height: 34px; }
   .tbl-lanes th:nth-child(1) { width: 3%; }
-  .tbl-lanes th:nth-child(2) { width: 36%; }
-  .tbl-lanes th:nth-child(3) { width: 8%; }
-  .tbl-lanes th:nth-child(4) { width: 8%; }
-  .tbl-lanes th:nth-child(5) { width: 14%; }
-  .tbl-lanes th:nth-child(6) { width: 8%; }
-  .tbl-lanes th:nth-child(7) { width: 13%; }
+  .tbl-lanes th:nth-child(2) { width: 30%; }
+  .tbl-lanes th:nth-child(3) { width: 7%; }
+  .tbl-lanes th:nth-child(4) { width: 7%; }
+  .tbl-lanes th:nth-child(5) { width: 11%; }
+  .tbl-lanes th:nth-child(6) { width: 5%; }
+  .tbl-lanes th:nth-child(7) { width: 27%; }
   .tbl-lanes th:nth-child(8) { width: 10%; }
   .tbl-queue th:nth-child(1), .tbl-fail th:nth-child(1),
   .tbl-skip th:nth-child(1), .tbl-offline th:nth-child(1),
@@ -206,7 +206,16 @@ def _lane_rows(snap: model.Snapshot, settings: Settings, lane_count: int) -> lis
             })
             continue
         if lane.total:
-            progress = f"{lane.percent:.0f}%  {_size(lane.done / 1e6)} / {_size(lane.total / 1e6)}"
+            if lane.total >= 1024**3:
+                progress = (
+                    f"{lane.percent:.0f}%  {lane.done / 1024**3:.1f}"
+                    f"/{lane.total / 1024**3:.1f} GB"
+                )
+            else:
+                progress = (
+                    f"{lane.percent:.0f}%  {lane.done / 1e6:.0f}"
+                    f"/{lane.total / 1e6:.0f} MB"
+                )
         elif lane.done:
             progress = _size(lane.done / 1e6)
         else:

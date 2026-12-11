@@ -217,8 +217,21 @@ def test_stop_engine_pauses_waits_and_kills(tmp_path, monkeypatch):
     monkeypatch.setattr(actions, "_terminate", lambda pid: killed.append(pid))
 
     assert actions.stop_engine(paths) == "stopped"
-    assert paths.paused.exists()
     assert killed == [str(os.getpid())]
+    # the pause was only the stopping mechanism, so it is gone afterwards
+    assert not paths.paused.exists()
+
+
+def test_stop_engine_keeps_a_pause_the_user_set(tmp_path, monkeypatch):
+    paths = root(tmp_path)
+    paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
+    actions.set_paused(paths, True)
+    monkeypatch.setattr(actions, "_extractors_running", lambda: 0)
+    monkeypatch.setattr(actions, "_lane_writing", lambda paths_arg: False)
+    monkeypatch.setattr(actions, "_terminate", lambda pid: None)
+
+    assert actions.stop_engine(paths) == "stopped"
+    assert paths.paused.exists()
 
 
 def test_stop_engine_reports_a_timeout_but_still_stops(tmp_path, monkeypatch):

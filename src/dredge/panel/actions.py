@@ -113,13 +113,24 @@ def retry_skipped(paths: Paths) -> int:
     return len(lines)
 
 
-def retry_one(paths: Paths, line: str) -> bool:
-    """Move a single failed line back into the queue."""
+def retry_line(paths: Paths, source: Path, line: str) -> bool:
+    """Move a single line from ``source`` back into the queue."""
     _guard(paths)
-    if not _take(paths.fail, line):
+    if not _take(source, line):
         return False
     append_lines(paths.queue, [line])
     return True
+
+
+def retry_one(paths: Paths, line: str) -> bool:
+    """Move a single failed line back into the queue."""
+    return retry_line(paths, paths.fail, line)
+
+
+def delete_line(paths: Paths, source: Path, line: str) -> bool:
+    """Drop a single line from a record file without recording it anywhere."""
+    _guard(paths)
+    return _take(source, line)
 
 
 def skip_one(paths: Paths, line: str) -> bool:
@@ -204,10 +215,20 @@ def start_engine(paths: Paths, wait_seconds: float = 20.0) -> int:
     raise PanelError("Dredge started but its lock never appeared - check its window")
 
 
-def stop_engine(paths: Paths, timeout: float = 180.0, poll: float = 2.0) -> str:
-    """Pause, wait for the extractors to drain, then kill the engine (hard stop)."""
+def stop_engine(paths: Paths, timeout: float = 5.0, poll: float = 0.5) -> str:
+    """Pause, give the extractors a few seconds, then kill the engine (hard stop).
+
+    The pause first stops new lanes and lets a finishing lane flush its archive
+    row; five seconds is the grace, not a guarantee. A kill mid-download is safe
+    for the files (``.part`` stays and resumes) and for ``downloads.tsv`` (the
+    fold replaces it atomically), which is why the panel offers this at all.
+
+    A pause that was only the stopping mechanism is removed afterwards, so the
+    next start downloads; a pause the user had set before closing is kept.
+    """
     if not model.running(paths):
         return "not running"
+    was_paused = paths.paused.exists()
     set_paused(paths, True)
     deadline = time.monotonic() + timeout
     timed_out = True
@@ -220,6 +241,8 @@ def stop_engine(paths: Paths, timeout: float = 180.0, poll: float = 2.0) -> str:
     if not pid:
         return "not running"
     _terminate(pid)
+    if not was_paused:
+        set_paused(paths, False)
     if timed_out:
         return "stopped after the timeout (an engine was still running)"
     return "stopped"

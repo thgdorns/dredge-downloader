@@ -28,7 +28,8 @@ from ..urls import Knowledge
 from . import actions, model
 
 _REFRESH = 1.0
-_STOP_TIMEOUT = 60.0
+# The hard stop: pause, give the running extractors five seconds, then kill.
+_STOP_TIMEOUT = 5.0
 
 # A clickable URL cell. Vue renders one of these per row, so the href is the
 # row's own field; nothing is built (or sent) per row from Python.
@@ -207,10 +208,10 @@ def build(paths: Paths) -> None:
             ui.label("Dredge").classes("text-base font-bold")
             status_label = ui.label("").classes("text-xs")
             paused_badge = ui.label("PAUSED").classes("text-xs font-bold text-amber-300")
+            pause_button = ui.button("Pause", icon="pause", on_click=lambda: toggle_pause())
             ui.space()
             counts_label = ui.label("").classes("text-xs opacity-70")
             run_button = ui.button("Start", icon="play_arrow", on_click=lambda: run_click())
-            pause_button = ui.button("Pause", icon="pause", on_click=lambda: toggle_pause())
 
         with ui.row().classes(
             "w-full items-center gap-2 rounded bg-red-100 px-3 py-1 text-red-900"
@@ -280,8 +281,8 @@ def build(paths: Paths) -> None:
         with ui.dialog() as close_dialog, ui.card().classes("bg-grey-9"):
             ui.label("Close Dredge?").classes("text-sm font-bold")
             ui.label(
-                "It pauses, waits up to a minute for the running extractors, then kills the "
-                "process. Anything half-downloaded resumes next time."
+                "It pauses, waits up to five seconds for the running extractors, then kills "
+                "the process. Anything half-downloaded resumes next time."
             ).classes("text-xs max-w-sm")
             with ui.row().classes("w-full justify-end"):
                 ui.button("Cancel", on_click=close_dialog.close).props("flat")
@@ -310,8 +311,9 @@ def build(paths: Paths) -> None:
 
         async def close_engine() -> None:
             close_dialog.close()
-            ui.notify("closing Dredge...", type="ongoing")
+            note = ui.notification("closing Dredge...", spinner=True)
             result = await nicegui_run.io_bound(actions.stop_engine, paths, _STOP_TIMEOUT)
+            note.dismiss()
             ui.notify(result, type="positive")
             refresh()
 

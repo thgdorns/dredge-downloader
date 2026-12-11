@@ -6,6 +6,8 @@ ignored, a UTF-8 BOM tolerated (``.strip()`` does not remove U+FEFF).
 
 from __future__ import annotations
 
+import contextlib
+import os
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -27,11 +29,24 @@ def read_lines(path: str | Path) -> list[str]:
 
 
 def write_lines(path: str | Path, lines: Iterable[str]) -> None:
-    """Rewrite a record file as CRLF, UTF-8 without BOM (the legacy format)."""
+    """Rewrite a record file as CRLF, UTF-8 without BOM (the legacy format).
+
+    Written to a sibling ``.tmp`` and replaced, so a kill in the middle of a
+    rewrite cannot leave a truncated queue. When the replace fails (an editor
+    holding the file open without delete sharing), the old in-place write is the
+    fallback.
+    """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     text = "".join(line + "\r\n" for line in lines)
-    p.write_text(text, encoding=_UTF8, newline="")
+    tmp = p.with_name(p.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding=_UTF8, newline="")
+        os.replace(tmp, p)
+    except OSError:
+        p.write_text(text, encoding=_UTF8, newline="")
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def append_lines(path: str | Path, lines: Iterable[str]) -> int:

@@ -86,15 +86,19 @@ def add_links(paths: Paths, text: str) -> int:
     return append_lines(paths.clipboard, urls)
 
 
-def queue_clipboard(paths: Paths, line: str) -> bool:
-    """Move one staged line into ``queue.txt`` (the Clipboard tab's Queue button).
+def queue_clipboard(paths: Paths, line: str) -> str:
+    """Move one staged line into ``queue.txt``.
 
-    Appending is adopted by a running pass, so this works without pausing.
+    Returns ``"queued"``, ``"already queued"`` (queue.txt already holds it, so
+    nothing is moved) or ``"missing"`` (it left the clipboard file). Appending
+    is adopted by a running pass, so this works without pausing.
     """
+    if line in read_lines(paths.queue):
+        return "already queued"
     if not _take(paths.clipboard, line):
-        return False
+        return "missing"
     append_lines(paths.queue, [line])
-    return True
+    return "queued"
 
 
 def delete_clipboard(paths: Paths, line: str) -> bool:
@@ -102,14 +106,29 @@ def delete_clipboard(paths: Paths, line: str) -> bool:
     return _take(paths.clipboard, line)
 
 
-def queue_all_clipboard(paths: Paths) -> int:
-    """Move every staged line into ``queue.txt`` (the Clipboard tab's queue all)."""
+def queue_all_clipboard(paths: Paths) -> tuple[int, int]:
+    """Move every staged line into ``queue.txt``; returns ``(moved, skipped)``.
+
+    A line already in queue.txt, or a second copy of one earlier in the
+    clipboard file, is skipped instead of appended again: queue.txt keeps one
+    line per URL, and the engine would drop the duplicate later anyway.
+    """
     lines = read_lines(paths.clipboard)
     if not lines:
-        return 0
-    append_lines(paths.queue, lines)
+        return 0, 0
+    known = set(read_lines(paths.queue))
+    moved: list[str] = []
+    skipped = 0
+    for line in lines:
+        if line in known:
+            skipped += 1
+            continue
+        known.add(line)
+        moved.append(line)
+    if moved:
+        append_lines(paths.queue, moved)
     write_lines(paths.clipboard, [])
-    return len(lines)
+    return len(moved), skipped
 
 
 def delete_all_clipboard(paths: Paths) -> int:

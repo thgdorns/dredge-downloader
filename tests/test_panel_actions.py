@@ -116,10 +116,24 @@ def test_queue_clipboard_moves_one_line_into_the_queue(tmp_path):
         "https://example.com/a\nhttps://example.com/b\n", encoding="utf-8"
     )
 
-    assert actions.queue_clipboard(paths, "https://example.com/a") is True
-    assert actions.queue_clipboard(paths, "https://example.com/gone") is False
+    assert actions.queue_clipboard(paths, "https://example.com/a") == "queued"
+    assert actions.queue_clipboard(paths, "https://example.com/gone") == "missing"
     assert paths.clipboard.read_text(encoding="utf-8").splitlines() == ["https://example.com/b"]
     assert paths.queue.read_text(encoding="utf-8").strip() == "https://example.com/a"
+
+
+def test_queue_clipboard_refuses_a_line_already_in_the_queue(tmp_path):
+    paths = root(tmp_path)
+    paths.clipboard.write_text("https://example.com/a\n", encoding="utf-8")
+    paths.queue.write_text("https://example.com/a\n", encoding="utf-8")
+
+    assert actions.queue_clipboard(paths, "https://example.com/a") == "already queued"
+    assert paths.clipboard.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/a"
+    ]
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/a"
+    ]
 
 
 def test_delete_clipboard_drops_it_without_queueing(tmp_path):
@@ -338,12 +352,28 @@ def test_queue_all_clipboard_moves_every_line(tmp_path):
         "https://example.com/a\nhttps://example.com/b\n", encoding="utf-8"
     )
 
-    assert actions.queue_all_clipboard(paths) == 2
+    assert actions.queue_all_clipboard(paths) == (2, 0)
     assert paths.queue.read_text(encoding="utf-8").splitlines() == [
         "https://example.com/a", "https://example.com/b",
     ]
     assert paths.clipboard.read_text(encoding="utf-8").strip() == ""
-    assert actions.queue_all_clipboard(paths) == 0
+    assert actions.queue_all_clipboard(paths) == (0, 0)
+
+
+def test_queue_all_clipboard_skips_duplicates_and_lines_already_queued(tmp_path):
+    """The toast must not count a second copy or a line that is already queued."""
+    paths = root(tmp_path)
+    paths.clipboard.write_text(
+        "https://example.com/a\nhttps://example.com/a\nhttps://example.com/b\n",
+        encoding="utf-8",
+    )
+    paths.queue.write_text("https://example.com/a\n", encoding="utf-8")
+
+    assert actions.queue_all_clipboard(paths) == (1, 2)
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/a", "https://example.com/b",
+    ]
+    assert paths.clipboard.read_text(encoding="utf-8").strip() == ""
 
 
 def test_delete_all_clipboard_clears_without_queueing(tmp_path):

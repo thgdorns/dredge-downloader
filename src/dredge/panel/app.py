@@ -291,10 +291,11 @@ def build(paths: Paths) -> None:
                 return
             try:
                 if tab == "clipboard" and key == "queue":
-                    moved = actions.queue_clipboard(paths, line)
-                    done, kind = ("queued", "positive") if moved else (
-                        "not in the clipboard any more", "warning"
-                    )
+                    result = actions.queue_clipboard(paths, line)
+                    done, kind = {
+                        "queued": ("moved from clipboard.txt to queue.txt", "positive"),
+                        "already queued": ("already in queue.txt", "warning"),
+                    }.get(result, ("not in the clipboard any more", "warning"))
                 elif key == "delete":
                     if tab == "clipboard":
                         removed = actions.delete_clipboard(paths, line)
@@ -326,18 +327,24 @@ def build(paths: Paths) -> None:
 
         def clipboard_all(key: str) -> None:
             """Queue or drop every staged line (the Clipboard tab's all buttons)."""
-            moved = (
-                actions.queue_all_clipboard(paths)
-                if key == "queue"
-                else actions.delete_all_clipboard(paths)
-            )
-            if not moved:
-                ui.notify("the clipboard is empty", type="warning")
+            if key == "queue":
+                moved, skipped = actions.queue_all_clipboard(paths)
+                if not moved and not skipped:
+                    ui.notify("the clipboard is empty", type="warning")
+                    refresh()
+                    return
+                text = f"{moved} link(s) moved from clipboard.txt to queue.txt"
+                if skipped:
+                    text += f"; {skipped} duplicate(s) skipped"
+                ui.notify(text, type="positive" if moved else "warning")
             else:
-                ui.notify(
-                    f"{moved} link(s) {'queued' if key == 'queue' else 'deleted'}",
-                    type="positive",
-                )
+                moved = actions.delete_all_clipboard(paths)
+                if not moved:
+                    ui.notify("the clipboard is empty", type="warning")
+                else:
+                    ui.notify(
+                        f"{moved} link(s) removed from clipboard.txt", type="positive"
+                    )
             refresh()
 
         def table(columns: list[dict], *, key: str, tab: str,

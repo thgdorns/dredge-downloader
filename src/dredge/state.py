@@ -7,6 +7,7 @@ The legacy script kept these as script-scope hashtables (``$seen``, ``$failed``,
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -133,12 +134,18 @@ def write_clipboard_notice(paths: Paths, text: str) -> None:
     """Record the last ignored copy so the panel can show it (one short line)."""
     target = paths.clipboard_notice
     tmp = target.with_name(target.name + ".tmp")
+    body = text.strip() + "\n"
     try:
         tmp.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(text.strip() + "\n", encoding="utf-8")
+        tmp.write_text(body, encoding="utf-8")
         os.replace(tmp, target)
     except OSError:
-        pass
+        # The panel was reading the notice; replace can lose that race. A plain
+        # write is not atomic, but a short line is better than no message.
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        with contextlib.suppress(OSError):
+            target.write_text(body, encoding="utf-8")
 
 
 def read_clipboard_notice(paths: Paths) -> tuple[int, str]:

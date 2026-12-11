@@ -629,12 +629,13 @@ def _start_capture(runtime: Runtime) -> clipboard.Capture | None:
         if len(urls) == 1:
             url = urls[0].split("\t")[0]
             message = (
-                f"clipboard: {url} is already in clipboard.txt (not added twice)."
+                f"clipboard: skipped the duplicate copy of {url} "
+                "(already staged in clipboard.txt)."
             )
         else:
             message = (
-                f"clipboard: {len(urls)} URL(s) were already in clipboard.txt "
-                "(not added twice)."
+                f"clipboard: skipped {len(urls)} duplicate URL(s) "
+                "(already staged in clipboard.txt)."
             )
         print(f"{_ts()} {paint.yellow(message)}", flush=True)
         state.write_clipboard_notice(runtime.paths, message)

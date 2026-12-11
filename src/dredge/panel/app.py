@@ -2,25 +2,50 @@
 
 The page is a thin renderer over :mod:`dredge.panel.model` and
 :mod:`dredge.panel.actions`; every control writes the same file the console menu
-does. It binds 127.0.0.1 only and never starts a second Dredge: the engine keeps
-the lock and the panel just watches its files.
+does. It binds 127.0.0.1 only.
+
+Layout: lanes first (each row is the URL a lane took), then the record lists as
+tabs. Every URL is a link; every row carries the buttons its list allows.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 
 try:
+    from nicegui import run as nicegui_run
     from nicegui import ui
 except ImportError:  # pragma: no cover - only when the optional extra is absent
     ui = None  # type: ignore[assignment]
+    nicegui_run = None  # type: ignore[assignment]
 
 from ..config import Paths
 from . import actions, model
 
 _REFRESH = 1.0
+_STOP_TIMEOUT = 60.0
+
+# A clickable URL cell. Vue renders one of these per row, so the href is the
+# row's own field; nothing is built (or sent) per row from Python.
+_URL_SLOT = """
+<q-td :props="props" style="max-width: 760px" :title="props.value">
+  <a :href="props.value" target="_blank" rel="noopener noreferrer"
+     style="text-decoration:none" class="text-blue-4">{{ props.value }}</a>
+</q-td>
+"""
+
+_PAGE_CSS = """
+<style>
+  .nicegui-content { padding: 6px; gap: 6px; }
+  .q-table tbody td { padding: 1px 8px; font-size: 12px; white-space: nowrap; }
+  .q-table thead th { padding: 2px 8px; font-size: 11px; }
+  .q-tab { min-height: 34px; }
+</style>
+"""
+
+_URL_COLUMN = {"name": "url", "label": "URL", "field": "url", "align": "left"}
+_ACTIONS_COLUMN = {"name": "actions", "label": "", "field": "actions", "align": "right"}
 
 
 def _size(mb: float) -> str:
@@ -36,27 +61,31 @@ def _speed(bytes_per_second: float) -> str:
     return f"{value:.2f} MB/s" if value >= 1 else f"{bytes_per_second / 1024:.0f} KB/s"
 
 
-def _lanes_rows(snap: model.Snapshot) -> list[dict]:
+def _lane_rows(snap: model.Snapshot) -> list[dict]:
     rows = []
     for lane in snap.lanes:
-        parts: list[str] = []
+        if not lane.active:
+            continue
         if lane.total:
-            parts.append(
-                f"{lane.percent:.0f}%  {_size(lane.done / 1e6)} / {_size(lane.total / 1e6)}"
-            )
+            progress = f"{lane.percent:.0f}%  {_size(lane.done / 1e6)} / {_size(lane.total / 1e6)}"
         elif lane.done:
-            parts.append(_size(lane.done / 1e6))
-        speed = _speed(lane.speed)
-        if speed:
-            parts.append(speed)
+            progress = _size(lane.done / 1e6)
+        else:
+            progress = ""
         rows.append({
             "slot": lane.slot,
+            "url": lane.url,
             "engine": lane.engine,
-            "progress": "  ".join(parts),
+            "progress": progress,
+            "speed": _speed(lane.speed),
             "target": lane.target,
             "verdict": lane.verdict,
         })
     return rows
+
+
+def _url_rows(urls: tuple[str, ...]) -> list[dict]:
+    return [{"url": url} for url in urls]
 
 
 def build(paths: Paths) -> None:
@@ -64,129 +93,203 @@ def build(paths: Paths) -> None:
 
     @ui.page("/")
     def index() -> None:
+        ui.dark_mode(True)
+        ui.add_head_html(_PAGE_CSS)
         shown: dict[str, object] = {"tail": ()}
 
-        with ui.header().classes("items-center gap-4"):
-            ui.label("Dredge").classes("text-lg font-bold")
-            status = ui.label("").classes("text-sm")
-            paused_badge = ui.label("").classes("text-sm font-bold text-amber-300")
+        def handle_row(tab: str, args, key: str) -> None:
+            row = args[0] if isinstance(args, (list, tuple)) else args
+            url = (row or {}).get("url") or ""
+            if not url:
+                ui.notify("this row has no URL", type="warning")
+                return
+            try:
+                if key == "delete":
+                    source = {
+                        "lanes": paths.queue, "queue": paths.queue,
+                        "fail": paths.fail, "skip": paths.skip,
+                    }.get(tab)
+                    removed = bool(source) and actions.delete_line(paths, source, url)
+                    done, kind = ("removed", "positive") if removed else (
+                        "not in that list any more", "warning"
+                    )
+                elif key == "skip":
+                    moved = actions.skip_one(paths, url)
+                    done, kind = ("moved to skip", "positive") if moved else ("not found", "warning")
+                else:  # retry
+                    source = {
+                        "fail": paths.fail, "skip": paths.skip, "offline": paths.offline,
+                    }.get(tab)
+                    moved = bool(source) and actions.retry_line(paths, source, url)
+                    done, kind = ("back in the queue", "positive") if moved else (
+                        "not found", "warning"
+                    )
+            except actions.PanelError as exc:
+                ui.notify(str(exc), type="negative")
+                return
+            ui.notify(done, type=kind)
+            refresh()
+
+        def table(columns: list[dict], *, key: str, tab: str,
+                  buttons: list[tuple[str, str, str]], per_page: int = 50) -> ui.table:
+            view = ui.table(
+                columns=columns, rows=[], row_key=key,
+                pagination={"rowsPerPage": per_page},
+            ).props("dense flat").classes("w-full")
+            if any(column["name"] == "url" for column in columns):
+                view.add_slot("body-cell-url", _URL_SLOT)
+            with view.add_slot("body-cell-actions"), view.cell("actions"), ui.row().classes(
+                "gap-0 flex-nowrap"
+            ):
+                for action_key, label, icon in buttons:
+                    ui.button(label, icon=icon).props(
+                        "dense flat size=sm no-caps"
+                    ).on(
+                        "click",
+                        js_handler="() => emit(props.row)",
+                        handler=lambda event, k=action_key: handle_row(tab, event.args, k),
+                    )
+            return view
+
+        with ui.header().classes("items-center gap-3 px-3 py-1"):
+            ui.label("Dredge").classes("text-base font-bold")
+            status_label = ui.label("").classes("text-xs")
+            paused_badge = ui.label("PAUSED").classes("text-xs font-bold text-amber-300")
             ui.space()
-            totals = ui.label("").classes("text-sm")
+            counts_label = ui.label("").classes("text-xs opacity-70")
+            start_button = ui.button("Start", icon="play_arrow", on_click=lambda: start())
+            pause_button = ui.button("Pause", icon="pause", on_click=lambda: toggle_pause())
+            close_button = ui.button("Close", icon="power_settings_new",
+                                     on_click=lambda: close_dialog.open())
+
         with ui.row().classes(
-            "w-full items-center gap-2 rounded bg-red-100 px-3 py-2 text-red-900"
+            "w-full items-center gap-2 rounded bg-red-100 px-3 py-1 text-red-900"
         ) as stopped_row:
-            ui.icon("warning")
-            stopped_label = ui.label("").classes("text-sm")
-        archive_label = ui.label("").classes("text-xs text-gray-500")
+            ui.icon("warning", size="sm")
+            stopped_label = ui.label("").classes("text-xs")
+        archive_label = ui.label("").classes("text-[11px] opacity-60")
 
-        with ui.row().classes("w-full items-start gap-4"):
-            with ui.card().classes("flex-1"):
-                ui.label("Add links").classes("font-bold")
-                inbox = ui.textarea(
-                    placeholder="one URL per line - they enter through the clipboard inbox"
-                ).classes("w-full font-mono").props("rows=4")
+        with ui.tabs().classes("w-full") as tabs:
+            lanes_tab = ui.tab("Lanes")
+            queue_tab = ui.tab("Queue")
+            fail_tab = ui.tab("Failed")
+            skip_tab = ui.tab("Skipped")
+            offline_tab = ui.tab("Offline")
+            history_tab = ui.tab("History")
 
-                def submit() -> None:
-                    added = actions.add_links(paths, inbox.value or "")
-                    if added:
-                        inbox.value = ""
-                        ui.notify(f"{added} link(s) queued", type="positive")
-                        refresh()
-                    else:
-                        ui.notify("no http(s) URL in the box", type="warning")
+        with ui.tab_panels(tabs, value=lanes_tab).classes("w-full"):
+            with ui.tab_panel(lanes_tab).classes("p-0"):
+                lanes_table = table(
+                    [
+                        {"name": "slot", "label": "#", "field": "slot", "align": "left"},
+                        _URL_COLUMN,
+                        {"name": "engine", "label": "engine", "field": "engine", "align": "left"},
+                        {"name": "progress", "label": "progress", "field": "progress",
+                         "align": "left"},
+                        {"name": "speed", "label": "speed", "field": "speed", "align": "left"},
+                        {"name": "target", "label": "file", "field": "target", "align": "left"},
+                        {"name": "verdict", "label": "last", "field": "verdict", "align": "left"},
+                        _ACTIONS_COLUMN,
+                    ],
+                    key="slot", tab="lanes",
+                    buttons=[("delete", "delete", "delete"), ("skip", "skip", "block")],
+                )
+                lanes_hint = ui.label("nothing downloading right now").classes(
+                    "text-xs opacity-60 p-2"
+                )
+                ui.label("Last run").classes("text-xs font-bold mt-2")
+                run_label = ui.label("").classes("text-[11px] opacity-70")
+                log = ui.log(max_lines=10).classes("w-full h-40 font-mono text-[11px]")
 
-                with ui.row().classes("gap-2"):
-                    ui.button("Queue", on_click=submit).props("unelevated")
-                    pause_button = ui.button("Pause", on_click=lambda: toggle_pause())
+            with ui.tab_panel(queue_tab).classes("p-0"):
+                queue_table = table(
+                    [_URL_COLUMN, _ACTIONS_COLUMN], key="url", tab="queue",
+                    buttons=[("skip", "skip", "block"), ("delete", "delete", "delete")],
+                )
+            with ui.tab_panel(fail_tab).classes("p-0"):
+                fail_table = table(
+                    [_URL_COLUMN, _ACTIONS_COLUMN], key="url", tab="fail",
+                    buttons=[("retry", "retry", "refresh"), ("skip", "skip", "block"),
+                             ("delete", "delete", "delete")],
+                )
+            with ui.tab_panel(skip_tab).classes("p-0"):
+                skip_table = table(
+                    [_URL_COLUMN, _ACTIONS_COLUMN], key="url", tab="skip",
+                    buttons=[("retry", "retry", "refresh"), ("delete", "delete", "delete")],
+                )
+            with ui.tab_panel(offline_tab).classes("p-0"):
+                offline_table = table(
+                    [_URL_COLUMN, _ACTIONS_COLUMN], key="url", tab="offline",
+                    buttons=[("retry", "retry", "refresh")],
+                )
+            with ui.tab_panel(history_tab).classes("p-0"):
+                ui.label("The archive view (downloads.tsv) comes later.").classes("text-xs p-3")
 
-                def toggle_pause() -> None:
-                    actions.set_paused(paths, not paths.paused.exists())
-                    ui.notify("paused" if paths.paused.exists() else "resumed")
-                    refresh()
+        with ui.dialog() as close_dialog, ui.card().classes("bg-grey-9"):
+            ui.label("Close Dredge?").classes("text-sm font-bold")
+            ui.label(
+                "It pauses, waits up to a minute for the running extractors, then kills the "
+                "process. Anything half-downloaded resumes next time."
+            ).classes("text-xs max-w-sm")
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Cancel", on_click=close_dialog.close).props("flat")
+                ui.button("Close Dredge", on_click=lambda: close_engine()).props("color=negative")
 
-            with ui.card().classes("flex-1"):
-                ui.label("Records").classes("font-bold")
+        def toggle_pause() -> None:
+            actions.set_paused(paths, not paths.paused.exists())
+            ui.notify("paused" if paths.paused.exists() else "resumed")
+            refresh()
 
-                def do_retry(action) -> None:
-                    try:
-                        moved = action(paths)
-                    except actions.PanelError as exc:
-                        ui.notify(str(exc), type="negative")
-                        return
-                    ui.notify(f"{moved} link(s) moved back to the queue", type="positive")
-                    refresh()
+        async def start() -> None:
+            start_button.enabled = False
+            try:
+                pid = await nicegui_run.io_bound(actions.start_engine, paths)
+            except actions.PanelError as exc:
+                ui.notify(str(exc), type="negative")
+            else:
+                ui.notify(f"Dredge started (pid {pid})", type="positive")
+            refresh()
 
-                retry_failed = ui.button("", on_click=lambda: do_retry(actions.retry_failed))
-                retry_skipped = ui.button("", on_click=lambda: do_retry(actions.retry_skipped))
+        async def close_engine() -> None:
+            close_dialog.close()
+            ui.notify("closing Dredge...", type="ongoing")
+            result = await nicegui_run.io_bound(actions.stop_engine, paths, _STOP_TIMEOUT)
+            ui.notify(result, type="positive")
+            refresh()
 
-                def open_report() -> None:
-                    page = actions.reports_page(paths)
-                    if page is None:
-                        ui.notify("reports/downloads.html does not exist yet", type="warning")
-                        return
-                    ui.run_javascript(f"window.open({json.dumps(page.as_uri())}, '_blank')")
-
-                open_button = ui.button("Open downloads report", on_click=open_report)
-
-        ui.label("Lanes").classes("font-bold")
-        lanes_table = ui.table(
-            columns=[
-                {"name": "slot", "label": "#", "field": "slot", "align": "left"},
-                {"name": "engine", "label": "engine", "field": "engine", "align": "left"},
-                {"name": "progress", "label": "progress", "field": "progress", "align": "left"},
-                {"name": "target", "label": "file", "field": "target", "align": "left"},
-                {"name": "verdict", "label": "last", "field": "verdict", "align": "left"},
-            ],
-            rows=[], row_key="slot",
-        ).classes("w-full")
-
-        ui.label("Last run").classes("font-bold")
-        run_label = ui.label("").classes("text-sm text-gray-500")
-        log = ui.log(max_lines=14).classes("w-full h-48 font-mono text-xs")
-
-        with ui.row().classes("w-full items-start gap-4"):
-            with ui.card().classes("flex-1"):
-                ui.label("Queue").classes("font-bold")
-                queue_table = ui.table(
-                    columns=[{"name": "url", "label": "URL", "field": "url", "align": "left"}],
-                    rows=[], row_key="url",
-                ).classes("w-full")
-            with ui.card().classes("flex-1"):
-                ui.label("Failed").classes("font-bold")
-                fail_table = ui.table(
-                    columns=[{"name": "url", "label": "URL", "field": "url", "align": "left"}],
-                    rows=[], row_key="url",
-                ).classes("w-full")
+        def set_rows(view: ui.table, rows: list[dict]) -> None:
+            if view.rows != rows:
+                view.rows = rows
+                view.update()
 
         def refresh() -> None:
             snap = model.snapshot(paths)
-            status.set_text("running" if snap.running else "stopped")
+            status_label.set_text("running" if snap.running else "stopped")
+            paused_badge.set_visibility(snap.paused)
             stopped_row.set_visibility(not snap.running)
-            pending = len(snap.queue) + len(snap.inbox)
             stopped_label.set_text(
                 "Dredge is not running - links wait in the inbox and nothing downloads. "
-                f"Start it (start-dredge.cmd); {pending} link(s) are waiting."
+                f"Start it here; queue {len(snap.queue)} + inbox {len(snap.inbox)} waiting."
             )
-            paused_badge.set_text("PAUSED" if snap.paused else "")
-            totals.set_text(
-                f"queue {len(snap.queue)}   failed {len(snap.fail)}   "
-                f"skipped {len(snap.skip)}   offline {len(snap.offline)}"
+            counts_label.set_text(
+                f"lanes {sum(1 for lane in snap.lanes if lane.active)}  "
+                f"queue {len(snap.queue)}  failed {len(snap.fail)}  "
+                f"skipped {len(snap.skip)}  offline {len(snap.offline)}"
             )
             archive_label.set_text(
                 f"archive {snap.archive_rows:,} rows · {_size(snap.archive_bytes / 1e6)} · "
                 f"newest {snap.archive_last or '?'} · pending rows {snap.fold_pending}"
             )
+            start_button.enabled = not snap.running
+            close_button.enabled = snap.running
             pause_button.set_text("Resume" if snap.paused else "Pause")
-            retry_failed.set_text(f"Retry failed ({len(snap.fail)})")
-            retry_skipped.set_text(f"Retry skipped ({len(snap.skip)})")
-            open_button.enabled = actions.reports_page(paths) is not None
 
-            lanes_table.rows = _lanes_rows(snap)
-            lanes_table.update()
-            queue_table.rows = [{"url": url} for url in snap.queue]
-            queue_table.update()
-            fail_table.rows = [{"url": url} for url in snap.fail]
-            fail_table.update()
+            set_rows(lanes_table, _lane_rows(snap))
+            lanes_hint.set_visibility(not any(lane.active for lane in snap.lanes))
+            set_rows(queue_table, _url_rows(snap.queue))
+            set_rows(fail_table, _url_rows(snap.fail))
+            set_rows(skip_table, _url_rows(snap.skip))
+            set_rows(offline_table, _url_rows(snap.offline))
 
             if snap.run:
                 counts = "   ".join(

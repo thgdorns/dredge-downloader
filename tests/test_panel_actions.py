@@ -136,6 +136,34 @@ def test_skip_one_takes_it_out_of_the_queue_or_the_failed_list(tmp_path):
     ]
 
 
+def test_retry_line_moves_one_from_skip_or_offline(tmp_path):
+    paths = root(tmp_path)
+    paths.skip.write_text("https://example.com/s1\n", encoding="utf-8")
+    paths.offline.write_text("https://example.com/o1\n", encoding="utf-8")
+
+    assert actions.retry_line(paths, paths.skip, "https://example.com/s1") is True
+    assert actions.retry_line(paths, paths.offline, "https://example.com/o1") is True
+    assert actions.retry_line(paths, paths.offline, "https://example.com/missing") is False
+
+    assert paths.skip.read_text(encoding="utf-8").strip() == ""
+    assert paths.offline.read_text(encoding="utf-8").strip() == ""
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/s1", "https://example.com/o1",
+    ]
+
+
+def test_delete_line_drops_it_without_recording_it(tmp_path):
+    paths = root(tmp_path)
+    paths.queue.write_text(
+        "https://example.com/q1\nhttps://example.com/q2\n", encoding="utf-8"
+    )
+
+    assert actions.delete_line(paths, paths.queue, "https://example.com/q1") is True
+    assert actions.delete_line(paths, paths.queue, "https://example.com/gone") is False
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == ["https://example.com/q2"]
+    assert not paths.skip.exists() or paths.skip.read_text(encoding="utf-8") == ""
+
+
 def test_single_line_edits_are_refused_while_a_pass_runs(tmp_path):
     paths = root(tmp_path)
     paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))

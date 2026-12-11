@@ -15,6 +15,7 @@ import ctypes
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +27,12 @@ from ..records import read_lines
 #   gallery-dl  "dredge-gdl <bytes> <bytes/s> <total> [percent]"
 # (see write_gallery_runtime: {0}=bytes, {1}=bytes/s, {2}=total, {3}=percent)
 _PROGRESS = re.compile(r"^dredge-(yt|gdl)\s+(.+?)\s*$")
+# "[22:20:05] [yt-dlp] https://..." is the lane announcing the link it took.
+# The scheme is required: "[download] Destination: ..." must not become a URL.
+_LANE_URL = re.compile(r"^\[[^\]]+\]\s+\[[^\]]+\]\s+(https?://\S+)")
+# A lane that has not written its log for this long is idle (its last link is
+# still in the file, which is why the panel hides it).
+_LANE_ACTIVE_SECONDS = 120.0
 _RUN_HEADER = re.compile(r"^\[([^\]]+)\]\s+dredge run - (\d+) links queued")
 _VERDICT = re.compile(
     r"^\[[^\]]+\]\s+"
@@ -58,6 +65,8 @@ class Lane:
 
     slot: int
     engine: str = ""
+    url: str = ""
+    active: bool = False
     done: float = 0.0
     total: float = 0.0
     speed: float = 0.0
@@ -128,8 +137,13 @@ def read_lane(paths: Paths, slot: int) -> Lane | None:
     """Parse one lane's progress, target and last verdict; ``None`` when empty."""
     text = _read(paths.lane_log(slot))
     engine = ""
+    url = ""
     done = total = speed = 0.0
     for line in text.splitlines():
+        taken = _LANE_URL.match(line)
+        if taken:
+            url = taken.group(1)
+            continue
         match = _PROGRESS.match(line)
         if not match:
             continue
@@ -147,9 +161,13 @@ def read_lane(paths: Paths, slot: int) -> Lane | None:
     verdict = _read(paths.lane_result(slot)).strip()
     if not engine and not target and not verdict:
         return None
+    try:
+        active = time.time() - paths.lane_log(slot).stat().st_mtime < _LANE_ACTIVE_SECONDS
+    except OSError:
+        active = False
     return Lane(
-        slot=slot, engine=engine, done=done, total=total, speed=speed,
-        target=target, verdict=verdict,
+        slot=slot, engine=engine, url=url, active=active, done=done, total=total,
+        speed=speed, target=target, verdict=verdict,
     )
 
 

@@ -37,10 +37,40 @@ def test_lane_reads_yt_progress_target_and_verdict(tmp_path):
     lane = model.read_lane(paths, 2)
     assert lane is not None
     assert lane.engine == "yt-dlp"
+    assert lane.url == "https://example.com/v/1"
     assert (lane.done, lane.total, lane.speed) == (750, 1000, 4096)
     assert lane.percent == 75
     assert lane.target == "clip.mp4"
     assert lane.verdict == "OK|yt-dlp"
+
+
+def test_a_destination_line_is_not_a_lane_url(tmp_path):
+    """Only an http(s) announcement is the lane's link; engine noise is not."""
+    paths = root(tmp_path)
+    (paths.logs / "lane1.log").write_text(
+        "[12:00:00] [download] Destination: E:\\Downloads\\clip.mp4\n"
+        "dredge-yt 1 2 3\n",
+        encoding="utf-8",
+    )
+
+    lane = model.read_lane(paths, 1)
+    assert lane is not None
+    assert lane.url == ""
+
+
+def test_a_lane_is_active_only_while_it_writes(tmp_path):
+    import os
+    import time
+
+    paths = root(tmp_path)
+    log = paths.logs / "lane1.log"
+    log.write_text("dredge-yt 1 2 3\n", encoding="utf-8")
+
+    assert model.read_lane(paths, 1).active is True
+
+    old = time.time() - 600
+    os.utime(log, (old, old))
+    assert model.read_lane(paths, 1).active is False
 
 
 def test_lane_reads_gallery_dl_field_order(tmp_path):

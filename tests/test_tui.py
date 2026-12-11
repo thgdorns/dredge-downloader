@@ -135,6 +135,39 @@ def test_sleep_on_low_disk_option_toggles_for_this_run_only(tmp_path, monkeypatc
     assert "sleep_when_no_space" not in text
 
 
+def test_the_top_level_menu_offers_the_clipboard(tmp_path, monkeypatch):
+    """``M`` opens this menu, so ``c`` must be here, not only under checks."""
+    _, runtime, knowledge = setup(tmp_path)
+    keys: list[str] = []
+    labels: list[str] = []
+
+    def fake_select(title, items, close="close"):
+        keys.extend(item.key for item in items)
+        labels.extend(item.label for item in items)
+
+    monkeypatch.setattr(tui.menu, "select", fake_select)
+    tui.show_dredge_menu(runtime, knowledge)
+
+    assert "c" in keys
+    assert any("clipboard.txt" in label for label in labels)
+
+
+def test_choosing_c_opens_the_clipboard_and_queues_it(tmp_path, monkeypatch):
+    paths, runtime, knowledge = setup(tmp_path)
+    answers = iter(["c", None])
+    monkeypatch.setattr(tui.menu, "select", lambda *a, **k: next(answers, None))
+    opened: list[Paths] = []
+
+    def fake_edit(p):
+        opened.append(p)
+        return 3
+
+    monkeypatch.setattr(tui.state, "edit_clipboard", fake_edit)
+    tui.show_dredge_menu(runtime, knowledge)
+
+    assert opened == [paths]
+
+
 def test_toggle_paused_flips_the_flag_and_reports_it(tmp_path):
     paths, runtime, knowledge = setup(tmp_path)
 

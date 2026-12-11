@@ -248,6 +248,9 @@ def show_dredge_menu(
         ),
         menu.MenuItem("2", "files     downloads.tsv, queue.txt, fail.txt, offline.txt, skip.txt, run log"),
         menu.MenuItem("3", "tools     url scan (JSON -> reports/), record report (fail/skip/offline/downloads HTML), duplicate sweep"),
+        menu.MenuItem(
+            "c", "clipboard.txt   open it, edit, then add its links to the queue"
+        ),
     ]
     while True:
         choice = menu.select("dredge menu", items)
@@ -262,6 +265,10 @@ def show_dredge_menu(
             show_files_menu(runtime)
         elif choice == "3":
             show_tools_menu(runtime)
+        elif choice == "c":
+            moved = state.edit_clipboard(runtime.paths)
+            if moved:
+                _say(f"{moved} link(s) queued - they download on the next pass.", "green")
 
 
 def show_tools_menu(runtime: Runtime) -> None:

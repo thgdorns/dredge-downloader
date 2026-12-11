@@ -47,11 +47,15 @@ class PanelError(RuntimeError):
 
 
 def _guard(paths: Paths) -> None:
-    """Refuse a queue edit while a pass would rewrite the file from memory."""
+    """Refuse a *removal* while a pass would rewrite the file from memory.
+
+    Appends are fine (the pass adopts them); taking a line out is not, because
+    the pass still holds the link and would put it back at the next rewrite.
+    """
     if not paths.paused.exists() and model.running(paths):
         raise PanelError(
-            "pause Dredge first: a running pass rewrites queue.txt from memory "
-            "and the moved lines would be lost"
+            "pause Dredge first: a running pass still holds this link in memory "
+            "and would put it back when it rewrites queue.txt"
         )
 
 
@@ -92,8 +96,12 @@ def set_paused(paths: Paths, paused: bool) -> None:
 
 
 def retry_failed(paths: Paths) -> int:
-    """Move every failed link back into the queue; returns how many moved."""
-    _guard(paths)
+    """Move every failed link back into the queue; returns how many moved.
+
+    Safe while a pass runs: the engine adopts URLs written to ``queue.txt``
+    mid-pass (``_catch_up_queue``), which is exactly what the console menu's
+    retry does. Only removals have to wait for a pause.
+    """
     lines = read_lines(paths.fail)
     if not lines:
         return 0
@@ -104,7 +112,6 @@ def retry_failed(paths: Paths) -> int:
 
 def retry_skipped(paths: Paths) -> int:
     """Move every skipped link back into the queue (``skip.txt`` is never retried)."""
-    _guard(paths)
     lines = read_lines(paths.skip)
     if not lines:
         return 0
@@ -114,8 +121,11 @@ def retry_skipped(paths: Paths) -> int:
 
 
 def retry_line(paths: Paths, source: Path, line: str) -> bool:
-    """Move a single line from ``source`` back into the queue."""
-    _guard(paths)
+    """Move a single line from ``source`` back into the queue.
+
+    Works while a pass runs: appending is adopted, so the link downloads in this
+    pass or the next without pausing anything.
+    """
     if not _take(source, line):
         return False
     append_lines(paths.queue, [line])

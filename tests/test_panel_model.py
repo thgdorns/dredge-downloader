@@ -272,3 +272,28 @@ def test_destination_name_maps_a_finished_folder_back_to_its_destination(tmp_pat
     assert model.destination_name(r"E:\Downloads\creator", settings) == "(default)"
     assert model.destination_name(r"D:\Elsewhere\folder", settings) == "folder"
     assert model.destination_name("", settings) == ""
+
+
+def test_read_run_reconstructs_a_quota_wait(tmp_path):
+    from datetime import datetime
+
+    local = datetime.now().astimezone().tzinfo
+
+    paths = root(tmp_path)
+    run = paths.logs / "run-20261210-220000.log"
+    run.write_text(
+        "[2026-12-10 22:00:00] dredge run - 2 links queued\n"
+        "[22:21:30] QUOTA|mega.nz  https://mega.nz/file/abc#key\n",
+        encoding="utf-8",
+    )
+
+    info = model.read_run(
+        run, quota_minutes=60, now=datetime(2026, 12, 10, 22, 30, tzinfo=local)
+    )
+    assert info.waits == ("mega.nz: its links wait until 23:21",)
+
+    later = model.read_run(
+        run, quota_minutes=60, now=datetime(2026, 12, 10, 23, 30, tzinfo=local)
+    )
+    assert later.waits == ()
+

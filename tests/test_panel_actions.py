@@ -70,15 +70,16 @@ def test_retry_failed_moves_the_lines_and_empties_the_file(tmp_path):
     ]
 
 
-def test_retry_failed_refuses_while_a_pass_is_running(tmp_path):
+def test_retry_failed_works_while_a_pass_is_running(tmp_path):
+    """Appending is adopted by the pass, exactly like the console menu's retry."""
     paths = root(tmp_path)
     paths.fail.write_text("https://example.com/f1\n", encoding="utf-8")
     paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
 
-    with pytest.raises(actions.PanelError):
-        actions.retry_failed(paths)
-
-    assert paths.fail.read_text(encoding="utf-8").strip() == "https://example.com/f1"
+    assert model.running(paths) is True
+    assert actions.retry_failed(paths) == 1
+    assert paths.fail.read_text(encoding="utf-8").strip() == ""
+    assert paths.queue.read_text(encoding="utf-8").strip() == "https://example.com/f1"
 
 
 def test_retry_failed_is_allowed_while_paused(tmp_path):
@@ -164,14 +165,17 @@ def test_delete_line_drops_it_without_recording_it(tmp_path):
     assert not paths.skip.exists() or paths.skip.read_text(encoding="utf-8") == ""
 
 
-def test_single_line_edits_are_refused_while_a_pass_runs(tmp_path):
+def test_retry_one_works_while_a_pass_runs_but_removals_wait(tmp_path):
+    """Appending is adopted; taking a queued link out needs a pause."""
     paths = root(tmp_path)
     paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
     paths.queue.write_text("https://example.com/q1\n", encoding="utf-8")
     paths.fail.write_text("https://example.com/f1\n", encoding="utf-8")
 
-    with pytest.raises(actions.PanelError):
-        actions.retry_one(paths, "https://example.com/f1")
+    assert actions.retry_one(paths, "https://example.com/f1") is True
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/q1", "https://example.com/f1",
+    ]
     with pytest.raises(actions.PanelError):
         actions.skip_one(paths, "https://example.com/q1")
 

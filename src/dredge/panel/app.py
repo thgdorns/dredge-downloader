@@ -56,9 +56,18 @@ _ACTIONS_COLUMN = {"name": "actions", "label": "", "field": "actions", "align": 
 _URL_TOKEN = re.compile(r"https?://[^\s<>\"']+")
 
 
-def _render_log(lines: tuple[str, ...] | list[str]) -> str:
-    """Run-log lines as escaped HTML with the URLs as real links."""
-    rendered: list[str] = []
+def _render_log(lines: tuple[str, ...] | list[str],
+                warnings: tuple[str, ...] | list[str] = ()) -> str:
+    """Run-log lines as escaped HTML with the URLs as real links.
+
+    ``warnings`` (the reconstructed "host: its links wait until HH:MM" lines) are
+    rendered first, in amber, because that is the answer to "why is nothing
+    downloading while Resume is on?".
+    """
+    rendered: list[str] = [
+        f'<span class="text-amber-3 font-bold">{html_lib.escape(warning)}</span>'
+        for warning in warnings
+    ]
     for line in lines:
         parts: list[str] = []
         last = 0
@@ -208,7 +217,7 @@ def build(paths: Paths) -> None:
             ui.label("Dredge").classes("text-base font-bold")
             status_label = ui.label("").classes("text-xs")
             paused_badge = ui.label("PAUSED").classes("text-xs font-bold text-amber-300")
-            pause_button = ui.button("Pause", icon="pause", on_click=lambda: toggle_pause())
+            pause_button = ui.button("Pause", icon="pause", on_click=lambda: pause_or_resume())
             ui.space()
             counts_label = ui.label("").classes("text-xs opacity-70")
             run_button = ui.button("Start", icon="play_arrow", on_click=lambda: run_click())
@@ -293,6 +302,20 @@ def build(paths: Paths) -> None:
             ui.notify("paused" if paths.paused.exists() else "resumed")
             refresh()
 
+        async def pause_or_resume() -> None:
+            """Resume also brings the engine up when it is not running."""
+            if paths.paused.exists():
+                actions.set_paused(paths, False)
+                ui.notify("resumed")
+                if model.running(paths):
+                    refresh()
+                else:
+                    await start()
+                return
+            actions.set_paused(paths, True)
+            ui.notify("paused")
+            refresh()
+
         async def run_click() -> None:
             if model.running(paths):
                 close_dialog.open()
@@ -323,7 +346,7 @@ def build(paths: Paths) -> None:
                 view.update()
 
         def refresh() -> None:
-            snap = model.snapshot(paths)
+            snap = model.snapshot(paths, quota_minutes=settings.quota_block_minutes)
             status_label.set_text("running" if snap.running else "stopped")
             paused_badge.set_visibility(snap.paused)
             stopped_row.set_visibility(not snap.running)
@@ -343,14 +366,15 @@ def build(paths: Paths) -> None:
             if snap.running:
                 run_button.set_text("Close")
                 run_button.set_icon("power_settings_new")
-                run_button.set_background_color("red")
+                run_button.set_background_color("#c10015")
             else:
                 run_button.set_text("Start")
-                run_button.set_icon("play_arrow")
-                run_button.set_background_color(None)
+                run_button.set_icon("power_settings_new")
+                run_button.set_background_color("#21ba45")
             run_button.enabled = True
             pause_button.set_text("Resume" if snap.paused else "Pause")
             pause_button.set_icon("play_arrow" if snap.paused else "pause")
+            pause_button.set_background_color("#1565c0" if snap.paused else "#f2c037")
             set_rows(lanes_table, _lane_rows(snap, settings, lane_count))
             lanes_hint.set_visibility(not any(lane.active for lane in snap.lanes))
             set_rows(queue_table, _url_rows(snap.queue, knowledge, settings))
@@ -367,9 +391,9 @@ def build(paths: Paths) -> None:
                     f"queued {snap.run.queued}   {counts}"
                     f"{'   finished' if snap.run.finished else '   running'}"
                 )
-                if snap.run.tail != shown["tail"]:
-                    log_box.set_content(_render_log(snap.run.tail))
-                    shown["tail"] = snap.run.tail
+                if (snap.run.tail, snap.run.waits) != shown["tail"]:
+                    log_box.set_content(_render_log(snap.run.tail, snap.run.waits))
+                    shown["tail"] = (snap.run.tail, snap.run.waits)
 
         refresh()
         ui.timer(_REFRESH, refresh)

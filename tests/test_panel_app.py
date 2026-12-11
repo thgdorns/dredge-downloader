@@ -23,3 +23,10 @@ def test_log_lines_are_joined_with_breaks():
 
 def test_a_line_without_a_url_is_escaped_only():
     assert _render_log(["a & b"]) == "a &amp; b"
+
+
+def test_log_warnings_render_first_in_amber():
+    rendered = _render_log(["a"], warnings=["mega.nz: its links wait until 23:21"])
+
+    assert rendered.startswith('<span class="text-amber-3 font-bold">')
+    assert "mega.nz: its links wait until 23:21" in rendered

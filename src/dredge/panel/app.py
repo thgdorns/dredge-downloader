@@ -15,27 +15,20 @@ import html as html_lib
 import re
 import sys
 import threading
-import time
-import urllib.parse
 
 try:
-    from fastapi import HTTPException
-    from fastapi.responses import FileResponse
-    from nicegui import app as nicegui_app
     from nicegui import run as nicegui_run
     from nicegui import ui
 except ImportError:  # pragma: no cover - only when the optional extra is absent
     ui = None  # type: ignore[assignment]
     nicegui_run = None  # type: ignore[assignment]
-    nicegui_app = None  # type: ignore[assignment]
-    HTTPException = None  # type: ignore[assignment,misc]
-    FileResponse = None  # type: ignore[assignment,misc]
 
 from ..config import Paths, Settings
 from ..engines import Engines
+from ..paint import file_uri
 from ..sites import MirrorTable, SiteRule, load_rules
 from ..urls import Knowledge
-from . import actions, files, model
+from . import actions, model
 
 _REFRESH = 1.0
 # The hard stop: pause, give the running extractors five seconds, then kill.
@@ -64,6 +57,8 @@ _FOLDER_COLUMN = {"name": "folder", "label": "folder", "field": "folder", "align
 _ACTIONS_COLUMN = {"name": "actions", "label": "", "field": "actions", "align": "right"}
 
 _URL_TOKEN = re.compile(r"https?://[^\s<>\"']+")
+# "-> 40 files in E:\Downloads\creator" from the engine's multi-file summary.
+_MULTI = re.compile(r"^(\d+) files in (.+)$")
 
 
 def _linkify(text: str) -> str:
@@ -82,22 +77,35 @@ def _linkify(text: str) -> str:
     return "".join(parts)
 
 
-def _file_link(name: str, resolve) -> str:
-    """The downloaded file name as a link to the file, kept white."""
-    escaped = html_lib.escape(name)
-    href = resolve(name) if resolve else None
-    if not href:
-        return escaped
+def _anchor(uri: str, label: str) -> str:
+    """A white file/folder link (the user asked to keep the log font)."""
     return (
-        f'<a href="{html_lib.escape(href)}" target="_blank" rel="noopener noreferrer" '
-        f'style="color:#fff;text-decoration:underline">{escaped}</a>'
+        f'<a href="{html_lib.escape(uri)}" target="_blank" rel="noopener noreferrer" '
+        f'style="color:#fff;text-decoration:underline">{html_lib.escape(label)}</a>'
+    )
+
+
+def _file_link(tail: str) -> str:
+    """The engine's "-> ..." tail as a link: the file, or its folder for a batch.
+
+    The path comes straight from the run log (the engine writes the absolute
+    path for one file and the folder for several), so there is nothing to look
+    up: ``file://`` only.
+    """
+    text = tail.strip()
+    multi = _MULTI.match(text)
+    if multi:
+        uri = file_uri(multi.group(2).strip())
+        return _anchor(uri, f"{multi.group(1)} files") if uri else html_lib.escape(text)
+    uri = file_uri(text)
+    return _anchor(uri, text.replace("\\", "/").rsplit("/", 1)[-1]) if uri else (
+        html_lib.escape(text)
     )
 
 
 def _render_log(lines: tuple[str, ...] | list[str],
-                warnings: tuple[str, ...] | list[str] = (),
-                resolve=None) -> str:
-    """Run-log lines as escaped HTML with URLs and file names as real links.
+                warnings: tuple[str, ...] | list[str] = ()) -> str:
+    """Run-log lines as escaped HTML with URLs, files and folders as real links.
 
     ``warnings`` (the reconstructed "host: its links wait until HH:MM" lines) are
     rendered first, in amber, because that is the answer to "why is nothing
@@ -110,7 +118,7 @@ def _render_log(lines: tuple[str, ...] | list[str],
     for line in lines:
         if " -> " in line:
             head, tail = line.rsplit(" -> ", 1)
-            rendered.append(f"{_linkify(head)} -> {_file_link(tail, resolve)}")
+            rendered.append(f"{_linkify(head)} -> {_file_link(tail)}")
         else:
             rendered.append(_linkify(line))
     return "<br>".join(rendered)
@@ -183,32 +191,7 @@ def build(paths: Paths) -> None:
         mirrors=MirrorTable(),
     )
     lane_count = max(1, min(16, int(settings.max_downloads or 1)))
-
-    # The run log names files but not their folders (a creator layout adds one,
-    # a queue line can name its own), so the panel keeps a basename index of the
-    # destinations and serves a found file through /file.
-    file_index = files.NameIndex([dest.path for dest in settings.destinations.values()])
-    threading.Thread(target=file_index.rebuild, daemon=True).start()
     engines = Engines.discover(settings)
-
-    def refresh_index() -> None:
-        while True:
-            time.sleep(600)
-            file_index.rebuild()
-
-    threading.Thread(target=refresh_index, daemon=True).start()
-
-    @nicegui_app.get("/file")
-    def panel_file(name: str):
-        path = file_index.find(name)
-        if path is None:
-            raise HTTPException(status_code=404, detail="no file with that name")
-        return FileResponse(path)
-
-    def file_href(name: str) -> str | None:
-        if file_index.find(name) is None:
-            return None
-        return "/file?name=" + urllib.parse.quote(name)
 
     @ui.page("/")
     def index() -> None:
@@ -531,9 +514,7 @@ def build(paths: Paths) -> None:
                     f"{'   finished' if snap.run.finished else '   running'}"
                 )
                 if (snap.run.tail, snap.run.waits) != shown["tail"]:
-                    log_box.set_content(
-                        _render_log(snap.run.tail, snap.run.waits, resolve=file_href)
-                    )
+                    log_box.set_content(_render_log(snap.run.tail, snap.run.waits))
                     shown["tail"] = (snap.run.tail, snap.run.waits)
 
             if history["ready"] and not history["shown"]:

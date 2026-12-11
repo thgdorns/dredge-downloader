@@ -30,3 +30,30 @@ def test_log_warnings_render_first_in_amber():
 
     assert rendered.startswith('<span class="text-amber-3 font-bold">')
     assert "mega.nz: its links wait until 23:21" in rendered
+
+
+def test_a_single_file_path_becomes_a_file_link():
+    rendered = _render_log(
+        [r"OK|yt-dlp  https://example.com/1 -> E:\Downloads\creator\clip one.mp4"]
+    )
+
+    assert 'href="file:///E:/Downloads/creator/clip%20one.mp4"' in rendered
+    assert ">clip one.mp4</a>" in rendered
+    assert "color:#fff" in rendered
+
+
+def test_a_batch_links_its_folder():
+    rendered = _render_log(
+        [r"OK|gallery-dl  https://example.com/2 -> 40 files in E:\Downloads\creator"]
+    )
+
+    assert 'href="file:///E:/Downloads/creator"' in rendered
+    assert ">40 files</a>" in rendered
+
+
+def test_a_bare_name_without_a_path_stays_text():
+    rendered = _render_log(["OK|yt-dlp  https://example.com/3 -> clip.mp4"])
+
+    assert "file://" not in rendered
+    assert "clip.mp4</a>" not in rendered
+    assert "clip.mp4" in rendered

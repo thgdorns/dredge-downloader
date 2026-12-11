@@ -824,7 +824,16 @@ def run_pass(
                     paint.file_uri(made[0].parent) if made
                     else _lane_folder_uri(paths, slot)
                 )
-                detail = f"{verdict}  {lane.url}{files}"
+                # One file logs its absolute path; several log the folder they
+                # landed in (the creator folder is not derivable from a name), so
+                # a reader - and the web panel - can open it without guessing.
+                if len(made) == 1:
+                    log_files = f"  -> {made[0]}"
+                elif made:
+                    log_files = f"{files} in {made[0].parent}"
+                else:
+                    log_files = files
+                detail = f"{verdict}  {lane.url}{log_files}"
                 _log_line(stats.log, f"[{stamp()}] {detail}")
                 label = (
                     paint.link(f"lane {slot}", folder_uri) if folder_uri

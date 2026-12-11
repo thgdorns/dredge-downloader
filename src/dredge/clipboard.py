@@ -11,6 +11,7 @@ wl-clipboard installed.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import re
@@ -20,6 +21,8 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .records import append_lines, read_lines
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _TRAILING = ").,;!?'\""
@@ -125,16 +128,19 @@ class ClipboardWatcher:
 
 
 class Capture:
-    """Background clipboard watcher: copies URLs into ``clip-inbox.txt``.
+    """Background clipboard watcher: copies URLs into ``clipboard.txt``.
 
-    The orchestrator drains that inbox at the head of a pass and between lane
-    completions, so this thread never touches the queue itself. A single writer
-    keeps the file append-only, which is what makes the drain atomic.
+    There is one writer (this thread, append-only), so the panel can read the
+    file at any time. Queuing is a separate, explicit step: the panel's Queue
+    button moves a line into ``queue.txt``; nothing is downloaded because it was
+    copied. ``on_added`` hears the URLs that were just written, for the console
+    line that says a copy was staged.
     """
 
-    def __init__(self, inbox: str | Path, interval: float = 0.25) -> None:
+    def __init__(self, inbox: str | Path, interval: float = 0.25, on_added=None) -> None:
         self.inbox = Path(inbox)
         self.interval = interval
+        self.on_added = on_added
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -154,12 +160,21 @@ class Capture:
             except Exception:  # noqa: BLE001 - a clipboard fault must not kill capture
                 urls = []
             if urls:
-                try:
-                    with self.inbox.open("a", encoding="utf-8", newline="") as fh:
-                        for url in urls:
-                            fh.write(url + "\r\n")
-                except OSError:
-                    pass
+                # One copy can update the clipboard more than once, and the same
+                # link may be copied again later: clipboard.txt keeps one line
+                # per link, like queue.txt.
+                known = set(read_lines(self.inbox))
+                fresh = [url for url in dict.fromkeys(urls) if url not in known]
+                if fresh:
+                    try:
+                        append_lines(self.inbox, fresh)
+                    except OSError:
+                        pass
+                    else:
+                        if self.on_added:
+                            with contextlib.suppress(Exception):
+                                # a reporter fault must not stop the copy itself
+                                self.on_added(fresh)
             self._stop.wait(self.interval)
 
     def stop(self) -> None:

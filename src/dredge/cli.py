@@ -611,7 +611,20 @@ def _start_capture(runtime: Runtime) -> clipboard.Capture | None:
         )
         print(f"{_ts()} {paint.yellow(message)}")
         return None
-    capture = clipboard.Capture(runtime.paths.clipboard)
+
+    def _staged(urls: list[str]) -> None:
+        """Say it as it happens: a copy lands in clipboard.txt, not in the queue."""
+        if len(urls) == 1:
+            url = urls[0].split("\t")[0]
+            message = f"clipboard: staged {url} in clipboard.txt (menu c to queue)."
+        else:
+            message = (
+                f"clipboard: +{len(urls)} URL(s) staged in clipboard.txt "
+                "(menu c to queue)."
+            )
+        print(f"{_ts()} {paint.cyan(message)}", flush=True)
+
+    capture = clipboard.Capture(runtime.paths.clipboard, on_added=_staged)
     capture.start()
     message = (
         "clipboard capture on: a copied URL waits in clipboard.txt until you "

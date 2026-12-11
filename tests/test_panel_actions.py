@@ -27,7 +27,7 @@ def test_add_links_writes_only_http_lines_to_the_inbox(tmp_path):
     )
 
     assert added == 2
-    assert paths.clip_inbox.read_text(encoding="utf-8").splitlines()[:2] == [
+    assert paths.clipboard.read_text(encoding="utf-8").splitlines()[:2] == [
         "https://example.com/a",
         "https://example.com/b",
     ]
@@ -39,7 +39,7 @@ def test_add_links_keeps_a_tab_destination(tmp_path):
     added = actions.add_links(paths, "https://example.com/a\tE:\\OTR\\porn\n")
 
     assert added == 1
-    assert "\tE:\\OTR\\porn" in paths.clip_inbox.read_text(encoding="utf-8")
+    assert "\tE:\\OTR\\porn" in paths.clipboard.read_text(encoding="utf-8")
 
 
 def test_pause_creates_and_removes_the_flag(tmp_path):
@@ -108,6 +108,28 @@ def test_retry_with_nothing_to_move_changes_nothing(tmp_path):
     assert actions.retry_failed(paths) == 0
     assert actions.retry_skipped(paths) == 0
     assert not paths.queue.exists() or paths.queue.read_text(encoding="utf-8") == ""
+
+
+def test_queue_clipboard_moves_one_line_into_the_queue(tmp_path):
+    paths = root(tmp_path)
+    paths.clipboard.write_text(
+        "https://example.com/a\nhttps://example.com/b\n", encoding="utf-8"
+    )
+
+    assert actions.queue_clipboard(paths, "https://example.com/a") is True
+    assert actions.queue_clipboard(paths, "https://example.com/gone") is False
+    assert paths.clipboard.read_text(encoding="utf-8").splitlines() == ["https://example.com/b"]
+    assert paths.queue.read_text(encoding="utf-8").strip() == "https://example.com/a"
+
+
+def test_delete_clipboard_drops_it_without_queueing(tmp_path):
+    paths = root(tmp_path)
+    paths.clipboard.write_text("https://example.com/a\n", encoding="utf-8")
+
+    assert actions.delete_clipboard(paths, "https://example.com/a") is True
+    assert actions.delete_clipboard(paths, "https://example.com/a") is False
+    assert paths.clipboard.read_text(encoding="utf-8").strip() == ""
+    assert not paths.queue.exists() or paths.queue.read_text(encoding="utf-8").strip() == ""
 
 
 def test_probe_mega_offline_moves_dead_links(tmp_path, monkeypatch):
@@ -296,3 +318,39 @@ def test_reports_page_points_at_the_generated_file(tmp_path):
     page.write_text("<html></html>", encoding="utf-8")
 
     assert actions.reports_page(paths) == page
+
+
+def test_add_links_skips_a_url_already_staged(tmp_path):
+    paths = root(tmp_path)
+    paths.clipboard.write_text("https://example.com/a\n", encoding="utf-8")
+
+    added = actions.add_links(paths, "https://example.com/a\nhttps://example.com/b\n")
+
+    assert added == 1
+    assert paths.clipboard.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/a", "https://example.com/b",
+    ]
+
+
+def test_queue_all_clipboard_moves_every_line(tmp_path):
+    paths = root(tmp_path)
+    paths.clipboard.write_text(
+        "https://example.com/a\nhttps://example.com/b\n", encoding="utf-8"
+    )
+
+    assert actions.queue_all_clipboard(paths) == 2
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/a", "https://example.com/b",
+    ]
+    assert paths.clipboard.read_text(encoding="utf-8").strip() == ""
+    assert actions.queue_all_clipboard(paths) == 0
+
+
+def test_delete_all_clipboard_clears_without_queueing(tmp_path):
+    paths = root(tmp_path)
+    paths.clipboard.write_text("https://example.com/a\n", encoding="utf-8")
+
+    assert actions.delete_all_clipboard(paths) == 1
+    assert paths.clipboard.read_text(encoding="utf-8").strip() == ""
+    assert not paths.queue.exists() or paths.queue.read_text(encoding="utf-8") == ""
+    assert actions.delete_all_clipboard(paths) == 0

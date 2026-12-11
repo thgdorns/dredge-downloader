@@ -91,3 +91,119 @@ def test_capture_appends_polled_urls_to_the_inbox(tmp_path, monkeypatch):
         capture.stop()
 
     assert inbox.read_text(encoding="utf-8").splitlines() == ["https://example.com/a"]
+
+
+def test_capture_reports_what_it_just_staged(tmp_path, monkeypatch):
+    """The console says a copy landed in clipboard.txt, as it lands."""
+
+    class FakeWatcher:
+        def __init__(self, interval: float = 0.25) -> None:
+            self.sent = False
+
+        def poll(self):
+            if self.sent:
+                return []
+            self.sent = True
+            return ["https://example.com/a"]
+
+    monkeypatch.setattr(clipboard, "ClipboardWatcher", FakeWatcher)
+    staged: list[list[str]] = []
+    capture = clipboard.Capture(
+        tmp_path / "clipboard.txt", interval=0.01, on_added=staged.append
+    )
+    capture.start()
+    try:
+        for _ in range(100):
+            if staged:
+                break
+            time.sleep(0.01)
+    finally:
+        capture.stop()
+
+    assert staged == [["https://example.com/a"]]
+
+
+def test_a_url_already_in_the_file_is_not_staged_twice(tmp_path, monkeypatch):
+    """Copying a link twice is one line: clipboard.txt dedupes like queue.txt."""
+
+    class FakeWatcher:
+        def __init__(self, interval: float = 0.25) -> None:
+            self.left = 2
+
+        def poll(self):
+            if not self.left:
+                return []
+            self.left -= 1
+            return ["https://example.com/a"]
+
+    monkeypatch.setattr(clipboard, "ClipboardWatcher", FakeWatcher)
+    inbox = tmp_path / "clipboard.txt"
+    inbox.write_text("https://example.com/a\n", encoding="utf-8")
+    staged: list[list[str]] = []
+    capture = clipboard.Capture(inbox, interval=0.01, on_added=staged.append)
+    capture.start()
+    try:
+        for _ in range(50):
+            time.sleep(0.01)
+    finally:
+        capture.stop()
+
+    assert inbox.read_text(encoding="utf-8").splitlines() == ["https://example.com/a"]
+    assert staged == []
+
+
+def test_a_url_copied_twice_in_one_burst_is_one_line(tmp_path, monkeypatch):
+    class FakeWatcher:
+        def __init__(self, interval: float = 0.25) -> None:
+            self.sent = False
+
+        def poll(self):
+            if self.sent:
+                return []
+            self.sent = True
+            return ["https://example.com/a", "https://example.com/a"]
+
+    monkeypatch.setattr(clipboard, "ClipboardWatcher", FakeWatcher)
+    inbox = tmp_path / "clipboard.txt"
+    staged: list[list[str]] = []
+    capture = clipboard.Capture(inbox, interval=0.01, on_added=staged.append)
+    capture.start()
+    try:
+        for _ in range(50):
+            if staged:
+                break
+            time.sleep(0.01)
+    finally:
+        capture.stop()
+
+    assert inbox.read_text(encoding="utf-8").splitlines() == ["https://example.com/a"]
+    assert staged == [["https://example.com/a"]]
+
+
+def test_a_failing_reporter_does_not_kill_capture(tmp_path, monkeypatch):
+    class FakeWatcher:
+        def __init__(self, interval: float = 0.25) -> None:
+            self.sent = False
+
+        def poll(self):
+            if self.sent:
+                return []
+            self.sent = True
+            return ["https://example.com/a"]
+
+    def boom(urls):
+        raise RuntimeError("printer fault")
+
+    monkeypatch.setattr(clipboard, "ClipboardWatcher", FakeWatcher)
+    inbox = tmp_path / "clipboard.txt"
+    capture = clipboard.Capture(inbox, interval=0.01, on_added=boom)
+    capture.start()
+    try:
+        for _ in range(100):
+            if inbox.exists() and inbox.read_text(encoding="utf-8").strip():
+                break
+            time.sleep(0.01)
+    finally:
+        capture.stop()
+
+    assert inbox.read_text(encoding="utf-8").splitlines() == ["https://example.com/a"]

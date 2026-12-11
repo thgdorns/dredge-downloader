@@ -3,9 +3,9 @@
 Every action is something the console menu does too, expressed as the file
 change behind it, so the panel never needs the lock for the data edits:
 
-* add links   -> append to ``state/clip-inbox.txt`` (what a clipboard copy
-                 writes; the running pass drains it, so ``queue.txt`` is never
-                 rewritten by a second writer)
+* add links   -> append to ``data/clipboard.txt`` (a copied URL lands there too;
+                 nothing downloads until the Clipboard tab's Queue button moves
+                 the line into ``queue.txt``)
 * pause       -> create/remove ``state/paused``
 * retry failed-> move ``fail.txt`` lines into ``queue.txt``, only while paused or
                  stopped: a running pass rewrites the queue from memory and would
@@ -71,13 +71,54 @@ def _take(path: Path, line: str) -> bool:
 
 
 def add_links(paths: Paths, text: str) -> int:
-    """Queue the http(s) lines of ``text`` through the clipboard inbox."""
+    """Stage the http(s) lines of ``text`` in the clipboard file, without repeats."""
+    existing = set(read_lines(paths.clipboard))
     urls: list[str] = []
     for line in text.replace("\r\n", "\n").splitlines():
         url = line.strip()
-        if url and url.lower().startswith(("http://", "https://")) and url not in urls:
+        if (
+            url
+            and url.lower().startswith(("http://", "https://"))
+            and url not in existing
+            and url not in urls
+        ):
             urls.append(url)
-    return append_lines(paths.clip_inbox, urls)
+    return append_lines(paths.clipboard, urls)
+
+
+def queue_clipboard(paths: Paths, line: str) -> bool:
+    """Move one staged line into ``queue.txt`` (the Clipboard tab's Queue button).
+
+    Appending is adopted by a running pass, so this works without pausing.
+    """
+    if not _take(paths.clipboard, line):
+        return False
+    append_lines(paths.queue, [line])
+    return True
+
+
+def delete_clipboard(paths: Paths, line: str) -> bool:
+    """Drop one staged line without queueing it."""
+    return _take(paths.clipboard, line)
+
+
+def queue_all_clipboard(paths: Paths) -> int:
+    """Move every staged line into ``queue.txt`` (the Clipboard tab's queue all)."""
+    lines = read_lines(paths.clipboard)
+    if not lines:
+        return 0
+    append_lines(paths.queue, lines)
+    write_lines(paths.clipboard, [])
+    return len(lines)
+
+
+def delete_all_clipboard(paths: Paths) -> int:
+    """Clear the clipboard file without queueing anything."""
+    lines = read_lines(paths.clipboard)
+    if not lines:
+        return 0
+    write_lines(paths.clipboard, [])
+    return len(lines)
 
 
 def set_paused(paths: Paths, paused: bool) -> None:

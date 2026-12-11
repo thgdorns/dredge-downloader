@@ -314,6 +314,22 @@ def build(paths: Paths) -> None:
             ui.notify(done, type=kind)
             refresh()
 
+        def clipboard_all(key: str) -> None:
+            """Queue or drop every staged line (the Clipboard tab's all buttons)."""
+            moved = (
+                actions.queue_all_clipboard(paths)
+                if key == "queue"
+                else actions.delete_all_clipboard(paths)
+            )
+            if not moved:
+                ui.notify("the clipboard is empty", type="warning")
+            else:
+                ui.notify(
+                    f"{moved} link(s) {'queued' if key == 'queue' else 'deleted'}",
+                    type="positive",
+                )
+            refresh()
+
         def table(columns: list[dict], *, key: str, tab: str,
                   buttons: list[tuple[str, str, str]], per_page: int = 50) -> ui.table:
             view = ui.table(
@@ -363,6 +379,15 @@ def build(paths: Paths) -> None:
 
         with ui.tab_panels(tabs, value=clipboard_tab).classes("w-full"):
             with ui.tab_panel(clipboard_tab).classes("p-0"):
+                with ui.row().classes("w-full justify-end items-center gap-2 px-2 py-1"):
+                    ui.button(
+                        "queue all", icon="playlist_add",
+                        on_click=lambda: clipboard_all("queue"),
+                    ).props("dense flat size=sm no-caps")
+                    ui.button(
+                        "delete all", icon="delete_sweep",
+                        on_click=lambda: clipboard_all("delete"),
+                    ).props("dense flat size=sm no-caps")
                 clipboard_table = table(
                     [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="url",
                     tab="clipboard",

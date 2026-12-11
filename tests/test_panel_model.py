@@ -76,17 +76,16 @@ def test_a_lane_is_active_only_while_it_writes(tmp_path):
 
 
 def test_a_lane_that_just_finished_is_not_active(tmp_path):
-    """The verdict is the finishing touch: result newer than the last log line."""
-    import os
+    """The verdict line is the finishing touch, not a timestamp comparison."""
     import time
 
     paths = root(tmp_path)
     log = paths.logs / "lane1.log"
-    log.write_text("dredge-yt 1 2 3\n", encoding="utf-8")
+    log.write_text(
+        "dredge-yt 1 2 3\n[23:38:04] verdict: FAILED\n", encoding="utf-8"
+    )
     now = time.time()
-    os.utime(log, (now - 5, now - 5))
-    paths.lane_result(1).write_text("OK|yt-dlp", encoding="utf-8")
-    os.utime(paths.lane_result(1), (now, now))
+    os.utime(log, (now, now))
 
     lane = model.read_lane(paths, 1)
     assert lane is not None
@@ -145,7 +144,26 @@ def test_read_run_counts_verdicts_and_detects_the_end(tmp_path):
     assert info.queued == 3
     assert info.counts == {"OK": 2, "FAILED": 1}
     assert info.finished is True
-    assert info.tail[-1].startswith("[12:00:07] OK|yt-dlp-generic")
+    assert any("OK|yt-dlp-generic" in line for line in info.tail)
+    assert any("Finished in" in line for line in info.tail)
+
+
+def test_read_run_keeps_warnings_and_drops_clipboard_noise(tmp_path):
+    paths = root(tmp_path)
+    run = paths.logs / "run-20261210-120000.log"
+    run.write_text(
+        "[2026-12-10 12:00:00] dredge run - 2 links queued\n"
+        "[12:00:01] clipboard: +1 URL(s) queued: https://example.com/clip\n"
+        "[12:00:02] QUOTA|mega.nz  https://mega.nz/file/abc#key\n"
+        "[12:00:03] FAILED  https://example.com/f\n",
+        encoding="utf-8",
+    )
+
+    info = model.read_run(run)
+    assert info.counts == {"QUOTA": 1, "FAILED": 1}
+    joined = "\n".join(info.tail)
+    assert "QUOTA|mega.nz" in joined
+    assert "clipboard:" not in joined
 
 
 def test_newest_run_is_the_last_written(tmp_path):

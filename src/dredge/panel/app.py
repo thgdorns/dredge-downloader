@@ -11,6 +11,8 @@ tabs. Every URL is a link; every row carries the buttons its list allows.
 from __future__ import annotations
 
 import argparse
+import html as html_lib
+import re
 import sys
 
 try:
@@ -49,6 +51,27 @@ _PAGE_CSS = """
 _URL_COLUMN = {"name": "url", "label": "URL", "field": "url", "align": "left"}
 _FOLDER_COLUMN = {"name": "folder", "label": "folder", "field": "folder", "align": "left"}
 _ACTIONS_COLUMN = {"name": "actions", "label": "", "field": "actions", "align": "right"}
+
+_URL_TOKEN = re.compile(r"https?://[^\s<>\"']+")
+
+
+def _render_log(lines: tuple[str, ...] | list[str]) -> str:
+    """Run-log lines as escaped HTML with the URLs as real links."""
+    rendered: list[str] = []
+    for line in lines:
+        parts: list[str] = []
+        last = 0
+        for match in _URL_TOKEN.finditer(line):
+            parts.append(html_lib.escape(line[last:match.start()]))
+            url = match.group(0)
+            parts.append(
+                f'<a href="{html_lib.escape(url)}" target="_blank" '
+                f'rel="noopener noreferrer" class="text-blue-4">{html_lib.escape(url)}</a>'
+            )
+            last = match.end()
+        parts.append(html_lib.escape(line[last:]))
+        rendered.append("".join(parts))
+    return "<br>".join(rendered)
 
 
 def _size(mb: float) -> str:
@@ -186,10 +209,8 @@ def build(paths: Paths) -> None:
             paused_badge = ui.label("PAUSED").classes("text-xs font-bold text-amber-300")
             ui.space()
             counts_label = ui.label("").classes("text-xs opacity-70")
-            start_button = ui.button("Start", icon="play_arrow", on_click=lambda: start())
+            run_button = ui.button("Start", icon="play_arrow", on_click=lambda: run_click())
             pause_button = ui.button("Pause", icon="pause", on_click=lambda: toggle_pause())
-            close_button = ui.button("Close", icon="power_settings_new",
-                                     on_click=lambda: close_dialog.open())
 
         with ui.row().classes(
             "w-full items-center gap-2 rounded bg-red-100 px-3 py-1 text-red-900"
@@ -228,7 +249,9 @@ def build(paths: Paths) -> None:
                 )
                 ui.label("Last run").classes("text-xs font-bold mt-2")
                 run_label = ui.label("").classes("text-[11px] opacity-70")
-                log = ui.log(max_lines=10).classes("w-full h-40 font-mono text-[11px]")
+                log_box = ui.html("", sanitize=False).classes(
+                    "w-full h-40 overflow-auto font-mono text-[11px] bg-black/20 p-2 rounded"
+                )
 
             with ui.tab_panel(queue_tab).classes("p-0"):
                 queue_table = table(
@@ -269,8 +292,14 @@ def build(paths: Paths) -> None:
             ui.notify("paused" if paths.paused.exists() else "resumed")
             refresh()
 
+        async def run_click() -> None:
+            if model.running(paths):
+                close_dialog.open()
+                return
+            await start()
+
         async def start() -> None:
-            start_button.enabled = False
+            run_button.enabled = False
             try:
                 pid = await nicegui_run.io_bound(actions.start_engine, paths)
             except actions.PanelError as exc:
@@ -309,10 +338,17 @@ def build(paths: Paths) -> None:
                 f"archive {snap.archive_rows:,} rows · {_size(snap.archive_bytes / 1e6)} · "
                 f"newest {snap.archive_last or '?'} · pending rows {snap.fold_pending}"
             )
-            start_button.enabled = not snap.running
-            close_button.enabled = snap.running
+            if snap.running:
+                run_button.set_text("Close")
+                run_button.set_icon("power_settings_new")
+                run_button.set_background_color("red")
+            else:
+                run_button.set_text("Start")
+                run_button.set_icon("play_arrow")
+                run_button.set_background_color(None)
+            run_button.enabled = True
             pause_button.set_text("Resume" if snap.paused else "Pause")
-
+            pause_button.set_icon("play_arrow" if snap.paused else "pause")
             set_rows(lanes_table, _lane_rows(snap, settings, lane_count))
             lanes_hint.set_visibility(not any(lane.active for lane in snap.lanes))
             set_rows(queue_table, _url_rows(snap.queue, knowledge, settings))
@@ -330,7 +366,7 @@ def build(paths: Paths) -> None:
                     f"{'   finished' if snap.run.finished else '   running'}"
                 )
                 if snap.run.tail != shown["tail"]:
-                    log.push("\n".join(snap.run.tail))
+                    log_box.set_content(_render_log(snap.run.tail))
                     shown["tail"] = snap.run.tail
 
         refresh()

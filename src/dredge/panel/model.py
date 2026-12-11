@@ -37,9 +37,11 @@ _LANE_ACTIVE_SECONDS = 120.0
 _RUN_HEADER = re.compile(r"^\[([^\]]+)\]\s+dredge run - (\d+) links queued")
 _VERDICT = re.compile(
     r"^\[[^\]]+\]\s+"
-    r"(OK|PARTIAL|FAILED|OFFLINE|PARKED|DEFER|PRIVATE|EMPTY|PREVIEW|PENDING|AUTH|INVALID)\b"
+    r"(OK|PARTIAL|FAILED|OFFLINE|PARKED|DEFER|QUOTA|PRIVATE|EMPTY|PREVIEW|PENDING|AUTH|INVALID)\b"
 )
 _FINISHED = re.compile(r"Finished in")
+# Clipboard echoes and the run-log path are noise in a status pane.
+_NOISE = re.compile(r"clipboard:|Run log:")
 _UNITS = {"k": 1024.0, "m": 1024.0**2, "g": 1024.0**3, "t": 1024.0**4}
 
 # Reading the 170k-row archive is only worth it when the file changes.
@@ -164,20 +166,19 @@ def read_lane(paths: Paths, slot: int) -> Lane | None:
     dest = _read(paths.lane_dest(slot)).strip()
     if not engine and not target and not verdict:
         return None
-    # A lane is downloading while its log keeps being written *and* no verdict
-    # has been written after that last line: the result file is the finishing
-    # touch, so a lane that just completed does not linger as "active".
+    # A lane is downloading while its log keeps being written *and* its last
+    # line is not the verdict. The result-file mtime cannot decide this: the
+    # lane writes "[..] verdict:" and the result in the same clock tick, so a
+    # finished lane looked active (and kept its old URL on screen).
+    tail = [line for line in text.splitlines() if line.strip()]
+    finished = bool(tail) and "verdict:" in tail[-1]
     active = False
     try:
         log_mtime = paths.lane_log(slot).stat().st_mtime
     except OSError:
         log_mtime = 0.0
-    if log_mtime and time.time() - log_mtime < _LANE_ACTIVE_SECONDS:
-        try:
-            result_mtime = paths.lane_result(slot).stat().st_mtime
-        except OSError:
-            result_mtime = 0.0
-        active = result_mtime <= log_mtime
+    if log_mtime and time.time() - log_mtime < _LANE_ACTIVE_SECONDS and not finished:
+        active = True
     return Lane(
         slot=slot, engine=engine, url=url, active=active, dest=dest, done=done,
         total=total, speed=speed, target=target, verdict=verdict,
@@ -236,8 +237,11 @@ def read_run(path: Path, tail: int = 12) -> RunInfo:
     started = ""
     queued = 0
     finished = False
-    verdict_lines: list[str] = []
+    lines: list[str] = []
     for line in _read(path).splitlines():
+        text = line.strip()
+        if not text:
+            continue
         header = _RUN_HEADER.match(line)
         if header:
             started = header.group(1)
@@ -246,13 +250,13 @@ def read_run(path: Path, tail: int = 12) -> RunInfo:
         verdict = _VERDICT.match(line)
         if verdict:
             counts[verdict.group(1)] = counts.get(verdict.group(1), 0) + 1
-            verdict_lines.append(line.strip())
-            continue
         if _FINISHED.search(line):
             finished = True
+        if not _NOISE.search(text):
+            lines.append(text)
     return RunInfo(
         name=path.name, started=started, queued=queued, counts=counts,
-        finished=finished, tail=tuple(verdict_lines[-tail:]),
+        finished=finished, tail=tuple(lines[-tail:]),
     )
 
 

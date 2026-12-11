@@ -43,6 +43,9 @@ from ..urls import Knowledge
 from . import actions, model
 
 _REFRESH = 1.0
+# The selected "records per page" is a preference for this panel session, not a
+# saved setting: every table starts from the last value chosen anywhere.
+_ROWS_PER_PAGE = {"value": 50}
 # The hard stop: pause, give the running extractors five seconds, then kill.
 _STOP_TIMEOUT = 5.0
 
@@ -65,6 +68,14 @@ _PAGE_CSS = """
                       overflow-wrap: anywhere; }
   .q-table thead th { padding: 2px 8px; font-size: 11px; }
   .q-tab { min-height: 34px; }
+  /* Quasar paints these at 10px inline; the four page jumps need to be hit. */
+  .q-table__bottom button[aria-label="First page"],
+  .q-table__bottom button[aria-label="Previous page"],
+  .q-table__bottom button[aria-label="Next page"],
+  .q-table__bottom button[aria-label="Last page"] {
+    font-size: 26px !important;
+    min-width: 34px; min-height: 34px; padding: 2px;
+  }
   .tbl-lanes th:nth-child(1) { width: 3%; }
   .tbl-lanes th:nth-child(2) { width: 30%; }
   .tbl-lanes th:nth-child(3) { width: 7%; }
@@ -303,6 +314,7 @@ def build(paths: Paths) -> None:
                         source = {
                             "lanes": paths.queue, "queue": paths.queue,
                             "fail": paths.fail, "skip": paths.skip,
+                            "offline": paths.offline,
                         }.get(tab)
                         removed = bool(source) and actions.delete_line(paths, source, line)
                     done, kind = ("removed", "positive") if removed else (
@@ -347,12 +359,59 @@ def build(paths: Paths) -> None:
                     )
             refresh()
 
+        tables: list[ui.table] = []
+
+        def pagination_changed(event) -> None:
+            """Keep one records-per-page value for the session; jump to the top.
+
+            NiceGUI 4.x forwards Quasar's ``update:pagination`` here. A real size
+            change has ``rowsPerPage`` different from ``previous_value``; a mount
+            repeats the table's initial value (possibly stale), so it adopts the
+            session value instead of overwriting it. The chosen size is written
+            to every other table now and to every table built later.
+            """
+            value = event.value or {}
+            previous = event.previous_value or {}
+            rows = value.get("rowsPerPage")
+            previous_rows = previous.get("rowsPerPage")
+            if isinstance(rows, int) and rows != previous_rows:
+                _ROWS_PER_PAGE["value"] = rows
+                for other in tables:
+                    if other is event.sender:
+                        continue
+                    current = other.pagination or {}
+                    other.pagination = {
+                        **current, "page": 1, "rowsPerPage": rows,
+                    }
+                    other.update()
+            elif isinstance(rows, int) and rows != _ROWS_PER_PAGE["value"]:
+                # Mounted from a stale prop (its tab was not shown yet): catch up.
+                current = event.sender.pagination or {}
+                event.sender.pagination = {
+                    **current, "page": 1,
+                    "rowsPerPage": _ROWS_PER_PAGE["value"],
+                }
+                event.sender.update()
+            page = value.get("page") or 1
+            prev_page = previous.get("page") or 1
+            if previous and (
+                page != prev_page or rows != previous_rows
+            ):
+                ui.run_javascript(
+                    "window.scrollTo({top: 0, behavior: 'smooth'})"
+                )
+
         def table(columns: list[dict], *, key: str, tab: str,
-                  buttons: list[tuple[str, str, str]], per_page: int = 50) -> ui.table:
+                  buttons: list[tuple[str, str, str]], per_page: int | None = None,
+                  pager: bool = True) -> ui.table:
+            size = _ROWS_PER_PAGE["value"] if per_page is None else per_page
             view = ui.table(
                 columns=columns, rows=[], row_key=key,
-                pagination={"rowsPerPage": per_page},
+                pagination={"rowsPerPage": size},
+                on_pagination_change=pagination_changed if pager else None,
             ).props("dense flat").classes(f"w-full tbl-{tab}")
+            if pager:
+                tables.append(view)
             if any(column["name"] == "url" for column in columns):
                 view.add_slot("body-cell-url", _URL_SLOT)
             if buttons:
@@ -460,7 +519,8 @@ def build(paths: Paths) -> None:
             with ui.tab_panel(offline_tab).classes("p-0"):
                 offline_table = table(
                     [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="url", tab="offline",
-                    buttons=[("retry", "retry", "refresh")],
+                    buttons=[("retry", "retry", "refresh"),
+                             ("delete", "delete", "delete")],
                 )
             with ui.tab_panel(history_tab).classes("p-0"):
                 with ui.row().classes("w-full items-center gap-2 p-2"):
@@ -482,7 +542,7 @@ def build(paths: Paths) -> None:
                         {"name": "names", "label": "files", "field": "names", "align": "left"},
                         {"name": "author", "label": "author", "field": "author", "align": "left"},
                     ],
-                    key="url", tab="history", buttons=[], per_page=0,
+                    key="url", tab="history", buttons=[], per_page=0, pager=False,
                 )
 
         history: dict[str, object] = {"rows": [], "page": 0, "ready": False, "shown": False}

@@ -1,4 +1,4 @@
-﻿"""Probe mode: turn a copied page into queue lines, without downloading.
+"""Probe mode: turn a copied page into queue lines, without downloading.
 
 Ported from the PowerShell implementation. A playlist, channel or creator page
 is listed by whichever engine can do it cheapest:
@@ -436,11 +436,11 @@ def run_mode(
 
     try:
         if not interactive:
-            for url in state.read_clip_inbox(paths.clip_inbox):
+            for url in state.take_clipboard(paths.clipboard):
                 handle(url)
             return 0
         while True:
-            batch = watcher.poll() + state.read_clip_inbox(paths.clip_inbox)
+            batch = watcher.poll() + state.take_clipboard(paths.clipboard)
             for url in batch:
                 handle(url)
             if _escape_pressed():

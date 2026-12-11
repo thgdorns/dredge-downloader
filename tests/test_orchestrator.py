@@ -4,21 +4,20 @@ from pathlib import Path
 
 import pytest
 
-from dredge import orchestrator, records
+from dredge import orchestrator, records, state
 from dredge.config import Paths, Runtime, Settings
 from dredge.orchestrator import (
     Lane,
-    _capture,
     _catch_up_queue,
     _fallback,
     _files_summary,
     _fold,
     _free_slot,
-    _mark_failed,
     _settle,
     _take_next,
     run_pass,
 )
+from dredge.panel import actions
 from dredge.sites import MirrorTable, SiteRule, parse_rule
 from dredge.urls import Knowledge
 
@@ -505,85 +504,6 @@ class FakeBoard:
         self.refreshes += 1
 
 
-def test_capture_counts_added_and_rejected(tmp_path):
-    paths = Paths(tmp_path)
-    settings = Settings.load(
-        paths, dest_default=tmp_path / "dest", retry_failed=False
-    )
-    runtime = Runtime(paths, settings)
-    runtime.seen = {"example.com/downloaded"}
-    runtime.skip_always = {"example.com/skipped"}
-    runtime.failed = {"example.com/failed"}
-    queued = {"example.com/queued"}
-    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
-
-    added, rejected = _capture(
-        [
-            "https://example.com/new",
-            "https://example.com/queued",
-            "https://example.com/downloaded",
-            "https://example.com/skipped",
-            "https://example.com/failed",
-            "not a url",
-        ],
-        queued,
-        runtime,
-        knowledge,
-        settings,
-    )
-
-    assert added == ["https://example.com/new"]
-    assert rejected == {
-        "still in the queue": 1,
-        "already downloaded": 1,
-        "in skip.txt": 1,
-        "failed before": 1,
-        "not a URL": 1,
-    }
-
-
-def test_a_copied_link_is_named_in_the_console(tmp_path, monkeypatch):
-    """One copy, one line, with the URL: no invisible silence."""
-    paths = Paths(tmp_path)
-    paths.ensure()
-    settings = Settings.load(
-        paths, dest_default=tmp_path / "dest", max_downloads=1,
-        progress_every_seconds=0,
-    )
-    records.write_lines(paths.clip_inbox, ["https://example.com/new"])
-    monkeypatch.setattr(orchestrator, "Worker", FakeWorker)
-    messages: list[str] = []
-
-    run_pass(
-        Runtime(paths, settings), Knowledge({}, SiteRule(host="*"), MirrorTable()),
-        orchestrator.Engines(), out=messages.append,
-    )
-
-    assert any(
-        "clipboard: +1 URL(s) queued: https://example.com/new." in line
-        for line in messages
-    )
-
-
-def test_one_copy_delivered_twice_is_one_queue_line(tmp_path):
-    """Two flavours of one copy must not look like two links."""
-    paths = Paths(tmp_path)
-    settings = Settings.load(paths, dest_default=tmp_path / "dest")
-    runtime = Runtime(paths, settings)
-    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
-
-    added, rejected = _capture(
-        ["https://example.com/waiting", "https://example.com/waiting"],
-        set(),
-        runtime,
-        knowledge,
-        settings,
-    )
-
-    assert added == ["https://example.com/waiting"]
-    assert rejected == {}
-
-
 def test_a_locked_archive_keeps_the_rows_pending(tmp_path):
     """An editor holding downloads.tsv open must not end the run."""
     paths = Paths(tmp_path)
@@ -606,96 +526,6 @@ def test_a_locked_archive_keeps_the_rows_pending(tmp_path):
     assert records.read_lines(paths.fold_pending) == [
         "2026-12-08 11:01:27\texample.com/post/1\tone.jpg\t1\tartist"
     ]
-
-
-def test_a_bare_host_copy_is_not_queued(tmp_path):
-    """A copied site front page is refused instead of queued as a feed."""
-    paths = Paths(tmp_path)
-    settings = Settings.load(paths, dest_default=tmp_path / "dest")
-    runtime = Runtime(paths, settings)
-    knowledge_ = Knowledge({}, SiteRule(host="*"), MirrorTable())
-
-    added, rejected = _capture(
-        ["https://youtu.be"], set(), runtime, knowledge_, settings,
-    )
-
-    assert added == []
-    assert rejected == {"site home page": 1}
-
-
-def test_a_link_queued_before_is_reported_as_such(tmp_path):
-    """A link that was already waiting is a real answer, not a same-copy repeat."""
-    paths = Paths(tmp_path)
-    settings = Settings.load(paths, dest_default=tmp_path / "dest")
-    runtime = Runtime(paths, settings)
-    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
-
-    added, rejected = _capture(
-        ["https://example.com/waiting"],
-        {"example.com/waiting"},
-        runtime,
-        knowledge,
-        settings,
-    )
-
-    assert added == []
-    assert rejected == {"still in the queue": 1}
-
-
-def test_a_finished_link_is_no_longer_queued(tmp_path):
-    """Re-pasting a link that just downloaded must say "already downloaded".
-
-    The pass kept every link it had ever scheduled in the set the clipboard
-    check consults, so a link that had left queue.txt still answered "already
-    queued" - even though it was downloaded (or failed) minutes earlier.
-    """
-    paths = Paths(tmp_path)
-    settings = Settings.load(
-        paths, dest_default=tmp_path / "dest", retry_failed=False
-    )
-    runtime = Runtime(paths, settings)
-    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
-    queued = {"example.com/done", "example.com/failed"}
-
-    _settle(
-        queued, runtime, knowledge,
-        "https://example.com/done", "OK|gallery-dl", ["2026-11-07 17:44:55\tx\ta.png\t1"],
-    )
-    _settle(queued, runtime, knowledge, "https://example.com/failed", "ERROR|x", [])
-    _mark_failed(runtime, knowledge, "https://example.com/failed")
-
-    assert queued == set()
-
-    added, rejected = _capture(
-        ["https://example.com/done", "https://example.com/failed"],
-        queued,
-        runtime,
-        knowledge,
-        settings,
-    )
-
-    assert added == []
-    assert rejected == {"already downloaded": 1, "failed before": 1}
-
-
-def test_a_partial_post_is_queued_again(tmp_path):
-    """Saved attachments are recorded and the rest sits in fail.txt: retry it."""
-    paths = Paths(tmp_path)
-    settings = Settings.load(
-        paths, dest_default=tmp_path / "dest", retry_failed=False
-    )
-    runtime = Runtime(paths, settings)
-    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
-    url = "https://example.com/partial"
-    queued: set[str] = set()
-
-    _settle(queued, runtime, knowledge, url, "PARTIAL|gallery-dl", ["2026-11-10\tx\ta.png\t1"])
-    _mark_failed(runtime, knowledge, url)
-
-    added, rejected = _capture([url], queued, runtime, knowledge, settings)
-
-    assert added == [url]
-    assert rejected == {}
 
 
 def test_a_success_without_files_stays_queueable(tmp_path):
@@ -1210,99 +1040,6 @@ def test_a_relative_destination_lands_where_the_absolute_one_would(
     assert seen == [root / "bluethebone" / "38549292"]
 
 
-def test_clipboard_inbox_is_drained_into_the_queue(tmp_path):
-    paths = Paths(tmp_path)
-    settings = Settings.load(paths, dest_default=tmp_path / "dest")
-    records.write_lines(paths.clip_inbox, [
-        "https://example.com/a",
-        "https://example.com/b\tSome Author",
-    ])
-
-    added, _already = orchestrator.drain_clipboard(paths, settings)
-
-    assert added == [
-        "https://example.com/a",
-        "https://example.com/b\tSome Author",
-    ]
-    assert records.read_lines(paths.queue) == added
-    assert not paths.clip_inbox.exists()
-
-
-def test_clipboard_drain_keeps_the_pause_and_loses_no_duplicates(tmp_path):
-    """A copy while paused may queue the link twice and must not resume.
-
-    Windows can update the clipboard more than once for one copy (different
-    text flavours hash differently), so the same URL can reach the inbox twice.
-    Draining must keep one line and leave the paused flag alone.
-    """
-    paths = Paths(tmp_path)
-    paths.ensure()
-    settings = Settings.load(paths, dest_default=tmp_path / "dest")
-    paths.paused.touch()
-    records.write_lines(paths.clip_inbox, [
-        "https://example.com/a",
-        "https://example.com/a",
-        "https://example.com/b",
-    ])
-
-    added, _already = orchestrator.drain_clipboard(paths, settings)
-
-    assert added == ["https://example.com/a", "https://example.com/b"]
-    assert records.read_lines(paths.queue) == added
-    assert paths.paused.exists()
-
-
-def test_clipboard_drain_is_skipped_when_capture_is_off(tmp_path):
-    paths = Paths(tmp_path)
-    settings = Settings.load(
-        paths, dest_default=tmp_path / "dest", no_capture=True
-    )
-    records.write_lines(paths.clip_inbox, ["https://example.com/a"])
-
-    assert orchestrator.drain_clipboard(paths, settings) == ([], 0)
-    assert records.read_lines(paths.queue) == []
-    assert paths.clip_inbox.exists()
-
-
-def test_a_copied_url_reaches_queue_txt_while_paused(tmp_path, monkeypatch):
-    """A pause writes copied URLs to queue.txt, so each can be given its subfolder.
-
-    Only queue.txt grows while paused; the pass that resumes reads it again.
-    """
-    from dredge import cli
-    from dredge.engines import Engines
-
-    paths = Paths(tmp_path)
-    paths.ensure()
-    settings = Settings.load(paths, dest_default=tmp_path / "dest")
-    runtime = Runtime(paths, settings)
-    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
-    paths.paused.touch()
-    records.write_lines(paths.clip_inbox, ["https://example.com/a"])
-
-    monkeypatch.setattr(cli, "_start_capture", lambda runtime: None)
-
-    class Stop(Exception):
-        pass
-
-    def unpause(*args, **kwargs):
-        # the paused branch polls: the URL is in queue.txt by the first poll
-        assert records.read_lines(paths.queue) == ["https://example.com/a"]
-        paths.paused.unlink(missing_ok=True)
-
-    def resume(*args, **kwargs):
-        raise Stop
-
-    monkeypatch.setattr(cli.menu, "wait", unpause)
-    monkeypatch.setattr(cli, "run_pass", resume)
-
-    with pytest.raises(Stop):
-        cli.run_loop(runtime, knowledge, Engines())
-
-    assert records.read_lines(paths.queue) == ["https://example.com/a"]
-    assert records.read_lines(paths.clip_inbox) == []
-
-
 def test_returning_from_the_menu_says_the_run_is_still_paused(tmp_path, monkeypatch, capsys):
     """The menu clears the screen, so coming back to a paused queue must say so.
 
@@ -1567,4 +1304,101 @@ def test_completion_line_colours_the_timestamp_and_url(tmp_path, monkeypatch):
     assert "\x1b[94m[" in text
     assert "\x1b[92mhttps://example.com/good\x1b[0m" in text
     assert "\x1b[91mhttps://example.com/bad\x1b[0m" in text
+
+
+def test_a_link_requeued_from_offline_downloads_instead_of_vanishing(
+    tmp_path, monkeypatch
+):
+    """The panel moves a line offline.txt -> queue.txt from another process.
+
+    ``runtime.failed`` was built when the engine started and still held the key,
+    so the pass counted the requeued link as known-failed and wrote it out of
+    ``queue.txt``: gone from offline.txt (the panel took it) and from the queue
+    (the plan dropped it), with nothing downloaded and no record left.
+    """
+    seen: list[str] = []
+
+    class RecordingWorker:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def download(self, url, *, result, **kwargs):
+            seen.append(url)
+            Path(result).write_text("OK|gallery-dl", encoding="utf-8")
+            return "OK|gallery-dl"
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    runtime = Runtime(paths, settings)
+    line = "https://exhentai.org/s/18b993072f/4310578-413"
+    records.write_lines(paths.offline, [line])
+    state.update_failed_set(runtime, knowledge)     # the engine's startup sets
+    assert knowledge.keys(line)[0] in runtime.failed
+
+    # The panel's Offline tab: retry the line, without a pause.
+    assert actions.retry_line(paths, paths.offline, line) is True
+    monkeypatch.setattr(orchestrator, "Worker", RecordingWorker)
+    monkeypatch.setattr(orchestrator, "_make_board", lambda out: None)
+
+    stats = run_pass(runtime, knowledge, orchestrator.Engines(), out=lambda m: None)
+
+    assert seen == [line]
+    assert stats is not None and stats.ok_total == 1
+    assert paths.queue.read_text(encoding="utf-8").strip() == ""
+    assert not paths.offline.exists() or not paths.offline.read_text(
+        encoding="utf-8"
+    ).strip()
+
+
+def test_a_line_added_while_the_plan_is_built_is_not_erased(tmp_path, monkeypatch):
+    """The plan rewrite must keep a line queued after the pass took its snapshot.
+
+    build_plan reads queue.txt, then the archive merge can take a while; a retry
+    from the panel in that window used to be written out of the file before the
+    catch-up could adopt it.
+    """
+    seen: list[str] = []
+    appended = False
+
+    class RecordingWorker:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def download(self, url, *, result, **kwargs):
+            seen.append(url)
+            Path(result).write_text("OK|gallery-dl", encoding="utf-8")
+            return "OK|gallery-dl"
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    records.write_lines(paths.queue, ["https://example.com/first", "not a url"])
+
+    def fold(paths_arg, runtime_arg, knowledge_arg, out_arg, stamp_arg):
+        nonlocal appended
+        if not appended:
+            appended = True
+            # what the panel does between the plan's read and this rewrite
+            records.append_lines(paths_arg.queue, ["https://example.com/second"])
+
+    monkeypatch.setattr(orchestrator, "_fold", fold)
+    monkeypatch.setattr(orchestrator, "Worker", RecordingWorker)
+    monkeypatch.setattr(orchestrator, "_make_board", lambda out: None)
+
+    run_pass(
+        Runtime(paths, settings),
+        Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(), out=lambda message: None,
+    )
+
+    assert seen == ["https://example.com/first", "https://example.com/second"]
+    assert paths.queue.read_text(encoding="utf-8").strip() == ""
 

@@ -212,7 +212,7 @@ def test_probe_mode_drains_the_inbox_and_queues_the_new_items(tmp_path, monkeypa
     runtime = Runtime(paths, settings)
 
     monkeypatch.setattr(
-        probe_mod.state, "read_clip_inbox", lambda p: ["https://example.com/a"]
+        probe_mod.state, "take_clipboard", lambda p: ["https://example.com/a"]
     )
     monkeypatch.setattr(
         probe_mod, "probe",

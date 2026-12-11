@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -137,31 +136,6 @@ def _fallback(
     return refreshed
 
 
-def drain_clipboard(paths: Paths, settings: Settings) -> tuple[list[str], int]:
-    """Move clipboard URLs from ``clip-inbox.txt`` into ``queue.txt``.
-
-    The Capture thread only writes the inbox. Draining it is separate from
-    downloading, so the paused loop can keep queue.txt current without starting
-    a pass. Returns ``(lines added, lines already in the queue)`` - the second
-    number is what makes "I copied it and nothing happened" answerable.
-    """
-    if settings.dry_run or settings.no_capture:
-        return [], 0
-    captured = state.read_clip_inbox(paths.clip_inbox)
-    if not captured:
-        return [], 0
-    # One copy can update the clipboard more than once (different text flavours
-    # hash differently), so the same URL can arrive twice; keep one copy of each
-    # and skip whatever the queue already holds. Draining never touches the
-    # paused flag: a pause holds the queue, it does not stop it growing.
-    known = set(records.read_lines(paths.queue))
-    lines = list(dict.fromkeys(captured))
-    fresh = [line for line in lines if line not in known]
-    if fresh:
-        records.append_lines(paths.queue, fresh)
-    return fresh, len(lines) - len(fresh)
-
-
 def run_pass(
     runtime: Runtime,
     knowledge: Knowledge,
@@ -177,18 +151,6 @@ def run_pass(
     settings = _fallback(runtime, settings, out, stamp)
 
     urls = read_queue(paths.queue)
-
-    captured, already_queued = drain_clipboard(paths, settings)
-    if captured:
-        detail = f": {split_line(captured[0])[0]}" if len(captured) == 1 else ""
-        out(_line(stamp, f"clipboard: +{len(captured)} URL(s) queued{detail}.", "cyan"))
-        urls += captured
-    if already_queued:
-        out(_line(
-            stamp,
-            f"clipboard: {already_queued} URL(s) were already in queue.txt.",
-            "yellow",
-        ))
 
     if not settings.dry_run and paths.staged_queue.exists():
         staged = read_queue(paths.staged_queue)
@@ -210,6 +172,14 @@ def run_pass(
 
     if not urls:
         return None
+
+    # The panel moves a link out of fail.txt/offline.txt/skip.txt and into the
+    # queue from a second process. Those sets were built at startup, so a pass
+    # that trusts them plans the just-requeued link as "failed before" and drops
+    # it silently. Read the queue first, then re-read the sets: a line already
+    # in the queue means its source file no longer holds it, so the refresh
+    # cannot still see the link and drop it.
+    state.update_failed_set(runtime, knowledge)
 
     if state.archive_signature(paths.archive) != runtime.arc_sig:
         state.update_archive_sets(runtime, knowledge)
@@ -241,7 +211,10 @@ def run_pass(
     if plan.skipped:
         out(_line(stamp, plan.summary(), "darkgray"))
         if not settings.dry_run:
-            records.write_lines(paths.queue, plan.urls)
+            # Keep lines written after the snapshot above (the panel's requeue
+            # or an edit of queue.txt) so the catch-up can adopt them instead of
+            # this rewrite erasing them.
+            _save_queue(paths, plan.urls, urls)
 
     ordered, primary, secondary = order_by_destination(
         plan.urls, settings=settings, knowledge=knowledge
@@ -561,52 +534,6 @@ def run_pass(
                         f"{lane.index}/{len(ordered)}: lane {slot}: {detail}",
                         "darkgray",
                     ))
-
-            if not settings.no_capture and not settings.dry_run and not records_frozen:
-                captured = state.read_clip_inbox(paths.clip_inbox)
-                if captured:
-                    added, rejected = _capture(
-                        captured, queued_canon, runtime, knowledge, settings,
-                    )
-                    if added:
-                        records.append_lines(paths.queue, added)
-                        for url in added:
-                            if url not in remaining:
-                                remaining.append(url)
-                                ordered.append(url)
-                                pending.append(len(ordered) - 1)
-                        detail = ""
-                        if len(added) == 1:
-                            detail = f": {split_line(added[0])[0]}"
-                        out(_line(
-                            stamp,
-                            f"clipboard: +{len(added)} URL(s) queued{detail}.",
-                            "cyan",
-                        ))
-                        _log_line(
-                            stats.log,
-                            f"[{stamp()}] clipboard: +{len(added)} URL(s) queued{detail}.",
-                        )
-                    if rejected:
-                        total = sum(rejected.values())
-                        parts = ", ".join(
-                            f"{count} {reason}" for reason, count in rejected.items()
-                        )
-                        # Name the link when the batch was a single copy, so the
-                        # line answers "what did it do with the URL I copied?".
-                        detail = ""
-                        if len(captured) == 1:
-                            detail = f": {split_line(captured[0])[0]}"
-                        out(_line(
-                            stamp,
-                            f"clipboard: {total} URL(s) skipped ({parts}){detail}.",
-                            "yellow",
-                        ))
-                        _log_line(
-                            stats.log,
-                            f"[{stamp()}] clipboard: {total} URL(s) skipped "
-                            f"({parts}){detail}.",
-                        )
 
             if (
                 not active
@@ -1202,75 +1129,6 @@ def _catch_up_queue(
         remaining.append(url)
         added.append(url)
     return added
-
-
-def _capture(
-    urls: list[str],
-    queued: set[str],
-    runtime: Runtime,
-    knowledge: Knowledge,
-    settings,
-) -> tuple[list[str], dict[str, int]]:
-    """Queue new clipboard URLs; also count why the others were left out.
-
-    A copy that delivers the same link twice in one drain is dropped by key; a
-    link that was already waiting is reported as such, which is a real answer to
-    "what happened to my copy?".
-    """
-    added: list[str] = []
-    rejected: dict[str, int] = {}
-    batch: set[str] = set()
-
-    def reject(reason: str) -> None:
-        rejected[reason] = rejected.get(reason, 0) + 1
-
-    for line in urls:
-        url, _ = split_line(line)
-        if not url.lower().startswith(("http://", "https://")):
-            reject("not a URL")
-            continue
-        parts = urllib.parse.urlsplit(url)
-        if parts.path in ("", "/") and not parts.query and not parts.fragment:
-            # A bare host is a site's front page, not a download (a stray
-            # "youtu.be" copy queued the whole home page).
-            reject("site home page")
-            continue
-        keys = knowledge.keys(url)
-        if not keys:
-            reject("not a URL")
-            continue
-        if any(key in batch for key in keys):
-            continue            # the same copy delivered twice in one drain
-        batch.update(keys)
-        if url in queued or any(key in queued for key in keys):
-            reject("still in the queue")
-            continue
-        ident = knowledge.seen_id(keys[0])
-        partial = _partial_retry(runtime, knowledge, url)
-        if runtime.archive_check and not partial and (
-            url in runtime.seen
-            or any(key in runtime.seen for key in keys)
-            or (ident and ident in runtime.seen)
-        ):
-            reject("already downloaded")
-            continue
-        if runtime.archive_check and (
-            url in runtime.skip_always
-            or any(key in runtime.skip_always for key in keys)
-            or (ident and ident in runtime.skip_always)
-        ):
-            reject("in skip.txt")
-            continue
-        if runtime.archive_check and not settings.retry_failed and not partial and (
-            url in runtime.failed
-            or any(key in runtime.failed for key in keys)
-            or (ident and ident in runtime.failed)
-        ):
-            reject("failed before")
-            continue
-        queued.update(keys)
-        added.append(line)
-    return added, rejected
 
 
 def _serial(url: str, knowledge: Knowledge) -> bool:

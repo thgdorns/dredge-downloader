@@ -152,8 +152,9 @@ class Paths:
         return self.state / "fold-pending.tsv"
 
     @property
-    def clip_inbox(self) -> Path:
-        return self.state / "clip-inbox.txt"
+    def clipboard(self) -> Path:
+        """Copied links wait here until the panel queues them."""
+        return self.data / "clipboard.txt"
 
     @property
     def paused(self) -> Path:

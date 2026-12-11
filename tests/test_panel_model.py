@@ -223,7 +223,7 @@ def test_archive_rows_are_cached_by_mtime(tmp_path):
 def test_snapshot_collects_the_records_lanes_and_run(tmp_path):
     paths = root(tmp_path)
     paths.queue.write_text("https://example.com/q1\n", encoding="utf-8")
-    paths.clip_inbox.write_text("https://example.com/i1\n", encoding="utf-8")
+    paths.clipboard.write_text("https://example.com/i1\n", encoding="utf-8")
     paths.fail.write_text("https://example.com/f1\nhttps://example.com/f2\n", encoding="utf-8")
     paths.skip.write_text("https://example.com/s1\n", encoding="utf-8")
     paths.offline.write_text("https://example.com/o1\n", encoding="utf-8")
@@ -240,7 +240,7 @@ def test_snapshot_collects_the_records_lanes_and_run(tmp_path):
     assert snap.paused is True
     assert snap.running is False
     assert snap.queue == ("https://example.com/q1",)
-    assert snap.inbox == ("https://example.com/i1",)
+    assert snap.clipboard == ("https://example.com/i1",)
     assert len(snap.fail) == 2
     assert snap.skip == ("https://example.com/s1",)
     assert snap.offline == ("https://example.com/o1",)

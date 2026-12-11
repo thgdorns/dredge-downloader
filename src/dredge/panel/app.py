@@ -72,6 +72,11 @@ def build(paths: Paths) -> None:
             paused_badge = ui.label("").classes("text-sm font-bold text-amber-300")
             ui.space()
             totals = ui.label("").classes("text-sm")
+        with ui.row().classes(
+            "w-full items-center gap-2 rounded bg-red-100 px-3 py-2 text-red-900"
+        ) as stopped_row:
+            ui.icon("warning")
+            stopped_label = ui.label("").classes("text-sm")
         archive_label = ui.label("").classes("text-xs text-gray-500")
 
         with ui.row().classes("w-full items-start gap-4"):
@@ -156,6 +161,12 @@ def build(paths: Paths) -> None:
         def refresh() -> None:
             snap = model.snapshot(paths)
             status.set_text("running" if snap.running else "stopped")
+            stopped_row.set_visibility(not snap.running)
+            pending = len(snap.queue) + len(snap.inbox)
+            stopped_label.set_text(
+                "Dredge is not running - links wait in the inbox and nothing downloads. "
+                f"Start it (start-dredge.cmd); {pending} link(s) are waiting."
+            )
             paused_badge.set_text("PAUSED" if snap.paused else "")
             totals.set_text(
                 f"queue {len(snap.queue)}   failed {len(snap.fail)}   "

@@ -91,6 +91,7 @@ class Snapshot:
     running: bool = False
     pid: str = ""
     queue: tuple[str, ...] = ()
+    inbox: tuple[str, ...] = ()
     fail: tuple[str, ...] = ()
     skip: tuple[str, ...] = ()
     offline: tuple[str, ...] = ()
@@ -277,6 +278,7 @@ def snapshot(paths: Paths) -> Snapshot:
         running=running(paths),
         pid=lock_pid(paths),
         queue=tuple(read_lines(paths.queue)),
+        inbox=tuple(read_lines(paths.clip_inbox)),
         fail=tuple(read_lines(paths.fail)),
         skip=tuple(read_lines(paths.skip)),
         offline=tuple(read_lines(paths.offline)),

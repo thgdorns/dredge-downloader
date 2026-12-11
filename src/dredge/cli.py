@@ -624,7 +624,24 @@ def _start_capture(runtime: Runtime) -> clipboard.Capture | None:
             )
         print(f"{_ts()} {paint.cyan(message)}", flush=True)
 
-    capture = clipboard.Capture(runtime.paths.clipboard, on_added=_staged)
+    def _duplicates(urls: list[str]) -> None:
+        """A copy the file already has is dropped; say so instead of silence."""
+        if len(urls) == 1:
+            url = urls[0].split("\t")[0]
+            message = (
+                f"clipboard: {url} is already in clipboard.txt (not added twice)."
+            )
+        else:
+            message = (
+                f"clipboard: {len(urls)} URL(s) were already in clipboard.txt "
+                "(not added twice)."
+            )
+        print(f"{_ts()} {paint.yellow(message)}", flush=True)
+        state.write_clipboard_notice(runtime.paths, message)
+
+    capture = clipboard.Capture(
+        runtime.paths.clipboard, on_added=_staged, on_duplicate=_duplicates
+    )
     capture.start()
     message = (
         "clipboard capture on: a copied URL waits in clipboard.txt until you "

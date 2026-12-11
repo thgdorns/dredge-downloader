@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover - only when the optional extra is absent
 from ..config import Paths, Settings
 from ..engines import Engines
 from ..sites import MirrorTable, SiteRule, load_rules
-from ..state import migrate_clipboard
+from ..state import migrate_clipboard, read_clipboard_notice
 from ..urls import Knowledge
 from . import actions, model
 
@@ -280,6 +280,7 @@ def build(paths: Paths) -> None:
         ui.dark_mode(True)
         ui.add_head_html(_PAGE_CSS)
         shown: dict[str, object] = {"tail": ()}
+        notice_seen = read_clipboard_notice(paths)
 
         def handle_row(tab: str, args, key: str) -> None:
             row = args[0] if isinstance(args, (list, tuple)) else args
@@ -591,6 +592,7 @@ def build(paths: Paths) -> None:
                 view.update()
 
         def refresh() -> None:
+            nonlocal notice_seen
             snap = model.snapshot(paths)
             status_label.set_text("running" if snap.running else "stopped")
             paused_badge.set_visibility(snap.paused)
@@ -641,6 +643,12 @@ def build(paths: Paths) -> None:
                 if snap.run.tail != shown["tail"]:
                     log_box.set_content(_render_log(snap.run.tail))
                     shown["tail"] = snap.run.tail
+
+            notice = read_clipboard_notice(paths)
+            if notice != notice_seen:
+                notice_seen = notice
+                if notice[1]:
+                    ui.notify(notice[1], type="warning")
 
             if history["ready"] and not history["shown"]:
                 history_slice()

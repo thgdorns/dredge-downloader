@@ -134,13 +134,19 @@ class Capture:
     file at any time. Queuing is a separate, explicit step: the panel's Queue
     button moves a line into ``queue.txt``; nothing is downloaded because it was
     copied. ``on_added`` hears the URLs that were just written, for the console
-    line that says a copy was staged.
+    line that says a copy was staged. ``on_duplicate`` hears a URL the file
+    already holds, so a copy that was deliberately ignored can be named instead
+    of disappearing without a word.
     """
 
-    def __init__(self, inbox: str | Path, interval: float = 0.25, on_added=None) -> None:
+    def __init__(
+        self, inbox: str | Path, interval: float = 0.25,
+        on_added=None, on_duplicate=None,
+    ) -> None:
         self.inbox = Path(inbox)
         self.interval = interval
         self.on_added = on_added
+        self.on_duplicate = on_duplicate
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -164,7 +170,9 @@ class Capture:
                 # link may be copied again later: clipboard.txt keeps one line
                 # per link, like queue.txt.
                 known = set(read_lines(self.inbox))
-                fresh = [url for url in dict.fromkeys(urls) if url not in known]
+                unique = list(dict.fromkeys(urls))
+                fresh = [url for url in unique if url not in known]
+                duplicates = [url for url in unique if url in known]
                 if fresh:
                     try:
                         append_lines(self.inbox, fresh)
@@ -175,6 +183,9 @@ class Capture:
                             with contextlib.suppress(Exception):
                                 # a reporter fault must not stop the copy itself
                                 self.on_added(fresh)
+                if duplicates and self.on_duplicate:
+                    with contextlib.suppress(Exception):
+                        self.on_duplicate(duplicates)
             self._stop.wait(self.interval)
 
     def stop(self) -> None:

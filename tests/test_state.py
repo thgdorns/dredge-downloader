@@ -121,5 +121,25 @@ def test_edit_clipboard_with_an_empty_file_does_not_ask(tmp_path):
     assert moved == 0
 
 
+def test_the_clipboard_notice_round_trips(tmp_path):
+    from dredge.config import Paths
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    assert state.read_clipboard_notice(paths) == (0, "")
+
+    state.write_clipboard_notice(paths, "clipboard: a is already in clipboard.txt.")
+    stamp, text = state.read_clipboard_notice(paths)
+    assert stamp > 0
+    assert text == "clipboard: a is already in clipboard.txt."
+
+    state.write_clipboard_notice(
+        paths, "clipboard: 2 URL(s) are already in clipboard.txt."
+    )
+    assert state.read_clipboard_notice(paths)[1] == (
+        "clipboard: 2 URL(s) are already in clipboard.txt."
+    )
+
+
 
 

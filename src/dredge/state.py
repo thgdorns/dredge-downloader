@@ -129,6 +129,28 @@ def edit_clipboard(
     return len(lines)
 
 
+def write_clipboard_notice(paths: Paths, text: str) -> None:
+    """Record the last ignored copy so the panel can show it (one short line)."""
+    target = paths.clipboard_notice
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(text.strip() + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+
+def read_clipboard_notice(paths: Paths) -> tuple[int, str]:
+    """The last notice and its mtime; ``(0, "")`` when there is none."""
+    try:
+        stamp = paths.clipboard_notice.stat().st_mtime_ns
+        text = paths.clipboard_notice.read_text(encoding="utf-8").strip()
+    except OSError:
+        return 0, ""
+    return stamp, text
+
+
 def take_clipboard(path: str | Path) -> list[str]:
     """Take the clipboard file atomically (probe mode's explicit drain)."""
     p = Path(path)

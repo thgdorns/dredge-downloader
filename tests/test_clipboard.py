@@ -140,7 +140,10 @@ def test_a_url_already_in_the_file_is_not_staged_twice(tmp_path, monkeypatch):
     inbox = tmp_path / "clipboard.txt"
     inbox.write_text("https://example.com/a\n", encoding="utf-8")
     staged: list[list[str]] = []
-    capture = clipboard.Capture(inbox, interval=0.01, on_added=staged.append)
+    duplicates: list[list[str]] = []
+    capture = clipboard.Capture(
+        inbox, interval=0.01, on_added=staged.append, on_duplicate=duplicates.append
+    )
     capture.start()
     try:
         for _ in range(50):
@@ -150,6 +153,48 @@ def test_a_url_already_in_the_file_is_not_staged_twice(tmp_path, monkeypatch):
 
     assert inbox.read_text(encoding="utf-8").splitlines() == ["https://example.com/a"]
     assert staged == []
+    assert duplicates == [["https://example.com/a"], ["https://example.com/a"]]
+
+
+def test_a_mixed_batch_stages_the_new_url_and_reports_the_duplicate(
+    tmp_path, monkeypatch
+):
+    class FakeWatcher:
+        def __init__(self, interval: float = 0.25) -> None:
+            self.sent = False
+
+        def poll(self):
+            if self.sent:
+                return []
+            self.sent = True
+            return [
+                "https://example.com/a",
+                "https://example.com/b",
+                "https://example.com/b",
+            ]
+
+    monkeypatch.setattr(clipboard, "ClipboardWatcher", FakeWatcher)
+    inbox = tmp_path / "clipboard.txt"
+    inbox.write_text("https://example.com/a\n", encoding="utf-8")
+    staged: list[list[str]] = []
+    duplicates: list[list[str]] = []
+    capture = clipboard.Capture(
+        inbox, interval=0.01, on_added=staged.append, on_duplicate=duplicates.append
+    )
+    capture.start()
+    try:
+        for _ in range(50):
+            if staged and duplicates:
+                break
+            time.sleep(0.01)
+    finally:
+        capture.stop()
+
+    assert staged == [["https://example.com/b"]]
+    assert duplicates == [["https://example.com/a"]]
+    assert inbox.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/a", "https://example.com/b",
+    ]
 
 
 def test_a_url_copied_twice_in_one_burst_is_one_line(tmp_path, monkeypatch):

@@ -157,6 +157,11 @@ class Paths:
         return self.data / "clipboard.txt"
 
     @property
+    def clipboard_notice(self) -> Path:
+        """The last copy that was ignored as a duplicate, for the panel's toast."""
+        return self.data / "clipboard-notice.txt"
+
+    @property
     def paused(self) -> Path:
         return self.state / "paused"
 

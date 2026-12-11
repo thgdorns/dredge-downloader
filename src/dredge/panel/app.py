@@ -20,7 +20,9 @@ except ImportError:  # pragma: no cover - only when the optional extra is absent
     ui = None  # type: ignore[assignment]
     nicegui_run = None  # type: ignore[assignment]
 
-from ..config import Paths
+from ..config import Paths, Settings
+from ..sites import MirrorTable, SiteRule, load_rules
+from ..urls import Knowledge
 from . import actions, model
 
 _REFRESH = 1.0
@@ -30,7 +32,7 @@ _STOP_TIMEOUT = 60.0
 # row's own field; nothing is built (or sent) per row from Python.
 _URL_SLOT = """
 <q-td :props="props" style="max-width: 760px" :title="props.value">
-  <a :href="props.value" target="_blank" rel="noopener noreferrer"
+  <a v-if="props.value" :href="props.value" target="_blank" rel="noopener noreferrer"
      style="text-decoration:none" class="text-blue-4">{{ props.value }}</a>
 </q-td>
 """
@@ -45,6 +47,7 @@ _PAGE_CSS = """
 """
 
 _URL_COLUMN = {"name": "url", "label": "URL", "field": "url", "align": "left"}
+_FOLDER_COLUMN = {"name": "folder", "label": "folder", "field": "folder", "align": "left"}
 _ACTIONS_COLUMN = {"name": "actions", "label": "", "field": "actions", "align": "right"}
 
 
@@ -61,10 +64,17 @@ def _speed(bytes_per_second: float) -> str:
     return f"{value:.2f} MB/s" if value >= 1 else f"{bytes_per_second / 1024:.0f} KB/s"
 
 
-def _lane_rows(snap: model.Snapshot) -> list[dict]:
+def _lane_rows(snap: model.Snapshot, settings: Settings, lane_count: int) -> list[dict]:
+    """One row per configured lane; an idle lane is an empty row, not hidden."""
+    by_slot = {lane.slot: lane for lane in snap.lanes}
     rows = []
-    for lane in snap.lanes:
-        if not lane.active:
+    for slot in range(1, lane_count + 1):
+        lane = by_slot.get(slot)
+        if lane is None or not lane.active:
+            rows.append({
+                "slot": slot, "url": "", "folder": "", "engine": "", "progress": "",
+                "speed": "", "target": "",
+            })
             continue
         if lane.total:
             progress = f"{lane.percent:.0f}%  {_size(lane.done / 1e6)} / {_size(lane.total / 1e6)}"
@@ -75,21 +85,39 @@ def _lane_rows(snap: model.Snapshot) -> list[dict]:
         rows.append({
             "slot": lane.slot,
             "url": lane.url,
+            "folder": model.destination_name(lane.dest, settings),
             "engine": lane.engine,
             "progress": progress,
             "speed": _speed(lane.speed),
             "target": lane.target,
-            "verdict": lane.verdict,
         })
     return rows
 
 
-def _url_rows(urls: tuple[str, ...]) -> list[dict]:
-    return [{"url": url} for url in urls]
+def _url_rows(lines: tuple[str, ...], knowledge: Knowledge,
+              settings: Settings) -> list[dict]:
+    """Rows for a record list: the URL shown, the raw line kept for the actions."""
+    rows = []
+    for line in lines:
+        url = line.partition("\t")[0].strip()
+        rows.append({
+            "url": url,
+            "folder": model.folder_label(line, knowledge, settings),
+            "line": line,
+        })
+    return rows
 
 
 def build(paths: Paths) -> None:
     """Define the page; ``ui.run`` is the caller's job (:func:`main`)."""
+
+    settings = Settings.load(paths, dest_default=None, dest_flat=None)
+    knowledge = Knowledge(
+        rules=load_rules(str(paths.sites)),
+        global_rule=SiteRule(host="*"),
+        mirrors=MirrorTable(),
+    )
+    lane_count = max(1, min(16, int(settings.max_downloads or 1)))
 
     @ui.page("/")
     def index() -> None:
@@ -100,6 +128,7 @@ def build(paths: Paths) -> None:
         def handle_row(tab: str, args, key: str) -> None:
             row = args[0] if isinstance(args, (list, tuple)) else args
             url = (row or {}).get("url") or ""
+            line = (row or {}).get("line") or url
             if not url:
                 ui.notify("this row has no URL", type="warning")
                 return
@@ -109,18 +138,18 @@ def build(paths: Paths) -> None:
                         "lanes": paths.queue, "queue": paths.queue,
                         "fail": paths.fail, "skip": paths.skip,
                     }.get(tab)
-                    removed = bool(source) and actions.delete_line(paths, source, url)
+                    removed = bool(source) and actions.delete_line(paths, source, line)
                     done, kind = ("removed", "positive") if removed else (
                         "not in that list any more", "warning"
                     )
                 elif key == "skip":
-                    moved = actions.skip_one(paths, url)
+                    moved = actions.skip_one(paths, line)
                     done, kind = ("moved to skip", "positive") if moved else ("not found", "warning")
                 else:  # retry
                     source = {
                         "fail": paths.fail, "skip": paths.skip, "offline": paths.offline,
                     }.get(tab)
-                    moved = bool(source) and actions.retry_line(paths, source, url)
+                    moved = bool(source) and actions.retry_line(paths, source, line)
                     done, kind = ("back in the queue", "positive") if moved else (
                         "not found", "warning"
                     )
@@ -183,12 +212,12 @@ def build(paths: Paths) -> None:
                     [
                         {"name": "slot", "label": "#", "field": "slot", "align": "left"},
                         _URL_COLUMN,
+                        _FOLDER_COLUMN,
                         {"name": "engine", "label": "engine", "field": "engine", "align": "left"},
                         {"name": "progress", "label": "progress", "field": "progress",
                          "align": "left"},
                         {"name": "speed", "label": "speed", "field": "speed", "align": "left"},
                         {"name": "target", "label": "file", "field": "target", "align": "left"},
-                        {"name": "verdict", "label": "last", "field": "verdict", "align": "left"},
                         _ACTIONS_COLUMN,
                     ],
                     key="slot", tab="lanes",
@@ -203,23 +232,23 @@ def build(paths: Paths) -> None:
 
             with ui.tab_panel(queue_tab).classes("p-0"):
                 queue_table = table(
-                    [_URL_COLUMN, _ACTIONS_COLUMN], key="url", tab="queue",
+                    [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="url", tab="queue",
                     buttons=[("skip", "skip", "block"), ("delete", "delete", "delete")],
                 )
             with ui.tab_panel(fail_tab).classes("p-0"):
                 fail_table = table(
-                    [_URL_COLUMN, _ACTIONS_COLUMN], key="url", tab="fail",
+                    [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="url", tab="fail",
                     buttons=[("retry", "retry", "refresh"), ("skip", "skip", "block"),
                              ("delete", "delete", "delete")],
                 )
             with ui.tab_panel(skip_tab).classes("p-0"):
                 skip_table = table(
-                    [_URL_COLUMN, _ACTIONS_COLUMN], key="url", tab="skip",
+                    [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="url", tab="skip",
                     buttons=[("retry", "retry", "refresh"), ("delete", "delete", "delete")],
                 )
             with ui.tab_panel(offline_tab).classes("p-0"):
                 offline_table = table(
-                    [_URL_COLUMN, _ACTIONS_COLUMN], key="url", tab="offline",
+                    [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="url", tab="offline",
                     buttons=[("retry", "retry", "refresh")],
                 )
             with ui.tab_panel(history_tab).classes("p-0"):
@@ -284,12 +313,12 @@ def build(paths: Paths) -> None:
             close_button.enabled = snap.running
             pause_button.set_text("Resume" if snap.paused else "Pause")
 
-            set_rows(lanes_table, _lane_rows(snap))
+            set_rows(lanes_table, _lane_rows(snap, settings, lane_count))
             lanes_hint.set_visibility(not any(lane.active for lane in snap.lanes))
-            set_rows(queue_table, _url_rows(snap.queue))
-            set_rows(fail_table, _url_rows(snap.fail))
-            set_rows(skip_table, _url_rows(snap.skip))
-            set_rows(offline_table, _url_rows(snap.offline))
+            set_rows(queue_table, _url_rows(snap.queue, knowledge, settings))
+            set_rows(fail_table, _url_rows(snap.fail, knowledge, settings))
+            set_rows(skip_table, _url_rows(snap.skip, knowledge, settings))
+            set_rows(offline_table, _url_rows(snap.offline, knowledge, settings))
 
             if snap.run:
                 counts = "   ".join(

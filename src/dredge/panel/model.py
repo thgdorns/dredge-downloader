@@ -19,8 +19,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..config import Paths
+from ..config import Paths, Settings
 from ..records import read_lines
+from ..urls import Knowledge
 
 # Both engines print progress markers the lane log keeps verbatim:
 #   yt-dlp      "dredge-yt  <bytes> <total> <bytes/s>"
@@ -67,6 +68,7 @@ class Lane:
     engine: str = ""
     url: str = ""
     active: bool = False
+    dest: str = ""
     done: float = 0.0
     total: float = 0.0
     speed: float = 0.0
@@ -159,15 +161,26 @@ def read_lane(paths: Paths, slot: int) -> Lane | None:
             total = number(parts[2]) if len(parts) > 2 else 0.0
     target = Path(_read(paths.lane_target(slot)).strip()).name
     verdict = _read(paths.lane_result(slot)).strip()
+    dest = _read(paths.lane_dest(slot)).strip()
     if not engine and not target and not verdict:
         return None
+    # A lane is downloading while its log keeps being written *and* no verdict
+    # has been written after that last line: the result file is the finishing
+    # touch, so a lane that just completed does not linger as "active".
+    active = False
     try:
-        active = time.time() - paths.lane_log(slot).stat().st_mtime < _LANE_ACTIVE_SECONDS
+        log_mtime = paths.lane_log(slot).stat().st_mtime
     except OSError:
-        active = False
+        log_mtime = 0.0
+    if log_mtime and time.time() - log_mtime < _LANE_ACTIVE_SECONDS:
+        try:
+            result_mtime = paths.lane_result(slot).stat().st_mtime
+        except OSError:
+            result_mtime = 0.0
+        active = result_mtime <= log_mtime
     return Lane(
-        slot=slot, engine=engine, url=url, active=active, done=done, total=total,
-        speed=speed, target=target, verdict=verdict,
+        slot=slot, engine=engine, url=url, active=active, dest=dest, done=done,
+        total=total, speed=speed, target=target, verdict=verdict,
     )
 
 
@@ -275,6 +288,43 @@ def archive_last_row(paths: Paths) -> str:
     except OSError:
         return ""
     return ""
+
+
+def folder_label(line: str, knowledge: Knowledge | None, settings: Settings | None) -> str:
+    """Where a queue line lands: its tab suffix, else the site's destination.
+
+    "(default)" / "(porn)" name the destinations from ``dredge.conf``; a line
+    with ``URL<TAB>folder`` shows that folder instead (a URL in the suffix is
+    ignored, exactly as Dredge ignores it).
+    """
+    if settings is None:
+        return ""
+    url, _, spec = line.partition("\t")
+    text = spec.strip().strip("\"'").strip()
+    if text and "://" not in text:
+        return text
+    if knowledge is not None:
+        rule = knowledge.rule(url.strip())
+        if rule and rule.dest and rule.dest in settings.destinations:
+            return f"({rule.dest})"
+    return f"({settings.default_dest})"
+
+
+def destination_name(path: str, settings: Settings | None) -> str:
+    """The named destination a finished download's folder belongs to."""
+    if not path or settings is None:
+        return ""
+    target = Path(path)
+    best_name = ""
+    best_parts = -1
+    for name, dest in settings.destinations.items():
+        try:
+            target.relative_to(dest.path)
+        except ValueError:
+            continue
+        if len(dest.path.parts) > best_parts:
+            best_name, best_parts = name, len(dest.path.parts)
+    return f"({best_name})" if best_name else target.name
 
 
 def snapshot(paths: Paths) -> Snapshot:

@@ -3,8 +3,10 @@
 import os
 from pathlib import Path
 
-from dredge.config import Paths
+from dredge.config import Destination, Paths, Settings
 from dredge.panel import model
+from dredge.sites import MirrorTable, SiteRule, parse_rule
+from dredge.urls import Knowledge
 
 
 def root(tmp_path: Path) -> Paths:
@@ -71,6 +73,24 @@ def test_a_lane_is_active_only_while_it_writes(tmp_path):
     old = time.time() - 600
     os.utime(log, (old, old))
     assert model.read_lane(paths, 1).active is False
+
+
+def test_a_lane_that_just_finished_is_not_active(tmp_path):
+    """The verdict is the finishing touch: result newer than the last log line."""
+    import os
+    import time
+
+    paths = root(tmp_path)
+    log = paths.logs / "lane1.log"
+    log.write_text("dredge-yt 1 2 3\n", encoding="utf-8")
+    now = time.time()
+    os.utime(log, (now - 5, now - 5))
+    paths.lane_result(1).write_text("OK|yt-dlp", encoding="utf-8")
+    os.utime(paths.lane_result(1), (now, now))
+
+    lane = model.read_lane(paths, 1)
+    assert lane is not None
+    assert lane.active is False
 
 
 def test_lane_reads_gallery_dl_field_order(tmp_path):
@@ -185,3 +205,52 @@ def test_snapshot_collects_the_records_lanes_and_run(tmp_path):
     assert snap.offline == ("https://example.com/o1",)
     assert [lane.slot for lane in snap.lanes] == [1]
     assert snap.run is not None and snap.run.counts == {"OK": 1}
+
+
+def settings_for(tmp_path: Path) -> Settings:
+    return Settings(
+        root=tmp_path,
+        destinations={
+            "default": Destination("default", Path("E:/Downloads"), "creator"),
+            "porn": Destination("porn", Path("E:/OTR/porn"), "flat"),
+        },
+        default_dest="default",
+    )
+
+
+def knowledge_for() -> Knowledge:
+    rule = parse_rule("example.com dest=porn")
+    return Knowledge(
+        rules={rule.host: rule}, global_rule=SiteRule(host="*"), mirrors=MirrorTable()
+    )
+
+
+def test_folder_label_names_the_destination_or_the_tab_suffix(tmp_path):
+    settings = settings_for(tmp_path)
+    knowledge = knowledge_for()
+
+    assert model.folder_label("https://example.com/x", knowledge, settings) == "(porn)"
+    assert model.folder_label("https://other.com/x", knowledge, settings) == "(default)"
+    assert model.folder_label(
+        "https://other.com/x\tRicerice", knowledge, settings
+    ) == "Ricerice"
+    assert model.folder_label(
+        "https://other.com/x\tE:\\OTR\\porn", knowledge, settings
+    ) == "E:\\OTR\\porn"
+    # a URL in the suffix is not a folder (Dredge ignores it too)
+    assert model.folder_label(
+        "https://example.com/x\thttps://example.com/x", knowledge, settings
+    ) == "(porn)"
+
+
+def test_folder_label_without_settings_is_blank():
+    assert model.folder_label("https://example.com/x", None, None) == ""
+
+
+def test_destination_name_maps_a_finished_folder_back_to_its_destination(tmp_path):
+    settings = settings_for(tmp_path)
+
+    assert model.destination_name(r"E:\OTR\porn", settings) == "(porn)"
+    assert model.destination_name(r"E:\Downloads\creator", settings) == "(default)"
+    assert model.destination_name(r"D:\Elsewhere\folder", settings) == "folder"
+    assert model.destination_name("", settings) == ""

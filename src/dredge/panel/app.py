@@ -37,7 +37,7 @@ _STOP_TIMEOUT = 5.0
 # A clickable URL cell. Vue renders one of these per row, so the href is the
 # row's own field; nothing is built (or sent) per row from Python.
 _URL_SLOT = """
-<q-td :props="props" style="max-width: 760px" :title="props.value">
+<q-td :props="props" :title="props.value">
   <a v-if="props.value" :href="props.value" target="_blank" rel="noopener noreferrer"
      style="text-decoration:none" class="text-blue-4">{{ props.value }}</a>
 </q-td>
@@ -46,9 +46,31 @@ _URL_SLOT = """
 _PAGE_CSS = """
 <style>
   .nicegui-content { padding: 6px; gap: 6px; }
-  .q-table tbody td { padding: 1px 8px; font-size: 12px; white-space: nowrap; }
+  /* Fixed layout so the percentages below are honoured and the table always
+     fits the page; long URLs and file names wrap instead of scrolling. */
+  .q-table { table-layout: fixed; width: 100%; }
+  .q-table tbody td { padding: 1px 8px; font-size: 12px; white-space: normal;
+                      overflow-wrap: anywhere; }
   .q-table thead th { padding: 2px 8px; font-size: 11px; }
   .q-tab { min-height: 34px; }
+  .tbl-lanes th:nth-child(1) { width: 3%; }
+  .tbl-lanes th:nth-child(2) { width: 36%; }
+  .tbl-lanes th:nth-child(3) { width: 8%; }
+  .tbl-lanes th:nth-child(4) { width: 8%; }
+  .tbl-lanes th:nth-child(5) { width: 14%; }
+  .tbl-lanes th:nth-child(6) { width: 8%; }
+  .tbl-lanes th:nth-child(7) { width: 13%; }
+  .tbl-lanes th:nth-child(8) { width: 10%; }
+  .tbl-queue th:nth-child(1), .tbl-fail th:nth-child(1),
+  .tbl-skip th:nth-child(1), .tbl-offline th:nth-child(1) { width: 70%; }
+  .tbl-queue th:nth-child(2), .tbl-fail th:nth-child(2),
+  .tbl-skip th:nth-child(2), .tbl-offline th:nth-child(2) { width: 14%; }
+  .tbl-queue th:nth-child(3), .tbl-fail th:nth-child(3),
+  .tbl-skip th:nth-child(3), .tbl-offline th:nth-child(3) { width: 16%; }
+  .tbl-history th:nth-child(1) { width: 11%; }
+  .tbl-history th:nth-child(2) { width: 48%; }
+  .tbl-history th:nth-child(3) { width: 32%; }
+  .tbl-history th:nth-child(4) { width: 9%; }
 </style>
 """
 
@@ -240,7 +262,7 @@ def build(paths: Paths) -> None:
             view = ui.table(
                 columns=columns, rows=[], row_key=key,
                 pagination={"rowsPerPage": per_page},
-            ).props("dense flat").classes("w-full")
+            ).props("dense flat").classes(f"w-full tbl-{tab}")
             if any(column["name"] == "url" for column in columns):
                 view.add_slot("body-cell-url", _URL_SLOT)
             if buttons:

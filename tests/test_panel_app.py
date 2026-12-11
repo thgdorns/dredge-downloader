@@ -25,11 +25,11 @@ def test_a_line_without_a_url_is_escaped_only():
     assert _render_log(["a & b"]) == "a &amp; b"
 
 
-def test_log_warnings_render_first_in_amber():
-    rendered = _render_log(["a"], warnings=["mega.nz: its links wait until 23:21"])
+def test_a_wait_message_is_highlighted():
+    rendered = _render_log(["[02:26:44] mega.nz: its links wait until 02:31."])
 
     assert rendered.startswith('<span class="text-amber-3 font-bold">')
-    assert "mega.nz: its links wait until 23:21" in rendered
+    assert "mega.nz: its links wait until 02:31." in rendered
 
 
 def test_a_single_file_path_becomes_a_file_link():

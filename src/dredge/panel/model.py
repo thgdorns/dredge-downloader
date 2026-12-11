@@ -17,7 +17,6 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from pathlib import Path
 
 from ..config import Paths, Settings
@@ -46,8 +45,6 @@ _VERDICT = re.compile(
     r"(OK|PARTIAL|FAILED|OFFLINE|PARKED|DEFER|QUOTA|PRIVATE|EMPTY|PREVIEW|PENDING|AUTH|INVALID)\b"
 )
 _FINISHED = re.compile(r"Finished in")
-# "[22:21:30] QUOTA|mega.nz  https://..." - the host's links wait a fixed window.
-_QUOTA_LINE = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\]\s+QUOTA\|(\S+)")
 # Clipboard echoes and the run-log path are noise in a status pane.
 _NOISE = re.compile(r"clipboard:|Run log:")
 _UNITS = {"k": 1024.0, "m": 1024.0**2, "g": 1024.0**3, "t": 1024.0**4}
@@ -102,7 +99,6 @@ class RunInfo:
     counts: dict[str, int] | None = None
     finished: bool = False
     tail: tuple[str, ...] = ()
-    waits: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -249,38 +245,13 @@ def newest_run(paths: Paths) -> Path | None:
     return logs[-1] if logs else None
 
 
-def _run_datetime(started: str, clock: str) -> datetime | None:
-    """The run's date with a line's wall-clock time (a run can cross midnight)."""
-    tz = datetime.now().astimezone().tzinfo
-    try:
-        base = datetime.strptime(started, "%Y-%m-%d %H:%M:%S").replace(tzinfo=tz)
-        moment = datetime.strptime(clock, "%H:%M:%S").replace(tzinfo=tz)
-    except ValueError:
-        return None
-    candidate = base.replace(hour=moment.hour, minute=moment.minute, second=moment.second)
-    if candidate < base:
-        candidate += timedelta(days=1)
-    return candidate
-
-
-def read_run(
-    path: Path, tail: int = 12, quota_minutes: float = 60.0,
-    now: datetime | None = None,
-) -> RunInfo:
-    """Parse a run log: header, verdict counts, last lines, quota waits.
-
-    The engine keeps its per-host quota window in memory only, so the panel
-    reconstructs "host: its links wait until HH:MM" from the QUOTA verdict and
-    the configured window - that is the sentence a person needs when Resume is
-    on and nothing downloads.
-    """
+def read_run(path: Path, tail: int = 12) -> RunInfo:
+    """Parse a run log: header, verdict counts and the last meaningful lines."""
     counts: dict[str, int] = {}
     started = ""
     queued = 0
     finished = False
     lines: list[str] = []
-    waits: dict[str, str] = {}
-    current = now or datetime.now().astimezone()
     for line in _read(path).splitlines():
         text = line.strip()
         if not text:
@@ -293,21 +264,13 @@ def read_run(
         verdict = _VERDICT.match(line)
         if verdict:
             counts[verdict.group(1)] = counts.get(verdict.group(1), 0) + 1
-        quota = _QUOTA_LINE.match(line)
-        if quota and started:
-            when = _run_datetime(started, f"{quota.group(1)}:{quota.group(2)}:{quota.group(3)}")
-            if when is not None:
-                until = when + timedelta(minutes=quota_minutes)
-                if until > current:
-                    host = quota.group(4)
-                    waits[host] = f"{host}: its links wait until {until:%H:%M}"
         if _FINISHED.search(line):
             finished = True
         if not _NOISE.search(text):
             lines.append(text)
     return RunInfo(
         name=path.name, started=started, queued=queued, counts=counts,
-        finished=finished, tail=tuple(lines[-tail:]), waits=tuple(waits.values()),
+        finished=finished, tail=tuple(lines[-tail:]),
     )
 
 
@@ -399,7 +362,7 @@ def destination_name(path: str, settings: Settings | None) -> str:
     return f"({best_name})" if best_name else target.name
 
 
-def snapshot(paths: Paths, quota_minutes: float = 60.0) -> Snapshot:
+def snapshot(paths: Paths) -> Snapshot:
     """Read everything the panel shows in one pass. Cheap: small files only."""
     lanes = tuple(
         lane for slot in lane_slots(paths) if (lane := read_lane(paths, slot)) is not None
@@ -423,7 +386,7 @@ def snapshot(paths: Paths, quota_minutes: float = 60.0) -> Snapshot:
         skip=tuple(read_lines(paths.skip)),
         offline=tuple(read_lines(paths.offline)),
         lanes=lanes,
-        run=read_run(run_path, quota_minutes=quota_minutes) if run_path else None,
+        run=read_run(run_path) if run_path else None,
         archive_rows=archive_rows(paths),
         archive_bytes=archive_bytes,
         archive_last=archive_last_row(paths),

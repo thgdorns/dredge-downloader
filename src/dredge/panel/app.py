@@ -59,6 +59,8 @@ _ACTIONS_COLUMN = {"name": "actions", "label": "", "field": "actions", "align": 
 _URL_TOKEN = re.compile(r"https?://[^\s<>\"']+")
 # "-> 40 files in E:\Downloads\creator" from the engine's multi-file summary.
 _MULTI = re.compile(r"^(\d+) files in (.+)$")
+# The engine's own wait messages, highlighted in the log pane.
+_HIGHLIGHT = ("wait until", "out of quota", "quota window over", "free to download again")
 
 
 def _linkify(text: str) -> str:
@@ -103,24 +105,24 @@ def _file_link(tail: str) -> str:
     )
 
 
-def _render_log(lines: tuple[str, ...] | list[str],
-                warnings: tuple[str, ...] | list[str] = ()) -> str:
-    """Run-log lines as escaped HTML with URLs, files and folders as real links.
+def _render_log(lines: tuple[str, ...] | list[str]) -> str:
+    """Run-log lines as escaped HTML: URLs blue, files/folders white links.
 
-    ``warnings`` (the reconstructed "host: its links wait until HH:MM" lines) are
-    rendered first, in amber, because that is the answer to "why is nothing
-    downloading while Resume is on?".
+    The engine's wait messages ("host: its links wait until HH:MM", "out of
+    quota") are highlighted, because they answer "why is nothing downloading
+    while Resume is on?".
     """
-    rendered: list[str] = [
-        f'<span class="text-amber-3 font-bold">{html_lib.escape(warning)}</span>'
-        for warning in warnings
-    ]
+    rendered: list[str] = []
     for line in lines:
         if " -> " in line:
             head, tail = line.rsplit(" -> ", 1)
             rendered.append(f"{_linkify(head)} -> {_file_link(tail)}")
+            continue
+        body = _linkify(line)
+        if any(marker in line for marker in _HIGHLIGHT):
+            rendered.append(f'<span class="text-amber-3 font-bold">{body}</span>')
         else:
-            rendered.append(_linkify(line))
+            rendered.append(body)
     return "<br>".join(rendered)
 
 
@@ -468,7 +470,7 @@ def build(paths: Paths) -> None:
                 view.update()
 
         def refresh() -> None:
-            snap = model.snapshot(paths, quota_minutes=settings.quota_block_minutes)
+            snap = model.snapshot(paths)
             status_label.set_text("running" if snap.running else "stopped")
             paused_badge.set_visibility(snap.paused)
             stopped_row.set_visibility(not snap.running)
@@ -513,9 +515,9 @@ def build(paths: Paths) -> None:
                     f"queued {snap.run.queued}   {counts}"
                     f"{'   finished' if snap.run.finished else '   running'}"
                 )
-                if (snap.run.tail, snap.run.waits) != shown["tail"]:
-                    log_box.set_content(_render_log(snap.run.tail, snap.run.waits))
-                    shown["tail"] = (snap.run.tail, snap.run.waits)
+                if snap.run.tail != shown["tail"]:
+                    log_box.set_content(_render_log(snap.run.tail))
+                    shown["tail"] = snap.run.tail
 
             if history["ready"] and not history["shown"]:
                 history_slice()

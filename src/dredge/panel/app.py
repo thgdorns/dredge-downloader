@@ -323,13 +323,14 @@ def build(paths: Paths) -> None:
         notice_seen = read_clipboard_notice(paths)
 
         async def edit_records(action):
-            """Run a record removal without making the user pause Dredge.
+            """Run a queue removal without making the user pause Dredge.
 
             The pass notices ``state/paused`` within one loop tick, writes the
-            queue/fold once and then leaves fail.txt, skip.txt and offline.txt
-            alone for the rest of the pass. Wait for that freeze, apply the
-            edit, and resume only when this helper was the one that paused.
-            Appends (retry, queue) never come here; they are safe live.
+            queue once and then leaves the record files alone for the rest of
+            the pass. Wait for that freeze, apply the edit, and resume only when
+            this helper was the one that paused. Record-file edits (fail, skip,
+            offline) do not come here: they use the writer lock and are safe
+            live.
             """
             if not model.running(paths) or paths.paused.exists():
                 return action()
@@ -363,16 +364,24 @@ def build(paths: Paths) -> None:
                             "fail": paths.fail, "skip": paths.skip,
                             "offline": paths.offline,
                         }.get(tab)
-                        removed = bool(source) and await edit_records(
-                            lambda: actions.delete_line(paths, source, line)
-                        )
+                        if source == paths.queue:
+                            removed = bool(source) and await edit_records(
+                                lambda: actions.delete_line(paths, source, line)
+                            )
+                        else:
+                            removed = bool(source) and actions.delete_line(
+                                paths, source, line
+                            )
                     done, kind = ("removed", "positive") if removed else (
                         "not in that list any more", "warning"
                     )
                 elif key == "skip":
-                    moved = await edit_records(
-                        lambda: actions.skip_one(paths, line)
-                    )
+                    if tab in ("queue", "lanes"):
+                        moved = await edit_records(
+                            lambda: actions.skip_one(paths, line)
+                        )
+                    else:
+                        moved = actions.skip_one(paths, line)
                     done, kind = ("moved to skip", "positive") if moved else ("not found", "warning")
                 else:  # retry
                     source = {
@@ -452,21 +461,17 @@ def build(paths: Paths) -> None:
                     "window.scrollTo({top: 0, behavior: 'smooth'})"
                 )
 
-        async def fail_all(key: str) -> None:
+        def fail_all(key: str) -> None:
             """Retry, skip or delete every line in fail.txt."""
             try:
                 if key == "retry":
                     moved = actions.retry_failed(paths)
                     done = f"{moved} link(s) moved to queue.txt"
                 elif key == "skip":
-                    moved = await edit_records(
-                        lambda: actions.skip_all_failed(paths)
-                    )
+                    moved = actions.skip_all_failed(paths)
                     done = f"{moved} link(s) moved to skip.txt"
                 else:
-                    moved = await edit_records(
-                        lambda: actions.delete_all_failed(paths)
-                    )
+                    moved = actions.delete_all_failed(paths)
                     done = f"{moved} link(s) removed from fail.txt"
             except actions.PanelError as exc:
                 ui.notify(str(exc), type="negative")
@@ -477,16 +482,14 @@ def build(paths: Paths) -> None:
                 ui.notify(done, type="positive")
             refresh()
 
-        async def skipped_all(key: str) -> None:
+        def skipped_all(key: str) -> None:
             """Retry or delete every line in skip.txt."""
             try:
                 if key == "retry":
                     moved = actions.retry_skipped(paths)
                     done = f"{moved} link(s) moved to queue.txt"
                 else:
-                    moved = await edit_records(
-                        lambda: actions.delete_all_skipped(paths)
-                    )
+                    moved = actions.delete_all_skipped(paths)
                     done = f"{moved} link(s) removed from skip.txt"
             except actions.PanelError as exc:
                 ui.notify(str(exc), type="negative")

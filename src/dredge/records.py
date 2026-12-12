@@ -8,12 +8,54 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
+import threading
 from collections.abc import Iterable
 from pathlib import Path
 
 from .urls import Knowledge
 
 _UTF8 = "utf-8"
+_THREAD_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _locked(path: Path):
+    """Serialize writers to one record file across threads and processes.
+
+    The lock is a sibling ``.lock`` file holding one byte. Both the engine's
+    appends and the panel's removals take it, so a removal cannot rewrite the
+    file between an append's read and write and lose that line. ``msvcrt``
+    locks are per process, hence the thread lock around them.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    with _THREAD_LOCK:
+        handle = lock.open("a+b")
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                if sys.platform == "win32":
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
 
 
 def read_lines(path: str | Path) -> list[str]:
@@ -28,25 +70,31 @@ def read_lines(path: str | Path) -> list[str]:
     return out
 
 
+def _write_unlocked(path: Path, text: str) -> None:
+    """Write ``text`` to a sibling temp and replace; the caller holds the lock."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding=_UTF8, newline="")
+        os.replace(tmp, path)
+    except OSError:
+        path.write_text(text, encoding=_UTF8, newline="")
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
 def write_lines(path: str | Path, lines: Iterable[str]) -> None:
     """Rewrite a record file as CRLF, UTF-8 without BOM (the legacy format).
 
     Written to a sibling ``.tmp`` and replaced, so a kill in the middle of a
     rewrite cannot leave a truncated queue. When the replace fails (an editor
     holding the file open without delete sharing), the old in-place write is the
-    fallback.
+    fallback. The writer lock serializes this with appends and removals.
     """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     text = "".join(line + "\r\n" for line in lines)
-    tmp = p.with_name(p.name + ".tmp")
-    try:
-        tmp.write_text(text, encoding=_UTF8, newline="")
-        os.replace(tmp, p)
-    except OSError:
-        p.write_text(text, encoding=_UTF8, newline="")
-        with contextlib.suppress(OSError):
-            tmp.unlink()
+    with _locked(p):
+        _write_unlocked(p, text)
 
 
 def append_lines(path: str | Path, lines: Iterable[str]) -> int:
@@ -56,10 +104,31 @@ def append_lines(path: str | Path, lines: Iterable[str]) -> int:
         return 0
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("a", encoding=_UTF8, newline="") as fh:
+    with _locked(p), p.open("a", encoding=_UTF8, newline="") as fh:
         for line in keep:
             fh.write(line.strip() + "\r\n")
     return len(keep)
+
+
+def remove_lines(path: str | Path, lines: Iterable[str]) -> bool:
+    """Remove exact lines under the writer lock; ``False`` if none were there.
+
+    Reads and rewrites while holding the same lock the engine's appends use, so
+    a line appended concurrently is kept rather than overwritten.
+    """
+    p = Path(path)
+    wanted = {line.strip() for line in lines if line.strip()}
+    if not wanted:
+        return False
+    with _locked(p):
+        if not p.exists():
+            return False
+        current = read_lines(p)
+        kept = [line for line in current if line not in wanted]
+        if len(kept) == len(current):
+            return False
+        _write_unlocked(p, "".join(line + "\r\n" for line in kept))
+        return True
 
 
 def load_set(path: str | Path) -> set[str]:

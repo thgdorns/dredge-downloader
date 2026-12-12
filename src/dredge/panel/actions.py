@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 
 from ..config import Paths
-from ..records import append_lines, read_lines, write_lines
+from ..records import append_lines, read_lines, remove_lines, write_lines
 from . import model
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -48,26 +48,24 @@ class PanelError(RuntimeError):
 
 
 def _guard(paths: Paths) -> None:
-    """Refuse a *removal* while a pass would rewrite the file from memory.
+    """Refuse a queue removal while a pass dispatches from its memory.
 
-    Appends are fine (the pass adopts them); taking a line out is not, because
-    the pass still holds the link and would put it back at the next rewrite.
+    Appends are fine (the pass adopts them); taking a queued line out is not,
+    because the pass still holds the link in its pending list and would start it
+    anyway, then rewrite the queue. Record files (fail/skip/offline) do not have
+    that problem: the engine only appends to them, and the writer lock keeps the
+    removal and an append from losing each other.
     """
     if not paths.paused.exists() and model.running(paths):
         raise PanelError(
-            "pause Dredge first: a running pass still holds this link in memory "
-            "and would put it back when it rewrites queue.txt"
+            "pause Dredge first: a running pass still holds this queued link in "
+            "memory and would start it anyway"
         )
 
 
 def _take(path: Path, line: str) -> bool:
     """Remove one exact line from a record file; ``False`` when it is not there."""
-    lines = read_lines(path)
-    if line not in lines:
-        return False
-    lines.remove(line)
-    write_lines(path, lines)
-    return True
+    return remove_lines(path, [line])
 
 
 def add_links(paths: Paths, text: str) -> int:
@@ -127,7 +125,7 @@ def queue_all_clipboard(paths: Paths) -> tuple[int, int]:
         moved.append(line)
     if moved:
         append_lines(paths.queue, moved)
-    write_lines(paths.clipboard, [])
+    remove_lines(paths.clipboard, lines)
     return len(moved), skipped
 
 
@@ -136,7 +134,7 @@ def delete_all_clipboard(paths: Paths) -> int:
     lines = read_lines(paths.clipboard)
     if not lines:
         return 0
-    write_lines(paths.clipboard, [])
+    remove_lines(paths.clipboard, lines)
     return len(lines)
 
 
@@ -167,7 +165,7 @@ def retry_failed(paths: Paths) -> int:
     if not lines:
         return 0
     append_lines(paths.queue, lines)
-    write_lines(paths.fail, [])
+    remove_lines(paths.fail, lines)
     return len(lines)
 
 
@@ -177,18 +175,16 @@ def retry_skipped(paths: Paths) -> int:
     if not lines:
         return 0
     append_lines(paths.queue, lines)
-    write_lines(paths.skip, [])
+    remove_lines(paths.skip, lines)
     return len(lines)
 
 
 def skip_all_failed(paths: Paths) -> int:
     """Move every failed link into ``skip.txt`` (never retried); returns the count.
 
-    A link already in skip.txt is not appended again. Removing fail lines while
-    a pass could still add to that file needs the pause guard, like the row
-    buttons.
+    A link already in skip.txt is not appended again. Removing the moved lines
+    (not clearing the file) keeps a failure the engine appends concurrently.
     """
-    _guard(paths)
     lines = read_lines(paths.fail)
     if not lines:
         return 0
@@ -196,13 +192,12 @@ def skip_all_failed(paths: Paths) -> int:
     fresh = [line for line in lines if line not in known]
     if fresh:
         append_lines(paths.skip, fresh)
-    write_lines(paths.fail, [])
+    remove_lines(paths.fail, lines)
     return len(lines)
 
 
 def delete_all_failed(paths: Paths) -> int:
     """Clear fail.txt without recording the links; returns the count."""
-    _guard(paths)
     lines = read_lines(paths.fail)
     if not lines:
         return 0
@@ -212,7 +207,6 @@ def delete_all_failed(paths: Paths) -> int:
 
 def delete_all_skipped(paths: Paths) -> int:
     """Clear skip.txt without queueing anything; returns the count."""
-    _guard(paths)
     lines = read_lines(paths.skip)
     if not lines:
         return 0
@@ -238,14 +232,24 @@ def retry_one(paths: Paths, line: str) -> bool:
 
 
 def delete_line(paths: Paths, source: Path, line: str) -> bool:
-    """Drop a single line from a record file without recording it anywhere."""
-    _guard(paths)
+    """Drop a single line from a record file without recording it anywhere.
+
+    Only a queued link needs the pause guard; fail/skip/offline are append-only
+    for the engine and the writer lock makes the removal safe live.
+    """
+    if source == paths.queue:
+        _guard(paths)
     return _take(source, line)
 
 
 def skip_one(paths: Paths, line: str) -> bool:
-    """Move a single queue or failed line into ``skip.txt`` (never retried)."""
-    _guard(paths)
+    """Move a single queue or failed line into ``skip.txt`` (never retried).
+
+    A queued link is the one case the pass dispatches from memory, so it keeps
+    the pause guard; a failed line can be skipped live.
+    """
+    if line in read_lines(paths.queue):
+        _guard(paths)
     if not (_take(paths.queue, line) or _take(paths.fail, line)):
         return False
     append_lines(paths.skip, [line])

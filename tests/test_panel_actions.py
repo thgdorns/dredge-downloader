@@ -124,15 +124,14 @@ def test_skip_all_failed_moves_every_line_without_duplicates(tmp_path):
     ]
 
 
-def test_skip_all_failed_requires_a_pause_while_running(tmp_path):
+def test_skip_all_failed_works_while_a_pass_runs(tmp_path):
     paths = root(tmp_path)
     paths.fail.write_text("https://example.com/f1\n", encoding="utf-8")
     paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
 
-    with pytest.raises(actions.PanelError):
-        actions.skip_all_failed(paths)
-
-    assert paths.fail.read_text(encoding="utf-8").strip() == "https://example.com/f1"
+    assert actions.skip_all_failed(paths) == 1
+    assert paths.fail.read_text(encoding="utf-8").strip() == ""
+    assert paths.skip.read_text(encoding="utf-8").strip() == "https://example.com/f1"
 
 
 def test_delete_all_failed_clears_the_file(tmp_path):
@@ -146,15 +145,13 @@ def test_delete_all_failed_clears_the_file(tmp_path):
     assert actions.delete_all_failed(paths) == 0
 
 
-def test_delete_all_failed_requires_a_pause_while_running(tmp_path):
+def test_delete_all_failed_works_while_a_pass_runs(tmp_path):
     paths = root(tmp_path)
     paths.fail.write_text("https://example.com/f1\n", encoding="utf-8")
     paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
 
-    with pytest.raises(actions.PanelError):
-        actions.delete_all_failed(paths)
-
-    assert paths.fail.read_text(encoding="utf-8").strip() == "https://example.com/f1"
+    assert actions.delete_all_failed(paths) == 1
+    assert paths.fail.read_text(encoding="utf-8").strip() == ""
 
 
 def test_delete_all_skipped_clears_the_file(tmp_path):
@@ -168,15 +165,13 @@ def test_delete_all_skipped_clears_the_file(tmp_path):
     assert actions.delete_all_skipped(paths) == 0
 
 
-def test_delete_all_skipped_requires_a_pause_while_running(tmp_path):
+def test_delete_all_skipped_works_while_a_pass_runs(tmp_path):
     paths = root(tmp_path)
     paths.skip.write_text("https://example.com/s1\n", encoding="utf-8")
     paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
 
-    with pytest.raises(actions.PanelError):
-        actions.delete_all_skipped(paths)
-
-    assert paths.skip.read_text(encoding="utf-8").strip() == "https://example.com/s1"
+    assert actions.delete_all_skipped(paths) == 1
+    assert paths.skip.read_text(encoding="utf-8").strip() == ""
 
 
 def test_queue_clipboard_moves_one_line_into_the_queue(tmp_path):
@@ -306,6 +301,20 @@ def test_retry_one_works_while_a_pass_runs_but_removals_wait(tmp_path):
     ]
     with pytest.raises(actions.PanelError):
         actions.skip_one(paths, "https://example.com/q1")
+
+
+def test_record_rows_can_be_deleted_and_skipped_while_a_pass_runs(tmp_path):
+    paths = root(tmp_path)
+    paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
+    paths.fail.write_text(
+        "https://example.com/f1\nhttps://example.com/f2\n", encoding="utf-8"
+    )
+
+    assert actions.delete_line(paths, paths.fail, "https://example.com/f1") is True
+    assert actions.skip_one(paths, "https://example.com/f2") is True
+
+    assert paths.fail.read_text(encoding="utf-8").strip() == ""
+    assert paths.skip.read_text(encoding="utf-8").strip() == "https://example.com/f2"
 
 
 def test_start_engine_spawns_the_launcher_and_returns_its_pid(tmp_path, monkeypatch):

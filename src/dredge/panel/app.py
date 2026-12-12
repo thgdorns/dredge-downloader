@@ -614,7 +614,7 @@ def build(paths: Paths) -> None:
             with ui.tab_panel(history_tab).classes("p-0"):
                 with ui.row().classes("w-full items-center gap-2 p-2"):
                     history_search = ui.input(
-                        placeholder="filter URL or file name",
+                        placeholder="filter URL, file, folder or date",
                         on_change=lambda _: history_search_changed(),
                     ).props("dense outlined clearable").classes("w-96")
                     history_status = ui.label("loading archive...").classes("text-xs opacity-70")
@@ -629,7 +629,7 @@ def build(paths: Paths) -> None:
                         {"name": "time", "label": "date", "field": "time", "align": "left"},
                         _URL_COLUMN,
                         {"name": "names", "label": "files", "field": "names", "align": "left"},
-                        {"name": "author", "label": "author", "field": "author", "align": "left"},
+                        {"name": "folder", "label": "folder", "field": "folder", "align": "left"},
                     ],
                     key="url", tab="history", buttons=[], per_page=0, pager=False,
                 )
@@ -656,7 +656,8 @@ def build(paths: Paths) -> None:
             if query:
                 filtered = [
                     row for row in rows
-                    if query in row[1].lower() or query in row[2].lower()
+                    if (query in row[0].lower() or query in row[1].lower()
+                        or query in row[2].lower() or query in row[4].lower())
                 ]
             else:
                 filtered = list(rows)
@@ -666,7 +667,7 @@ def build(paths: Paths) -> None:
             history["page"] = page
             chunk = filtered[page * per_page:(page + 1) * per_page]
             history_table.rows = [
-                {"time": row[0], "url": row[1], "names": row[2], "author": row[4]}
+                {"time": row[0], "url": row[1], "names": row[2], "folder": row[4]}
                 for row in chunk
             ]
             history_table.update()

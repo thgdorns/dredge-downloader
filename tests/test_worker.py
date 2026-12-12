@@ -2598,3 +2598,30 @@ def test_an_e_hentai_image_link_means_only_its_own_page():
     assert page_from_fragment("https://exhentai.org/g/4298993/0a285f5372/") is None
     # another site's /s/ path is not an e-hentai page
     assert page_from_fragment("https://example.com/s/abcdef/1-2") is None
+
+
+def test_an_iwara_not_found_is_offline_not_a_login_wall(tmp_path, monkeypatch):
+    """A logged-in iwara API answers errors.notFound for a deleted video."""
+    verdict, _ = run(
+        tmp_path, monkeypatch,
+        {"yt": {"rc": 1, "text": (
+            "ERROR: [iwara] r8gywcr2ekhd1lgr2: Iwara says: errors.notFound"
+        )}},
+        url="https://www.iwara.tv/video/r8gywcr2ekhd1lgr2",
+    )
+
+    assert verdict == "OFFLINE"
+
+
+def test_an_iwara_login_hint_on_a_dead_video_is_offline(tmp_path, monkeypatch):
+    """Logged out, yt-dlp words the same 404 as 'Video may need login to view'."""
+    verdict, _ = run(
+        tmp_path, monkeypatch,
+        {"yt": {"rc": 1, "text": (
+            "ERROR: [iwara] r8gywcr2ekhd1lgr2: Video may need login to view. "
+            "Use --username and --password (iwara) to provide account credentials"
+        )}},
+        url="https://www.iwara.tv/video/r8gywcr2ekhd1lgr2",
+    )
+
+    assert verdict == "OFFLINE"

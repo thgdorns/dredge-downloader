@@ -2638,3 +2638,28 @@ def test_an_iwara_processing_video_is_offline(tmp_path, monkeypatch):
     )
 
     assert verdict == "OFFLINE"
+
+
+def test_a_text_only_post_keeps_its_description_and_parks(tmp_path, monkeypatch):
+    """gallery-dl exits 0 and writes nothing; the post text is the download."""
+    url = "https://pawchive.pw/patreon/user/19506050/post/121480171"
+    info = {
+        "id": "121480171",
+        "title": "A text-only update",
+        "content": "<p>Hello <b>world</b>.</p>",
+        "published": "2026-12-01T12:00:00",
+    }
+
+    verdict, root = run(
+        tmp_path, monkeypatch,
+        {"gdl": {"rc": 0, "text": "", "info": info, "info_dir": "121480171"}},
+        rule=parse_rule("pawchive.pw description"),
+        url=url,
+    )
+
+    assert verdict == "EMPTY|gallery-dl"
+    descriptions = list(root.rglob("*.description"))
+    assert len(descriptions) == 1
+    text = descriptions[0].read_text(encoding="utf-8")
+    assert "A text-only update" in text
+    assert "Hello world." in text

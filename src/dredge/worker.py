@@ -1376,12 +1376,12 @@ class Worker:
         elif (
             exit_ok and not gdl_err and not playlist and not media and not skipped
             and not result.engine
-            and made and not _PENDING_LINE.search(out)
+            and not _PENDING_LINE.search(out)
             and not _PREVIEW_LINE.search(out)
         ):
             # The post has no files at all (an announcement, a text-only
-            # update): gallery-dl writes the metadata and exits 0, and the text
-            # is the whole download. Record nothing as a file and park the link
+            # update): gallery-dl writes nothing and exits 0. The text is the
+            # whole download, so write the description and park the link
             # instead of calling it a success with an empty file list.
             self._lane(
                 "[gallery-dl] this post has no files - keeping its text and "

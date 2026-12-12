@@ -465,6 +465,25 @@ class Knowledge:
         mirrored = target + (sep + rest if sep else "")
         return tuple(dict.fromkeys(k for k in (canonical, mirrored) if k))
 
+    def whole_post_keys(self, url: str) -> tuple[str, ...]:
+        """Canonical keys of the whole post, without the page selection.
+
+        Only rules with ``playlist=user`` and no default ``page`` qualify: there
+        a bare post URL downloads every attachment, so a ``#?page=N`` link is a
+        subset of the same download. Pixiv's bare link means page 1, and
+        e-hentai's page list is part of the link's identity, so they return an
+        empty tuple and keep their page-level plans.
+        """
+        rule = self.rule(url)
+        if not rule or rule.playlist != "user" or rule.page:
+            return ()
+        bases: list[str] = []
+        for key in self.keys(url):
+            base = re.sub(r"[?&]page=[0-9][0-9,-]*$", "", key)
+            if base and base not in bases:
+                bases.append(base)
+        return tuple(bases)
+
     def dl_url(self, url: str) -> str:
         rule = self.rule(url)
         return dl_url(

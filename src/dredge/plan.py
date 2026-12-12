@@ -89,6 +89,10 @@ def build_plan(
     # `/en/artworks/<id>`); canon keeps the language prefix, so only the site
     # id says they are one download.
     idents: set[str] = set()
+    # Lines that survived every record/duplicate check. The page-vs-post pass
+    # below runs on these, not on the raw queue, so a parked or recorded post
+    # never hides a page that is queued on its own.
+    kept: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
     for raw in urls:
         url, spec = split_line(raw)
         if not url or url.startswith("#"):
@@ -144,7 +148,26 @@ def build_plan(
         unique.update(keys)
         if ident:
             idents.add(ident)
-        plan.urls.append(with_spec(url, spec))
+        kept.append((with_spec(url, spec), keys, knowledge.whole_post_keys(url)))
+
+    # A whole post queued in this same plan fetches every attachment, so a page
+    # link of that post is the same download. A recorded whole-post row is not
+    # enough (it can be partial), which is why this looks only at ``kept``.
+    whole_posts = {
+        base
+        for _, keys, bases in kept
+        if bases and set(bases) == set(keys)
+        for base in bases
+    }
+    for line, keys, bases in kept:
+        if (
+            bases
+            and set(bases) != set(keys)
+            and any(base in whole_posts for base in bases)
+        ):
+            plan.duplicates += 1
+            continue
+        plan.urls.append(line)
     return plan
 
 

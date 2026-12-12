@@ -99,6 +99,16 @@ def test_twin_links_in_one_queue_collapse_to_one_line():
     assert result.duplicates == 3
 
 
+def test_a_queued_mirror_post_covers_a_page_of_the_twin():
+    for page_url, post_url in (
+        (KEM + "#?page=1", PAW),
+        (PAW + "#?page=1", KEM),
+    ):
+        result = plan([page_url, post_url], set())
+        assert result.urls == [post_url], (page_url, post_url, result)
+        assert result.duplicates == 1, (page_url, post_url, result)
+
+
 def test_profile_download_records_posts_not_the_profile_url(tmp_path):
     k = knowledge()
     paths = Paths(tmp_path)

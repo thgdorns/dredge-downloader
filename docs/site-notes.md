@@ -58,6 +58,12 @@ engines see it).
 - **The archive key is the file, not the post**: `patreon_<user>_<post>_<n>`.
   Post-level rows come from `postid=`/`posturl=` splitting a crawl into one row
   per post, which is what makes a re-queue of a creator page add only new posts.
+- **A whole-post link covers its page links in one plan.** A `#?page=N` link
+  selects one attachment and keeps its own row; a recorded whole-post row does
+  not cover it (the row can be partial). But when the post itself is also queued,
+  the plan drops the page links: the one post fetch saves every attachment in
+  that run. A creator expansion and the post/page links queued beside it
+  therefore do not fetch the same attachment twice.
 - **An archive row whose file is gone is not a download.** gallery-dl prints
   `# <path>` for every file it skips as already archived; when none of those
   paths exists any more the record is stale, so the worker repeats the run once

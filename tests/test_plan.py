@@ -73,6 +73,74 @@ def test_each_page_of_a_kemono_post_is_its_own_record():
     assert again.downloaded == 1
 
 
+def test_a_queued_whole_post_covers_its_page_links():
+    """A page of a post queued in the same plan is the same download.
+
+    A recorded whole-post row is deliberately not enough (it can be partial),
+    but a whole-post *link* in this plan will fetch every attachment.
+    """
+    kemono = Knowledge(
+        rules={"pawchive.pw": parse_rule("pawchive.pw playlist=user")},
+        global_rule=SiteRule(host="*"),
+        mirrors=MirrorTable(),
+    )
+    page = "https://pawchive.pw/patreon/user/70440969/post/138892693#?page=1"
+    post = "https://pawchive.pw/patreon/user/70440969/post/138892693"
+
+    for urls in ([page, post], [post, page]):
+        plan = build_plan(
+            urls, seen=set(), failed=set(), skip_always=set(), knowledge=kemono,
+        )
+        assert plan.urls == [post]
+        assert plan.duplicates == 1
+
+    # with no whole-post link in the plan the page is still its own download
+    plan = build_plan(
+        [page], seen=set(), failed=set(), skip_always=set(), knowledge=kemono,
+    )
+    assert plan.urls == [page]
+    assert plan.duplicates == 0
+
+
+def test_a_recorded_whole_post_does_not_cover_a_page():
+    """Only a queued whole-post link supersedes a page, never a record row."""
+    kemono = Knowledge(
+        rules={"pawchive.pw": parse_rule("pawchive.pw playlist=user")},
+        global_rule=SiteRule(host="*"),
+        mirrors=MirrorTable(),
+    )
+    page = "https://pawchive.pw/patreon/user/70440969/post/138892693#?page=1"
+    post = "https://pawchive.pw/patreon/user/70440969/post/138892693"
+    seen = set(kemono.keys(post))
+
+    plan = build_plan(
+        [page], seen=seen, failed=set(), skip_always=set(), knowledge=kemono,
+    )
+    assert plan.urls == [page]
+    assert plan.downloaded == 0
+
+
+def test_a_parked_whole_post_does_not_hide_a_page():
+    """A post that is dropped from this plan cannot cover the page either."""
+    kemono = Knowledge(
+        rules={"pawchive.pw": parse_rule("pawchive.pw playlist=user")},
+        global_rule=SiteRule(host="*"),
+        mirrors=MirrorTable(),
+    )
+    page = "https://pawchive.pw/patreon/user/70440969/post/138892693#?page=1"
+    post = "https://pawchive.pw/patreon/user/70440969/post/138892693"
+
+    plan = build_plan(
+        [page, post],
+        seen=set(),
+        failed=set(),
+        skip_always=set(kemono.keys(post)),
+        knowledge=kemono,
+    )
+    assert plan.urls == [page]
+    assert plan.marked_skip == 1
+
+
 def test_a_whole_post_archive_row_does_not_cover_a_single_page():
     knowledge = Knowledge(
         rules={"pixiv.net": parse_rule("pixiv.net id=\\d{6,}")},

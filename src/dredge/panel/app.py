@@ -429,6 +429,27 @@ def build(paths: Paths) -> None:
                     "window.scrollTo({top: 0, behavior: 'smooth'})"
                 )
 
+        def fail_all(key: str) -> None:
+            """Retry, skip or delete every line in fail.txt."""
+            try:
+                if key == "retry":
+                    moved = actions.retry_failed(paths)
+                    done = f"{moved} link(s) moved to queue.txt"
+                elif key == "skip":
+                    moved = actions.skip_all_failed(paths)
+                    done = f"{moved} link(s) moved to skip.txt"
+                else:
+                    moved = actions.delete_all_failed(paths)
+                    done = f"{moved} link(s) removed from fail.txt"
+            except actions.PanelError as exc:
+                ui.notify(str(exc), type="negative")
+                return
+            if not moved:
+                ui.notify("fail.txt is empty", type="warning")
+            else:
+                ui.notify(done, type="positive")
+            refresh()
+
         def table(columns: list[dict], *, key: str, tab: str,
                   buttons: list[tuple[str, str, str]], per_page: int | None = None,
                   pager: bool = True) -> ui.table:
@@ -534,6 +555,19 @@ def build(paths: Paths) -> None:
                         "dense flat size=sm"
                     )
                     mega_label = ui.label("").classes("text-xs opacity-70")
+                    ui.space()
+                    ui.button(
+                        "retry all", icon="refresh",
+                        on_click=lambda: fail_all("retry"),
+                    ).props("dense flat size=sm no-caps")
+                    ui.button(
+                        "skip all", icon="block",
+                        on_click=lambda: fail_all("skip"),
+                    ).props("dense flat size=sm no-caps")
+                    ui.button(
+                        "delete all", icon="delete_sweep",
+                        on_click=lambda: fail_all("delete"),
+                    ).props("dense flat size=sm no-caps")
                 fail_table = table(
                     [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="url", tab="fail",
                     buttons=[("retry", "retry", "refresh"), ("skip", "skip", "block"),

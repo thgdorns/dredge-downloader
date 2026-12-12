@@ -181,6 +181,35 @@ def retry_skipped(paths: Paths) -> int:
     return len(lines)
 
 
+def skip_all_failed(paths: Paths) -> int:
+    """Move every failed link into ``skip.txt`` (never retried); returns the count.
+
+    A link already in skip.txt is not appended again. Removing fail lines while
+    a pass could still add to that file needs the pause guard, like the row
+    buttons.
+    """
+    _guard(paths)
+    lines = read_lines(paths.fail)
+    if not lines:
+        return 0
+    known = set(read_lines(paths.skip))
+    fresh = [line for line in lines if line not in known]
+    if fresh:
+        append_lines(paths.skip, fresh)
+    write_lines(paths.fail, [])
+    return len(lines)
+
+
+def delete_all_failed(paths: Paths) -> int:
+    """Clear fail.txt without recording the links; returns the count."""
+    _guard(paths)
+    lines = read_lines(paths.fail)
+    if not lines:
+        return 0
+    write_lines(paths.fail, [])
+    return len(lines)
+
+
 def retry_line(paths: Paths, source: Path, line: str) -> bool:
     """Move a single line from ``source`` back into the queue.
 

@@ -110,6 +110,53 @@ def test_retry_with_nothing_to_move_changes_nothing(tmp_path):
     assert not paths.queue.exists() or paths.queue.read_text(encoding="utf-8") == ""
 
 
+def test_skip_all_failed_moves_every_line_without_duplicates(tmp_path):
+    paths = root(tmp_path)
+    paths.fail.write_text(
+        "https://example.com/f1\nhttps://example.com/f2\n", encoding="utf-8"
+    )
+    paths.skip.write_text("https://example.com/f1\n", encoding="utf-8")
+
+    assert actions.skip_all_failed(paths) == 2
+    assert paths.fail.read_text(encoding="utf-8").strip() == ""
+    assert paths.skip.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/f1", "https://example.com/f2",
+    ]
+
+
+def test_skip_all_failed_requires_a_pause_while_running(tmp_path):
+    paths = root(tmp_path)
+    paths.fail.write_text("https://example.com/f1\n", encoding="utf-8")
+    paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
+
+    with pytest.raises(actions.PanelError):
+        actions.skip_all_failed(paths)
+
+    assert paths.fail.read_text(encoding="utf-8").strip() == "https://example.com/f1"
+
+
+def test_delete_all_failed_clears_the_file(tmp_path):
+    paths = root(tmp_path)
+    paths.fail.write_text(
+        "https://example.com/f1\nhttps://example.com/f2\n", encoding="utf-8"
+    )
+
+    assert actions.delete_all_failed(paths) == 2
+    assert paths.fail.read_text(encoding="utf-8").strip() == ""
+    assert actions.delete_all_failed(paths) == 0
+
+
+def test_delete_all_failed_requires_a_pause_while_running(tmp_path):
+    paths = root(tmp_path)
+    paths.fail.write_text("https://example.com/f1\n", encoding="utf-8")
+    paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
+
+    with pytest.raises(actions.PanelError):
+        actions.delete_all_failed(paths)
+
+    assert paths.fail.read_text(encoding="utf-8").strip() == "https://example.com/f1"
+
+
 def test_queue_clipboard_moves_one_line_into_the_queue(tmp_path):
     paths = root(tmp_path)
     paths.clipboard.write_text(

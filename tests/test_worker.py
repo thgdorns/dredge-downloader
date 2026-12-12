@@ -2185,8 +2185,8 @@ def test_a_low_quality_link_is_never_deferred(tmp_path, monkeypatch):
 # -- an empty post must not be recorded as a download -----------------------
 
 
-def test_a_post_with_no_files_is_parked_and_keeps_its_text(tmp_path, monkeypatch):
-    """--write-info-json alone must not turn an empty post into a success."""
+def test_a_post_with_no_files_is_recorded_with_its_text(tmp_path, monkeypatch):
+    """--write-info-json alone is not a success; the .description row is."""
     rule = parse_rule("pawchive.pw engine=gdl description")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
@@ -2212,10 +2212,13 @@ def test_a_post_with_no_files_is_parked_and_keeps_its_text(tmp_path, monkeypatch
         archive=tmp_path / "lane1.archive",
     )
 
-    assert verdict == "EMPTY|gallery-dl"
+    assert verdict == "OK|gallery-dl"
     kept = tmp_path / "dest" / "7pupu" / "168050383" / "168050383_Monthly announcement.description"
     assert kept.is_file()
     assert not (kept.parent / "info.json").exists()
+    archive = (tmp_path / "lane1.archive").read_text(encoding="utf-8")
+    assert "pawchive.pw/patreon/user/26103371/post/168050383" in archive
+    assert kept.name in archive
 
 
 def test_gallery_dl_never_consults_its_own_archive(tmp_path, monkeypatch):
@@ -2640,7 +2643,7 @@ def test_an_iwara_processing_video_is_offline(tmp_path, monkeypatch):
     assert verdict == "OFFLINE"
 
 
-def test_a_text_only_post_keeps_its_description_and_parks(tmp_path, monkeypatch):
+def test_a_text_only_post_keeps_its_description_and_is_recorded(tmp_path, monkeypatch):
     """gallery-dl exits 0 and writes nothing; the post text is the download."""
     url = "https://pawchive.pw/patreon/user/19506050/post/121480171"
     info = {
@@ -2657,9 +2660,12 @@ def test_a_text_only_post_keeps_its_description_and_parks(tmp_path, monkeypatch)
         url=url,
     )
 
-    assert verdict == "EMPTY|gallery-dl"
+    assert verdict == "OK|gallery-dl"
     descriptions = list(root.rglob("*.description"))
     assert len(descriptions) == 1
     text = descriptions[0].read_text(encoding="utf-8")
     assert "A text-only update" in text
     assert "Hello world." in text
+    archive = (root / "lane1.archive").read_text(encoding="utf-8")
+    assert "pawchive.pw/patreon/user/19506050/post/121480171" in archive
+    assert descriptions[0].name in archive

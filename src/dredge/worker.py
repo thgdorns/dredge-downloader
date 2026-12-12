@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from .archive import format_row
+from .archive import append_row, format_row
 from .config import AV_EXT, MEDIA_EXT, OFFLINE_RE, RATE_RE, Paths, Settings
 from .destinations import destination_for, filehost_folder
 from .engines import Engines, dir_signature, probe_down, produced, run
@@ -428,6 +428,9 @@ class GalleryResult:
     # Nothing was downloaded and nothing is on disk: the post has no files at
     # all (an announcement, a text-only update). Its text is the whole download.
     text_only: bool = False
+    # The .description written for a text-only post; when set, the post is
+    # recorded in downloads.tsv like any other finished link.
+    text_file: Path | None = None
     # The engine skipped everything it was asked for, so nothing was written and
     # nothing is recorded. Not a failure, and not a download either.
     noop: bool = False
@@ -850,7 +853,13 @@ class Worker:
             if gallery.pending:
                 return self._finish("PENDING|gallery-dl", result)
             if gallery.text_only:
-                return self._finish("EMPTY|gallery-dl", result)
+                # A description made the text-only post a real artifact: record
+                # it in downloads.tsv like any finished link. Without one the
+                # post has nothing to keep, so it stays parked as EMPTY.
+                return self._finish(
+                    "OK|gallery-dl" if gallery.text_file else "EMPTY|gallery-dl",
+                    result,
+                )
             if gallery.noop:
                 return self._finish("OK|gallery-dl", result)
             if self._quota_host:
@@ -1385,12 +1394,31 @@ class Worker:
             # instead of calling it a success with an empty file list.
             self._lane(
                 "[gallery-dl] this post has no files - keeping its text and "
-                "parking the link"
+                "recording it"
             )
+            text_file = None
             if dl_rule and dl_rule.description and not self.settings.dry_run:
-                self._write_description(final_dest, dl)
+                text_file = self._write_description(final_dest, dl)
             result.text_only = True
+            result.text_file = text_file
             result.handled = True
+            if text_file and archive:
+                try:
+                    record = FileRecord(
+                        name=text_file.name,
+                        path=text_file,
+                        size=text_file.stat().st_size,
+                    )
+                except OSError:
+                    record = None
+                if record:
+                    try:
+                        append_row(
+                            archive,
+                            _row(self.knowledge.canon(url), [record], final_dest),
+                        )
+                    except OSError:
+                        pass
         elif exit_ok and not gdl_err and not media and skipped and not result.engine:
             # gallery-dl skipped what it found on disk (its archive is off, so
             # this is a name that already exists). Nothing was fetched, so
@@ -1424,25 +1452,25 @@ class Worker:
         # still writes info.json, which is the only thing wanted here.
         self._write_description(dest, url)
 
-    def _write_description(self, dest: Path, url: str) -> bool:
+    def _write_description(self, dest: Path, url: str) -> Path | None:
         """Turn the info.json gallery-dl wrote into <id>_<title>.description."""
         info = self._find_info(dest, _post_id(url))
         if info is None:
             self._lane("[gallery-dl] no info.json was written - no post text to keep")
-            return False
+            return None
         try:
             data = json.loads(info.read_text(encoding="utf-8", errors="replace"))
             stem = _safe_name(f"{data.get('id') or info.parent.name}_{data.get('title') or ''}")
             target = info.parent / f"{stem or 'post'}.description"
             target.write_text(_description_text(data, url), encoding="utf-8")
         except (OSError, ValueError):
-            return False
+            return None
         try:
             # The description is the record; info.json was only its source.
             info.unlink()
         except OSError:
             pass
-        return True
+        return target
 
     @staticmethod
     def _find_info(dest: Path, post_id: str) -> Path | None:

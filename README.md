@@ -46,7 +46,9 @@ adds the boring parts:
 - **a queue** (`data/queue.txt`) that survives restarts and waits for links;
 - **an archive** (`data/downloads.tsv`) of every URL and the files it produced;
 - **separate records** for failures (`fail.txt`), dead posts (`offline.txt`) and
-  deliberate skips (`skip.txt`) - a link you skip is never retried, ever;
+  parked links (`skip.txt`) - parked means unsupported or not available yet, and
+  is not retried automatically; retry it from the panel/menu when the site
+  changes;
 - **per-site knowledge in a text file** (`config/sites.txt`), never in code:
   folder templates, identity rules, extra engine options, which hosts are
   serial, which need a mirror;

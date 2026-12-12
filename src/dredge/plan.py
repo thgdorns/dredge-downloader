@@ -41,7 +41,7 @@ class Plan:
         if self.downloaded:
             parts.append(f"{self.downloaded} already downloaded")
         if self.marked_skip:
-            parts.append(f"{self.marked_skip} in skip.txt (never retried)")
+            parts.append(f"{self.marked_skip} in skip.txt (parked)")
         if self.failed_skip:
             parts.append(f"{self.failed_skip} known-failed (-RetryFailed retries them)")
         if self.duplicates:

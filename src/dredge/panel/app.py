@@ -70,11 +70,18 @@ _PAGE_CSS = """
   /* Fixed layout so the percentages below are honoured and the table always
      fits the page; long URLs and file names wrap instead of scrolling. */
   .q-table { table-layout: fixed; width: 100%; }
-  .q-table--dense .q-table tbody tr { height: 24px !important; }
+  .q-table--dense .q-table tbody tr { height: 20px !important; }
   .q-table tbody td {
-    height: 24px !important; padding: 0 8px; font-size: 12px;
-    white-space: normal; overflow-wrap: anywhere; border-bottom: 0;
+    height: 20px !important; padding: 0 6px; font-size: 11px;
+    line-height: 1.1; white-space: normal; overflow-wrap: anywhere;
+    border-bottom: 0;
   }
+  .q-table tbody td .q-btn {
+    height: 18px !important; min-height: 18px !important;
+    max-height: 18px !important; padding: 0 4px !important; font-size: 10px !important;
+  }
+  .q-table tbody td .q-btn .q-btn__content { line-height: 16px !important; }
+  .q-table tbody td .q-btn .q-icon { font-size: 15px !important; }
   .q-table tbody tr:hover { background: rgba(255, 255, 255, 0.045); }
   /* The row actions appear only under the pointer (or keyboard focus); keeping
      them in the layout means no column jumps and no per-row JavaScript. */
@@ -96,13 +103,13 @@ _PAGE_CSS = """
     font-size: 26px !important;
     min-width: 34px; min-height: 34px; padding: 2px;
   }
-  .tbl-lanes th:nth-child(1) { width: 3%; }
-  .tbl-lanes th:nth-child(2) { width: 29%; }
-  .tbl-lanes th:nth-child(3) { width: 7%; }
-  .tbl-lanes th:nth-child(4) { width: 7%; }
-  .tbl-lanes th:nth-child(5) { width: 11%; }
-  .tbl-lanes th:nth-child(6) { width: 5%; }
-  .tbl-lanes th:nth-child(7) { width: 26%; }
+  .tbl-lanes th:nth-child(1) { width: 2%; }
+  .tbl-lanes th:nth-child(2) { width: 33%; }
+  .tbl-lanes th:nth-child(3) { width: 5%; }
+  .tbl-lanes th:nth-child(4) { width: 5%; }
+  .tbl-lanes th:nth-child(5) { width: 9%; }
+  .tbl-lanes th:nth-child(6) { width: 4%; }
+  .tbl-lanes th:nth-child(7) { width: 30%; }
   .tbl-lanes th:nth-child(8) { width: 12%; }
   .tbl-queue th:nth-child(1), .tbl-fail th:nth-child(1),
   .tbl-skip th:nth-child(1), .tbl-offline th:nth-child(1),

@@ -7,10 +7,9 @@ or produced nothing. A host never picks an engine; the only skip is
 ``engine=gdl`` in ``sites.txt`` and "gallery-dl knows this creator page".
 
 Verdicts: ``OK|<engine>``, ``OK|expanded`` (a flat listing staged its item URLs
-for the next pass), ``PREVIEW|<engine>`` (the archive has only thumbnails, so
-the post text was saved and the link is parked), ``EMPTY|<engine>`` (the post has
-no files and no text could be kept either, so there is nothing to record),
-``FAILED``, ``OFFLINE``.
+for the next pass), ``EMPTY|<engine>`` (the post has no files and no text could
+be kept either, so there is nothing to record), ``FAILED``, ``OFFLINE`` (a dead
+post, including one whose files the archive kept only as previews).
 """
 
 from __future__ import annotations
@@ -56,7 +55,9 @@ _ALREADY_LINE = re.compile(r"(?m)^\[download\]\s+.+ has already been downloaded"
 _NO_FORMATS = re.compile(r"\[([A-Za-z0-9_]+)\][^\r\n]*No video formats found")
 # The kemono family stores a post's files even when only the thumbnail was
 # archived; gallery-dl refuses to save that thumbnail as the real file and says
-# so. Nothing will ever fetch the original, so this is not a failure.
+# so. When the archive does not also warn that the import is incomplete, it
+# considers the post finished - the full files are gone, so the post is as dead
+# as a file URL that answers 404.
 _PREVIEW_LINE = re.compile(r"\('preview only'\)")
 # yt-dlp's own wording when the account may not watch a video ("Private video.
 # Login if you have permissions to watch."). Retrying cannot change it.
@@ -70,7 +71,9 @@ _IWARA_OFFLINE_LINE = re.compile(
     r"no video formats found|video is processing)"
 )
 # The kemono family's warning for a post it knows but has not imported yet:
-# every file URL answers 404 until the mirror does the import.
+# the status is 'pending' (nothing imported) or 'scraped' (only previews
+# scraped, the full files missing - e.g. they exceed the archive size limit).
+# The files may still arrive, so the post is parked, never called dead.
 _PENDING_LINE = re.compile(r"(?i)incomplete/missing file import")
 # Dredge's own note in the engine output when the stall watchdog killed it or a
 # hard timeout fired: the host stopped answering, which is throttling by another
@@ -424,6 +427,8 @@ class GalleryResult:
     pages_manifest: Path | None = None
     handled: bool = False
     auth: str = ""
+    # Every file was preview-only and the archive did not flag the import as
+    # incomplete: the full files are gone, so the post is dead (OFFLINE).
     preview: bool = False
     pending: bool = False
     # Nothing was downloaded and nothing is on disk: the post has no files at
@@ -850,7 +855,10 @@ class Worker:
             if gallery.auth:
                 return self._finish(f"AUTH|{gallery.auth}", result)
             if gallery.preview:
-                return self._finish("PREVIEW|gallery-dl", result)
+                # All files were preview-only and the archive called the post
+                # complete: its full files are gone for good, so this is a dead
+                # post, the same outcome as a kemono post whose file URLs 404.
+                return self._finish("OFFLINE", result)
             if gallery.pending:
                 return self._finish("PENDING|gallery-dl", result)
             if gallery.text_only:
@@ -1355,12 +1363,13 @@ class Worker:
             result.handled = True
 
         if _PENDING_LINE.search(out) and not media and not playlist:
-            # "Incomplete/Missing file import ('pending')": the archive knows the
-            # post's files but has not imported them, so every URL it lists
-            # answers 404. Nothing can be fetched now, and the post text is the
-            # only thing worth keeping, so the link is parked like a preview.
+            # "Incomplete/Missing file import ('pending')" or "('scraped')":
+            # the archive knows the post but has not imported every file yet,
+            # so every file URL 404s or is preview-only. Nothing can be fetched
+            # now, the files may still arrive, and the post text is the only
+            # thing worth keeping, so the link is parked.
             self._lane(
-                "[gallery-dl] the archive has not imported this post yet - "
+                "[gallery-dl] the archive has not imported every file yet - "
                 "parking the link"
             )
             if self._save_parked_text():
@@ -1371,13 +1380,14 @@ class Worker:
             exit_ok and not gdl_err and not playlist
             and _PREVIEW_LINE.search(out) and not media
         ):
-            # The archive knows the post's files but kept only thumbnails:
-            # gallery-dl will not save a thumbnail under the real filename, and
-            # no other engine has the original either. Not a failure - the pass
-            # parks the link, but this must not look like a dead post or be
-            # retried forever.
+            # The archive kept only thumbnails and did not flag the import as
+            # incomplete: the full files are gone (a time-limited post, or a
+            # mirror purge). No engine has the original and a retry cannot bring
+            # it back, so the post is dead - the same outcome as a kemono post
+            # whose file URLs answer 404.
             self._lane(
-                "[gallery-dl] the archive has previews only - parking the link"
+                "[gallery-dl] the archive kept only previews and calls the post "
+                "complete - its full files are gone, marking it offline"
             )
             if self._save_parked_text():
                 self._save_description(final_dest, dl, args)

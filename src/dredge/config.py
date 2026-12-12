@@ -303,9 +303,10 @@ class Settings:
     # "WARNING: one URL produced N files (looks like a page listing)". A pixiv
     # gallery legitimately does this, so it can be turned off.
     warn_page_listing: str = "on"
-    # A mirror can keep only a thumbnail of a post's files. The link goes to
-    # skip.txt either way; this also saves the post text as a .description in
-    # the folder the media would have gone to (a preference, not a default).
+    # A mirror can keep only a thumbnail of a post's files. A preview-only post
+    # with no incomplete-import warning is offline (its originals are gone);
+    # this saves the post text as a .description beside it anyway, and does the
+    # same for a parked import (a preference, not a default).
     preview_description: str = "off"
     # e-hentai charges GP for an original image unless the account is a donator
     # or the gallery is young, so the shipped default takes the 1280px resized

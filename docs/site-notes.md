@@ -30,13 +30,19 @@ engines see it).
   the mirror imports it. The worker answers `PENDING|gallery-dl` and the pass
   parks the link in `skip.txt` - retry skipped once the mirror catches up - and
   never in `offline.txt`: the post itself is alive.
-- **A post can also carry only previews.** The API marks each file
-  `preview_only: true` when the mirror kept the thumbnail but not the original;
-  gallery-dl refuses to save a thumbnail under the real filename, logs
-  `Skipping … ('preview only')` and exits 0 having fetched nothing. No engine can
-  do better until the mirror re-imports the post, so the worker answers
-  `PREVIEW|gallery-dl` and the pass parks the link in `skip.txt` - not
-  `fail.txt`, which is for errors worth retrying.
+- **A post can also carry only previews, in two different states.** The API marks
+  each file `preview_only: true` when the mirror kept the thumbnail but not the
+  original; gallery-dl refuses to save a thumbnail under the real filename, logs
+  `Skipping … ('preview only')` and exits 0 having fetched nothing.
+  - With `Incomplete/Missing file import ('scraped')`, the full files are simply
+    not imported yet (they may exceed the archive size limit; the site says
+    favoriting the creator can raise it), so the post is parked in `skip.txt`
+    like a pending import.
+  - With **no** such warning the archive considers the post complete while
+    holding only previews: the originals are gone (a time-limited post, or a
+    mirror purge), no engine can ever fetch them, so the worker answers
+    `OFFLINE` and the pass files the link in `offline.txt` - the same outcome as
+    a kemono post whose file URLs answer 404.
 - **One `.description` per post, not a `.json` per file.** The kemono sections of
   `gallery-dl.conf` still carry the `metadata` postprocessor, but both rules turn
   it off on the command line (`gdl=extractor.<site>.postprocessors=null`) and ask
@@ -45,10 +51,10 @@ engines see it).
   The `description` token on the rule is what enables it (and it is skipped for
   creator pages, which would leave one info.json per post behind).
 - `preview_description = on` in `dredge.conf` (off by default: a preference)
-  saves the post text as `<id>_<title>.description` for **both** parked kinds,
-  read from the `info.json` gallery-dl writes in the folder the media would have
-  used. It works even when the run itself failed, because a pending import still
-  writes that file.
+  saves the post text as `<id>_<title>.description` for preview-only posts and
+  for parked imports, read from the `info.json` gallery-dl writes in the folder
+  the media would have used. It works even when the run itself failed, because a
+  pending import still writes that file.
 - **The archive key is the file, not the post**: `patreon_<user>_<post>_<n>`.
   Post-level rows come from `postid=`/`posturl=` splitting a crawl into one row
   per post, which is what makes a re-queue of a creator page add only new posts.
@@ -61,9 +67,10 @@ engines see it).
   a post that is only text is HTTP 200 with no media and no warning, and its
   `.description` is appended to `downloads.tsv` as `OK|gallery-dl`; a post the
   mirror has not imported yet prints
-  `Incomplete/Missing file import ('pending')` and shows only preview
-  placeholders, so it stays parked in skip.txt. When no `.description` can be
-  written the text-only post answers `EMPTY|gallery-dl` and is parked as well.
+  `Incomplete/Missing file import ('pending')` (or `('scraped')`) and shows only
+  preview placeholders, so it stays parked in skip.txt. When no `.description`
+  can be written the text-only post answers `EMPTY|gallery-dl` and is parked as
+  well.
 - **kemono.cr answers 403** to a plain HTTP client (Cloudflare); gallery-dl with
   the exported cookies and its impersonation gets through.
 - Creator pages expand into per-post URLs and are crawled one at a time

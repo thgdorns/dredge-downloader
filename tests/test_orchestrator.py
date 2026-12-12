@@ -585,7 +585,7 @@ def test_a_locked_archive_keeps_its_rows(tmp_path, monkeypatch):
 
 
 class FakePreviewWorker:
-    """A worker whose gallery-dl run found only previews on the archive."""
+    """A worker whose gallery-dl run found only previews and no import warning."""
 
     def __init__(self, *args, **kwargs) -> None:
         pass
@@ -593,12 +593,12 @@ class FakePreviewWorker:
     def download(self, url, *, dest, flat, dest_tpl, ignore_records, lane_log,
                  result, archive, slot, **kwargs):
         Path(lane_log).write_text(f"[test] {url}\r\n", encoding="utf-8")
-        Path(result).write_text("PREVIEW|gallery-dl", encoding="utf-8")
-        return "PREVIEW|gallery-dl"
+        Path(result).write_text("OFFLINE", encoding="utf-8")
+        return "OFFLINE"
 
 
-def test_a_preview_only_post_is_parked_in_skip_txt(tmp_path, monkeypatch):
-    """Previews are not a failure: skip.txt, not fail.txt, and no retry loop."""
+def test_a_preview_only_post_is_filed_offline(tmp_path, monkeypatch):
+    """Preview-only with no import warning: the originals are gone, not parked."""
     paths = Paths(tmp_path)
     paths.ensure()
     settings = Settings.load(
@@ -615,12 +615,14 @@ def test_a_preview_only_post_is_parked_in_skip_txt(tmp_path, monkeypatch):
     )
 
     assert stats is not None
-    assert stats.parked == 1
+    assert stats.offline == 1
+    assert stats.parked == 0
     assert stats.failed == 0
-    assert records.read_lines(paths.skip) == ["https://example.com/preview"]
+    assert records.read_lines(paths.offline) == ["https://example.com/preview"]
+    assert records.read_lines(paths.skip) == []
     assert records.read_lines(paths.fail) == []
     assert records.read_lines(paths.queue) == []
-    assert "example.com/preview" in runtime.skip_always
+    assert "example.com/preview" in runtime.failed
 
 
 class FakePrivateWorker:

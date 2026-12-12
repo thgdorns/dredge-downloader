@@ -90,10 +90,16 @@ def run(tmp_path, monkeypatch, behaviour, rule=None, url="https://example.com/po
     return verdict, tmp_path
 
 
-def test_a_preview_only_post_is_parked_without_fetching_the_text(
+def test_a_preview_only_post_is_offline_without_fetching_the_text(
     tmp_path, monkeypatch
 ):
-    """The default is the park, not the description: it is a preference."""
+    """Only previews and no incomplete-import warning: the full files are gone.
+
+    gallery-dl skips every file, exits 0 and never mentions a pending import, so
+    the archive considers the post complete. Nothing can fetch the originals, so
+    the post is dead - like a kemono post whose file URLs answer 404. The
+    description stays a preference, so nothing is written by default.
+    """
     behaviour = {"gdl": {
         "rc": 0,
         "text": "[pawchive][info] 1: Skipping abc.jpg ('preview only')",
@@ -106,17 +112,18 @@ def test_a_preview_only_post_is_parked_without_fetching_the_text(
         tmp_path, monkeypatch, behaviour, url="https://example.com/post/1"
     )
 
-    assert verdict == "PREVIEW|gallery-dl"
+    assert verdict == "OFFLINE"
     assert not list((root / "dest").rglob("*.description"))
     assert not list((root / "dest").rglob("info.json"))
 
 
-def test_a_preview_only_post_keeps_its_text_when_asked(tmp_path, monkeypatch):
-    """With preview_description on, the post text is saved beside nothing.
+def test_a_preview_only_post_is_offline_but_keeps_its_text_when_asked(
+    tmp_path, monkeypatch
+):
+    """With preview_description on, the dead post still leaves its text.
 
-    gallery-dl skips a preview by design, so this used to look like a plain
-    failure. It is not one: no engine will ever get the original out of the
-    archive, and the post text is the only thing that can still be saved.
+    The post is offline (the full files are gone), but the post text is the only
+    thing that can still be saved, so the .description is written beside nothing.
     """
     behaviour = {"gdl": {
         "rc": 0,
@@ -136,7 +143,7 @@ def test_a_preview_only_post_keeps_its_text_when_asked(tmp_path, monkeypatch):
         preview_description="on",
     )
 
-    assert verdict == "PREVIEW|gallery-dl"
+    assert verdict == "OFFLINE"
     description = root / "dest" / "creator" / "1" / "1_A post.description"
     assert description.exists()
     text = description.read_text(encoding="utf-8")
@@ -908,6 +915,41 @@ def test_a_pending_import_is_parked_with_its_text(tmp_path, monkeypatch):
     description = root / "dest" / "creator" / "1" / "1_A pending post.description"
     assert description.exists()
     assert "coming soon" in description.read_text(encoding="utf-8")
+
+
+def test_a_scraped_import_with_only_previews_is_parked(tmp_path, monkeypatch):
+    """The size-limit note in gallery-dl's own words: retryable, not dead.
+
+    A post whose full files exceed pawchive's archive size limit answers with
+    "Incomplete/Missing file import ('scraped')" and preview-only skips. The
+    site says the files can arrive later (favorite the creator), so the link is
+    parked in skip.txt - unlike a preview-only post with no such warning.
+    """
+    behaviour = {"gdl": {
+        "rc": 0,
+        "text": (
+            "[pawchive][warning] 1: Incomplete/Missing file import ('scraped')\n"
+            "[pawchive][info] 1: Skipping abc.jpg ('preview only')"
+        ),
+        "files": [],
+        "info": {
+            "id": "1",
+            "title": "An oversized post",
+            "content": "<p>one file is too big</p>",
+            "published": "2026-10-01T04:00:11",
+        },
+        "info_dir": "creator/1",
+    }}
+
+    verdict, root = run(
+        tmp_path, monkeypatch, behaviour, url="https://example.com/post/1",
+        preview_description="on",
+    )
+
+    assert verdict == "PENDING|gallery-dl"
+    description = root / "dest" / "creator" / "1" / "1_An oversized post.description"
+    assert description.exists()
+    assert "one file is too big" in description.read_text(encoding="utf-8")
 
 
 def test_a_description_rule_writes_one_description_and_no_json(tmp_path, monkeypatch):

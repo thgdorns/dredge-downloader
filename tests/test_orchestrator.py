@@ -1285,6 +1285,49 @@ def test_a_completion_after_the_pause_writes_nothing(tmp_path, monkeypatch):
     assert "https://example.com/bad" in records.read_lines(paths.queue)
 
 
+def test_a_paused_pass_does_not_dispatch_after_the_pause_is_lifted(
+    tmp_path, monkeypatch
+):
+    """Resuming before the active lanes finish must not start new lanes.
+
+    The pause freezes the record files; the pass must end when the running
+    lanes finish, not dispatch another link into a frozen pass.
+    """
+    started: list[str] = []
+
+    class PauseWorker(FakeWorker):
+        def download(self, url, **kwargs):
+            started.append(url)
+            if "slow" in url:
+                paths.paused.touch()
+                time.sleep(0.9)      # the pass sees it at its 0.5 s tick
+                paths.paused.unlink(missing_ok=True)
+                time.sleep(0.3)
+            return super().download(url, **kwargs)
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    records.write_lines(paths.queue, [
+        "https://example.com/slow",
+        "https://example.com/pending",
+    ])
+    monkeypatch.setattr(orchestrator, "Worker", PauseWorker)
+    monkeypatch.setattr(orchestrator, "_make_board", lambda out: None)
+
+    run_pass(
+        Runtime(paths, settings),
+        Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(), out=lambda message: None,
+    )
+
+    assert started == ["https://example.com/slow"]
+    assert "https://example.com/pending" in records.read_lines(paths.queue)
+
+
 def test_completion_line_colours_the_timestamp_and_url(tmp_path, monkeypatch):
     paths = Paths(tmp_path)
     paths.ensure()

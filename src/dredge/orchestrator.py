@@ -386,7 +386,10 @@ def run_pass(
                         # the loop below ends the pass once the last one is done.
                         stop_for_space()
             queued_before = len(pending)
-            while len(active) < runtime.max_downloads and pending and not stop_space:
+            while (
+                len(active) < runtime.max_downloads and pending
+                and not stop_space and not records_frozen
+            ):
                 if paths.paused.exists():
                     break       # let running lanes finish, start nothing new
                 index = _take_next(

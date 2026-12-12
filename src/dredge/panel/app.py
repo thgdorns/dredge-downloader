@@ -11,6 +11,7 @@ tabs. Every URL is a link; every row carries the buttons its list allows.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hmac
 import html as html_lib
 import os
@@ -321,7 +322,25 @@ def build(paths: Paths) -> None:
         shown: dict[str, object] = {"tail": ()}
         notice_seen = read_clipboard_notice(paths)
 
-        def handle_row(tab: str, args, key: str) -> None:
+        async def edit_records(action):
+            """Run a record removal without making the user pause Dredge.
+
+            The pass notices ``state/paused`` within one loop tick, writes the
+            queue/fold once and then leaves fail.txt, skip.txt and offline.txt
+            alone for the rest of the pass. Wait for that freeze, apply the
+            edit, and resume only when this helper was the one that paused.
+            Appends (retry, queue) never come here; they are safe live.
+            """
+            if not model.running(paths) or paths.paused.exists():
+                return action()
+            actions.set_paused(paths, True)
+            try:
+                await asyncio.sleep(1.5)
+                return action()
+            finally:
+                actions.set_paused(paths, False)
+
+        async def handle_row(tab: str, args, key: str) -> None:
             row = args[0] if isinstance(args, (list, tuple)) else args
             url = (row or {}).get("url") or ""
             line = (row or {}).get("line") or url
@@ -344,12 +363,16 @@ def build(paths: Paths) -> None:
                             "fail": paths.fail, "skip": paths.skip,
                             "offline": paths.offline,
                         }.get(tab)
-                        removed = bool(source) and actions.delete_line(paths, source, line)
+                        removed = bool(source) and await edit_records(
+                            lambda: actions.delete_line(paths, source, line)
+                        )
                     done, kind = ("removed", "positive") if removed else (
                         "not in that list any more", "warning"
                     )
                 elif key == "skip":
-                    moved = actions.skip_one(paths, line)
+                    moved = await edit_records(
+                        lambda: actions.skip_one(paths, line)
+                    )
                     done, kind = ("moved to skip", "positive") if moved else ("not found", "warning")
                 else:  # retry
                     source = {
@@ -429,17 +452,21 @@ def build(paths: Paths) -> None:
                     "window.scrollTo({top: 0, behavior: 'smooth'})"
                 )
 
-        def fail_all(key: str) -> None:
+        async def fail_all(key: str) -> None:
             """Retry, skip or delete every line in fail.txt."""
             try:
                 if key == "retry":
                     moved = actions.retry_failed(paths)
                     done = f"{moved} link(s) moved to queue.txt"
                 elif key == "skip":
-                    moved = actions.skip_all_failed(paths)
+                    moved = await edit_records(
+                        lambda: actions.skip_all_failed(paths)
+                    )
                     done = f"{moved} link(s) moved to skip.txt"
                 else:
-                    moved = actions.delete_all_failed(paths)
+                    moved = await edit_records(
+                        lambda: actions.delete_all_failed(paths)
+                    )
                     done = f"{moved} link(s) removed from fail.txt"
             except actions.PanelError as exc:
                 ui.notify(str(exc), type="negative")
@@ -450,14 +477,16 @@ def build(paths: Paths) -> None:
                 ui.notify(done, type="positive")
             refresh()
 
-        def skipped_all(key: str) -> None:
+        async def skipped_all(key: str) -> None:
             """Retry or delete every line in skip.txt."""
             try:
                 if key == "retry":
                     moved = actions.retry_skipped(paths)
                     done = f"{moved} link(s) moved to queue.txt"
                 else:
-                    moved = actions.delete_all_skipped(paths)
+                    moved = await edit_records(
+                        lambda: actions.delete_all_skipped(paths)
+                    )
                     done = f"{moved} link(s) removed from skip.txt"
             except actions.PanelError as exc:
                 ui.notify(str(exc), type="negative")

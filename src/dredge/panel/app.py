@@ -450,6 +450,24 @@ def build(paths: Paths) -> None:
                 ui.notify(done, type="positive")
             refresh()
 
+        def skipped_all(key: str) -> None:
+            """Retry or delete every line in skip.txt."""
+            try:
+                if key == "retry":
+                    moved = actions.retry_skipped(paths)
+                    done = f"{moved} link(s) moved to queue.txt"
+                else:
+                    moved = actions.delete_all_skipped(paths)
+                    done = f"{moved} link(s) removed from skip.txt"
+            except actions.PanelError as exc:
+                ui.notify(str(exc), type="negative")
+                return
+            if not moved:
+                ui.notify("skip.txt is empty", type="warning")
+            else:
+                ui.notify(done, type="positive")
+            refresh()
+
         def table(columns: list[dict], *, key: str, tab: str,
                   buttons: list[tuple[str, str, str]], per_page: int | None = None,
                   pager: bool = True) -> ui.table:
@@ -574,6 +592,15 @@ def build(paths: Paths) -> None:
                              ("delete", "delete", "delete")],
                 )
             with ui.tab_panel(skip_tab).classes("p-0"):
+                with ui.row().classes("w-full justify-end items-center gap-2 px-2 py-1"):
+                    ui.button(
+                        "retry all", icon="refresh",
+                        on_click=lambda: skipped_all("retry"),
+                    ).props("dense flat size=sm no-caps")
+                    ui.button(
+                        "delete all", icon="delete_sweep",
+                        on_click=lambda: skipped_all("delete"),
+                    ).props("dense flat size=sm no-caps")
                 skip_table = table(
                     [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="url", tab="skip",
                     buttons=[("retry", "retry", "refresh"), ("delete", "delete", "delete")],

@@ -157,6 +157,28 @@ def test_delete_all_failed_requires_a_pause_while_running(tmp_path):
     assert paths.fail.read_text(encoding="utf-8").strip() == "https://example.com/f1"
 
 
+def test_delete_all_skipped_clears_the_file(tmp_path):
+    paths = root(tmp_path)
+    paths.skip.write_text(
+        "https://example.com/s1\nhttps://example.com/s2\n", encoding="utf-8"
+    )
+
+    assert actions.delete_all_skipped(paths) == 2
+    assert paths.skip.read_text(encoding="utf-8").strip() == ""
+    assert actions.delete_all_skipped(paths) == 0
+
+
+def test_delete_all_skipped_requires_a_pause_while_running(tmp_path):
+    paths = root(tmp_path)
+    paths.skip.write_text("https://example.com/s1\n", encoding="utf-8")
+    paths.lock.write_bytes(b"0" + str(os.getpid()).encode("ascii"))
+
+    with pytest.raises(actions.PanelError):
+        actions.delete_all_skipped(paths)
+
+    assert paths.skip.read_text(encoding="utf-8").strip() == "https://example.com/s1"
+
+
 def test_queue_clipboard_moves_one_line_into_the_queue(tmp_path):
     paths = root(tmp_path)
     paths.clipboard.write_text(

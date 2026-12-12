@@ -210,6 +210,16 @@ def delete_all_failed(paths: Paths) -> int:
     return len(lines)
 
 
+def delete_all_skipped(paths: Paths) -> int:
+    """Clear skip.txt without queueing anything; returns the count."""
+    _guard(paths)
+    lines = read_lines(paths.skip)
+    if not lines:
+        return 0
+    write_lines(paths.skip, [])
+    return len(lines)
+
+
 def retry_line(paths: Paths, source: Path, line: str) -> bool:
     """Move a single line from ``source`` back into the queue.
 

@@ -327,7 +327,7 @@ def run_pass(
                 now_quota = time.time()
                 for name in [h for h, until in quota_until.items() if until <= now_quota]:
                     del quota_until[name]
-                    message = f"{name}: quota window over - trying its links again."
+                    message = f"{name}: wait window over - trying its links again."
                     out(_line(stamp, message, "green"))
                     _log_line(stats.log, f"[{stamp()}] {message}")
             if deferred:

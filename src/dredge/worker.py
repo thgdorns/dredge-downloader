@@ -9,7 +9,8 @@ or produced nothing. A host never picks an engine; the only skip is
 Verdicts: ``OK|<engine>``, ``OK|expanded`` (a flat listing staged its item URLs
 for the next pass), ``PREVIEW|<engine>`` (the archive has only thumbnails, so
 the post text was saved and the link is parked), ``EMPTY|<engine>`` (the post has
-no files at all - only its text was kept), ``FAILED``, ``OFFLINE``.
+no files and no text could be kept either, so there is nothing to record),
+``FAILED``, ``OFFLINE``.
 """
 
 from __future__ import annotations

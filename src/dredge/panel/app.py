@@ -104,12 +104,12 @@ _PAGE_CSS = """
     min-width: 34px; min-height: 34px; padding: 2px;
   }
   .tbl-lanes th:nth-child(1) { width: 2%; }
-  .tbl-lanes th:nth-child(2) { width: 33%; }
+  .tbl-lanes th:nth-child(2) { width: 32%; }
   .tbl-lanes th:nth-child(3) { width: 5%; }
   .tbl-lanes th:nth-child(4) { width: 5%; }
   .tbl-lanes th:nth-child(5) { width: 9%; }
-  .tbl-lanes th:nth-child(6) { width: 4%; }
-  .tbl-lanes th:nth-child(7) { width: 30%; }
+  .tbl-lanes th:nth-child(6) { width: 8%; }
+  .tbl-lanes th:nth-child(7) { width: 27%; }
   .tbl-lanes th:nth-child(8) { width: 12%; }
   .tbl-queue th:nth-child(1), .tbl-fail th:nth-child(1),
   .tbl-skip th:nth-child(1), .tbl-offline th:nth-child(1),

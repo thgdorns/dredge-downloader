@@ -19,6 +19,31 @@ def test_board_renders_a_live_frame():
         board.stop()
 
 
+def test_the_pending_clipboard_banner_sits_above_the_lanes():
+    board = LaneBoard()
+    board.ensure([1])
+    board.set_pending(True)
+
+    rows = board.render(width=80).renderables
+    texts = [getattr(row, "plain", "") for row in rows]
+    banner = "Pending links awaiting confirmation. Press (M)enu -> (C)."
+
+    assert banner in texts
+    assert texts.index(banner) < texts.index("lane 1: idle")
+    assert rows[texts.index(banner)].style == "orange1"
+
+
+def test_the_pending_banner_disappears_when_the_clipboard_is_queued():
+    board = LaneBoard()
+    board.set_pending(True)
+    board.set_pending(False)
+
+    texts = [
+        getattr(row, "plain", "") for row in board.render(width=80).renderables
+    ]
+    assert not any("Pending links" in text for text in texts)
+
+
 def test_board_line_moves_from_url_to_progress_to_verdict():
     board = LaneBoard()
 

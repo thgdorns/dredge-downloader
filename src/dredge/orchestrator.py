@@ -298,6 +298,7 @@ def run_pass(
 
     board = _make_board(out)
     if board:
+        board.set_pending(bool(records.read_lines(paths.clipboard)))
         board.start()
     try:
         while pending or active:
@@ -495,6 +496,7 @@ def run_pass(
 
             if board:
                 board.ensure(range(1, runtime.max_downloads + 1), active)
+                board.set_pending(bool(records.read_lines(paths.clipboard)))
                 board.set_paused(paths.paused.exists(), len(active))
                 for slot in sorted(active):
                     name, pct, speed = lane_status_tail(paths.lane_log(slot))

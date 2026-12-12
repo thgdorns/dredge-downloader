@@ -475,6 +475,7 @@ class FakeBoard:
         self.done: list[tuple[int, str]] = []
         self.refreshes = 0
         self.paused: tuple[bool, int] = (False, 0)
+        self.pending = False
 
     def start(self) -> None:
         self.started += 1
@@ -484,6 +485,9 @@ class FakeBoard:
 
     def ensure(self, slots, active=()) -> None:
         pass
+
+    def set_pending(self, pending) -> None:
+        self.pending = pending
 
     def set_paused(self, paused, finishing=0) -> None:
         self.paused = (paused, finishing)

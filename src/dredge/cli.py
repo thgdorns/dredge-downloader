@@ -603,11 +603,8 @@ def _stage_message(urls: list[str]) -> str:
     """The console line for a copy that landed in clipboard.txt."""
     if len(urls) == 1:
         url = urls[0].split("\t")[0]
-        return f"{url} added to clipboard.txt. Press (M)enu -> (C) to queue"
-    return (
-        f"{len(urls)} URL(s) added to clipboard.txt. "
-        "Press (M)enu -> (C) to queue"
-    )
+        return f"{url} added to clipboard.txt."
+    return f"{len(urls)} URL(s) added to clipboard.txt."
 
 
 def _start_capture(runtime: Runtime) -> clipboard.Capture | None:

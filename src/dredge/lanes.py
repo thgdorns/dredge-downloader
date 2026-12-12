@@ -56,6 +56,7 @@ class LaneBoard:
         self._done_at: dict[int, float] = {}
         self._lines: dict[int, Text] = {}
         self._paused = False
+        self._pending = False
         self._finishing = 0
         self._live = Live(
             self.render(),
@@ -83,6 +84,15 @@ class LaneBoard:
         # A blank row above and below keeps the lanes from running into the log
         # lines already printed and into the bottom edge of the window.
         rows: list[Text] = [Text("")]
+        if self._pending:
+            # Links are staged in clipboard.txt and wait for the menu's c; say
+            # it above the lanes so a copied link is not forgotten mid-pass.
+            pending = Text(
+                "Pending links awaiting confirmation. Press (M)enu -> (C).",
+                "orange1",
+            )
+            pending.truncate(limit, overflow="ellipsis")
+            rows.append(pending)
         if self._paused:
             # The queue is held: say so on the board, or a P press looks ignored
             # while the lanes that were already running keep going.
@@ -101,6 +111,10 @@ class LaneBoard:
             rows.append(text)
         rows.append(Text(""))
         return Group(*rows)
+
+    def set_pending(self, pending: bool) -> None:
+        """Show the clipboard hint above the lanes while links wait to queue."""
+        self._pending = pending
 
     def set_paused(self, paused: bool, finishing: int = 0) -> None:
         """Show whether the queue is held, and how many lanes are still running."""

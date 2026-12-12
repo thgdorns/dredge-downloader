@@ -95,6 +95,7 @@ _PAGE_CSS = """
   }
   .q-table thead th { padding: 2px 8px; font-size: 11px; }
   .q-tab { min-height: 34px; }
+  .clipboard-alert .q-icon { color: #ff5252 !important; }
   /* Quasar paints these at 10px inline; the four page jumps need to be hit. */
   .q-table__bottom button[aria-label="First page"],
   .q-table__bottom button[aria-label="Previous page"],
@@ -472,7 +473,7 @@ def build(paths: Paths) -> None:
         archive_label = ui.label("").classes("text-[11px] opacity-60")
 
         with ui.tabs().classes("w-full") as tabs:
-            clipboard_tab = ui.tab("Clipboard")
+            clipboard_tab = ui.tab("Clipboard").classes("clipboard-alert")
             lanes_tab = ui.tab("Lanes")
             queue_tab = ui.tab("Queue")
             fail_tab = ui.tab("Failed")
@@ -701,6 +702,10 @@ def build(paths: Paths) -> None:
                 f"failed {len(snap.fail)}  "
                 f"skipped {len(snap.skip)}  offline {len(snap.offline)}"
             )
+            wanted_icon = "error" if snap.clipboard else None
+            if clipboard_tab.icon != wanted_icon:
+                clipboard_tab.icon = wanted_icon
+                clipboard_tab.update()
             archive_label.set_text(
                 f"archive {snap.archive_rows:,} rows · {_size(snap.archive_bytes / 1e6)} · "
                 f"newest {snap.archive_last or '?'} · pending rows {snap.fold_pending}"

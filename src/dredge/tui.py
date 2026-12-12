@@ -87,7 +87,7 @@ def show_checks_menu(
             menu.MenuItem(
                 "3", f"retry skipped   move skip.txt back into the queue ({skip_count} link(s))"
             ),
-            menu.MenuItem("4", "skip failed     move fail.txt into skip.txt (never retried)"),
+            menu.MenuItem("4", "skip failed     move fail.txt into skip.txt (parked)"),
             menu.MenuItem("5", "probe files     copy links; queue each picture/attachment URL"),
             menu.MenuItem(
                 "6", f"lanes           [{runtime.max_downloads}]  concurrent downloads "
@@ -407,7 +407,7 @@ def retry_failed(runtime: Runtime, knowledge: Knowledge) -> None:
 
 
 def skip_failed(runtime: Runtime, knowledge: Knowledge) -> None:
-    """Move every fail.txt URL into skip.txt: never retried again."""
+    """Move every fail.txt URL into skip.txt: parked, retried when asked."""
     paths = runtime.paths
     if not paths.fail.exists():
         _say("fail.txt is missing.", "yellow")
@@ -430,6 +430,6 @@ def skip_failed(runtime: Runtime, knowledge: Knowledge) -> None:
         _say(f"could not update the records: {exc}", "red")
         return
     state.update_failed_set(runtime, knowledge)
-    _say(f"{len(add)} link(s) moved from fail.txt to skip.txt (never retried).", "green")
+    _say(f"{len(add)} link(s) moved from fail.txt to skip.txt (parked).", "green")
     if len(failed) > len(add):
         _say(f"{len(failed) - len(add)} were already in skip.txt.", "darkgray")

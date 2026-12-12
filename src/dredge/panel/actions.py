@@ -11,7 +11,7 @@ change behind it, so the panel never needs the lock for the data edits:
                  stopped: a running pass rewrites the queue from memory and would
                  drop the lines (the race the lock exists for)
 * retry one   -> the same move for a single line
-* skip one    -> move a single queue/failed line into ``skip.txt`` (never retried)
+* skip one    -> move a single queue/failed line into ``skip.txt`` (parked)
 * start/stop  -> the engine process itself: spawn ``start-dredge.cmd``, or pause
                  it, wait for the extractors, then kill it (the user asked for a
                  hard stop; Dredge's job object takes any child with it)
@@ -170,7 +170,7 @@ def retry_failed(paths: Paths) -> int:
 
 
 def retry_skipped(paths: Paths) -> int:
-    """Move every skipped link back into the queue (``skip.txt`` is never retried)."""
+    """Move every skipped link back into the queue (``skip.txt`` is a parked list)."""
     lines = read_lines(paths.skip)
     if not lines:
         return 0
@@ -180,7 +180,7 @@ def retry_skipped(paths: Paths) -> int:
 
 
 def skip_all_failed(paths: Paths) -> int:
-    """Move every failed link into ``skip.txt`` (never retried); returns the count.
+    """Move every failed link into ``skip.txt`` (parked); returns the count.
 
     A link already in skip.txt is not appended again. Removing the moved lines
     (not clearing the file) keeps a failure the engine appends concurrently.
@@ -243,7 +243,7 @@ def delete_line(paths: Paths, source: Path, line: str) -> bool:
 
 
 def skip_one(paths: Paths, line: str) -> bool:
-    """Move a single queue or failed line into ``skip.txt`` (never retried).
+    """Move a single queue or failed line into ``skip.txt`` (parked).
 
     A queued link is the one case the pass dispatches from memory, so it keeps
     the pause guard; a failed line can be skipped live.

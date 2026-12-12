@@ -56,11 +56,14 @@ engines see it).
   `# <path>` for every file it skips as already archived; when none of those
   paths exists any more the record is stale, so the worker repeats the run once
   with `-o archive=null` instead of writing an "archived as downloaded" row.
-- **A post with no files is parked, not recorded.** Some posts carry only text
-  (an announcement, a link drop); `--write-info-json` still writes a metadata
-  file, which used to look like a produced file and turned the post into
-  `OK|gallery-dl` with an empty row. It now answers `EMPTY|gallery-dl`, keeps the
-  `.description` and parks the link in skip.txt.
+- **A post with no files is recorded, not parked.** Some posts carry only text
+  (an announcement, a link drop). gallery-dl tells the two cases apart by itself:
+  a post that is only text is HTTP 200 with no media and no warning, and its
+  `.description` is appended to `downloads.tsv` as `OK|gallery-dl`; a post the
+  mirror has not imported yet prints
+  `Incomplete/Missing file import ('pending')` and shows only preview
+  placeholders, so it stays parked in skip.txt. When no `.description` can be
+  written the text-only post answers `EMPTY|gallery-dl` and is parked as well.
 - **kemono.cr answers 403** to a plain HTTP client (Cloudflare); gallery-dl with
   the exported cookies and its impersonation gets through.
 - Creator pages expand into per-post URLs and are crawled one at a time

@@ -2625,3 +2625,16 @@ def test_an_iwara_login_hint_on_a_dead_video_is_offline(tmp_path, monkeypatch):
     )
 
     assert verdict == "OFFLINE"
+
+
+def test_an_iwara_processing_video_is_offline(tmp_path, monkeypatch):
+    """A video stuck in iwara's encoder is a site bug, not a retryable failure."""
+    verdict, _ = run(
+        tmp_path, monkeypatch,
+        {"yt": {"rc": 1, "text": (
+            "ERROR: [iwara] omxw9eW9BF5tdg: No video formats found!"
+        )}},
+        url="https://www.iwara.tv/video/omxw9eW9BF5tdg",
+    )
+
+    assert verdict == "OFFLINE"

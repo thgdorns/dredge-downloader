@@ -60,11 +60,13 @@ _PREVIEW_LINE = re.compile(r"\('preview only'\)")
 # yt-dlp's own wording when the account may not watch a video ("Private video.
 # Login if you have permissions to watch."). Retrying cannot change it.
 _PRIVATE_LINE = re.compile(r"(?i)\bprivate video\b")
-# iwara says a video is gone in two ways: logged in, its API answers
+# iwara says a video is gone in several ways: logged in, its API answers
 # "Iwara says: errors.notFound"; logged out, yt-dlp falls back to its generic
-# "Video may need login to view" hint. Neither is a login gate.
+# "Video may need login to view" hint; and a video stuck in "processing" (a site
+# bug) leaves yt-dlp with "No video formats found". None is a login gate.
 _IWARA_OFFLINE_LINE = re.compile(
-    r"(?i)\[iwara\].*(?:errors\.notfound|video may need login to view)"
+    r"(?i)\[iwara\].*(?:errors\.notfound|video may need login to view|"
+    r"no video formats found|video is processing)"
 )
 # The kemono family's warning for a post it knows but has not imported yet:
 # every file URL answers 404 until the mirror does the import.

@@ -14,7 +14,36 @@ mediafire_rs, gdown, ffmpeg and Node.js.
 > diff before trusting it with a large library. For a polished downloader, use
 > the engines directly.
 
-![four lanes busy with the lane board underneath](docs/images/lanes.png)
+## What it looks like
+
+### Main window
+
+![Dredge console with four lanes busy and the lane board underneath](docs/images/lanes.png)
+
+Dredge runs in a console window. The **lane board** at the bottom has one line
+per download slot: queue position, the URL or file being written, percentage and
+speed. Finished links scroll above it with their engine (`OK|gallery-dl`,
+`OK|yt-dlp`, `FAILED`, `OFFLINE`, ...) and a clickable output path. **M** opens
+the menu; **P** pauses or resumes.
+
+### Web panel (optional)
+
+![Dredge web panel on the Lanes tab: four lanes with engine, folder, progress, speed and file, plus the last run log](docs/images/panel.png)
+
+A local web panel that runs next to Dredge and never takes its lock. It shows
+live lanes with engine, folder, progress, speed and current file, the last run
+log, and tabs for the queue, clipboard, failed, skipped, offline and archive
+history. It exposes the same controls as the console menu: pause/resume,
+start/close, retry, skip, delete, queue copied links, and run options such as
+records check and when-done action.
+
+```powershell
+.venv\Scripts\pip install "dredge[ui]"
+dredge-panel --root D:\path\to\runtime    # http://127.0.0.1:8765
+```
+
+From a release zip, `start-panel.cmd` (or `./start-panel.sh`) installs the UI
+extra on first run and starts the panel for you.
 
 ## Why another downloader?
 
@@ -94,24 +123,6 @@ copy config\gallery-dl.conf.example  config\gallery-dl.conf
 
 Point at the folder holding `config/`, `data/` and `logs/` with `--root DIR`
 (default: current directory). **M** opens the menu; **P** pauses/resumes.
-
-## Web panel (optional)
-
-![Dredge web panel on the Lanes tab: four lanes with engine, folder, progress, speed and file, plus the last run log](docs/images/panel.png)
-
-A local web panel that runs next to Dredge and never takes its lock. It shows
-live lanes with progress and speed, the last run log, and tabs for the queue,
-clipboard, failed, skipped, offline and archive history. It exposes the same
-controls as the console menu: pause/resume, start/stop, retry, skip, delete,
-queue copied links, and run options such as records check and when-done action.
-
-```powershell
-.venv\Scripts\pip install "dredge[ui]"
-dredge-panel --root D:\path\to\runtime    # http://127.0.0.1:8765
-```
-
-From a release zip, `start-panel.cmd` (or `./start-panel.sh`) installs the UI
-extra on first run and starts the panel for you.
 
 ## Configuration and docs
 

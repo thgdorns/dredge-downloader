@@ -26,7 +26,6 @@ _SKIP_SEGMENTS = {
     "folder", "folders", "dir", "file", "files", "d", "l", "f", "view",
     "download", "archive", "public", "share", "s", "u",
 }
-_MEGA_FOLDER = re.compile(r"(?i)/folder/([A-Za-z0-9_-]+)(?:#([A-Za-z0-9_-]+))?")
 
 
 def load_domains(path: str | Path) -> tuple[str, ...]:
@@ -55,8 +54,6 @@ def filehost_folder(
     url: str,
     knowledge: Knowledge,
     filehosts: tuple[str, ...],
-    *,
-    mega_name: str | None = None,
 ) -> str:
     """Subfolder for a file-host collection link, ``""`` for a single file."""
     h = host(url)
@@ -66,19 +63,13 @@ def filehost_folder(
     if not any(bare == d or bare.endswith("." + d) for d in filehosts):
         return ""
 
-    if bare in ("mega.nz", "mega.io"):
-        m = _MEGA_FOLDER.search(url)
-        if not m:
-            return ""
-        name = mega_name or m.group(1)
-        return _clean(name) or m.group(1)
-
     rule = knowledge.rule("http://" + bare)
     if rule and rule.folder:
         m = re.search(rule.folder, url)
         if not m:
             return ""                      # a single-file link: no collection
-        return _clean(unquote(m.group(1)))
+        name = _clean(unquote(m.group(1)))
+        return name
 
     path = re.sub(r"^[a-z]+://[^/]+", "", url, flags=re.IGNORECASE)
     path = re.sub(r"[?#].*$", "", path)

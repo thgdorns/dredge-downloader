@@ -11,7 +11,7 @@ change behind it, so the panel never needs the lock for the data edits:
                  stopped: a running pass rewrites the queue from memory and would
                  drop the lines (the race the lock exists for)
 * retry one   -> the same move for a single line
-* skip one    -> move a single queue/failed line into ``skip.txt`` (parked)
+* skip one    -> move a single queue/failed line into ``later.txt`` (parked)
 * start/stop  -> the engine process itself: spawn ``start-dredge.cmd``, or pause
                  it, wait for the extractors, then kill it (the user asked for a
                  hard stop; Dredge's job object takes any child with it)
@@ -30,8 +30,16 @@ import tempfile
 import time
 from pathlib import Path
 
+from ..archive import load_sets
 from ..config import Paths
-from ..records import append_lines, read_lines, remove_lines, write_lines
+from ..records import (
+    append_lines,
+    clipboard_queue_line,
+    read_lines,
+    remove_lines,
+    write_lines,
+)
+from ..urls import Knowledge
 from . import model
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -87,15 +95,18 @@ def add_links(paths: Paths, text: str) -> int:
 def queue_clipboard(paths: Paths, line: str) -> str:
     """Move one staged line into ``queue.txt``.
 
-    Returns ``"queued"``, ``"already queued"`` (queue.txt already holds it, so
-    nothing is moved) or ``"missing"`` (it left the clipboard file). Appending
-    is adopted by a running pass, so this works without pausing.
+    A scanned line's third column (the referrer) is dropped here: queue.txt
+    carries only ``URL<TAB>folder``. Returns ``"queued"``, ``"already queued"``
+    (queue.txt already holds the queued form, so nothing is moved) or
+    ``"missing"`` (it left the clipboard file). Appending is adopted by a
+    running pass, so this works without pausing.
     """
-    if line in read_lines(paths.queue):
+    target = clipboard_queue_line(line)
+    if target in read_lines(paths.queue):
         return "already queued"
     if not _take(paths.clipboard, line):
         return "missing"
-    append_lines(paths.queue, [line])
+    append_lines(paths.queue, [target])
     return "queued"
 
 
@@ -109,7 +120,8 @@ def queue_all_clipboard(paths: Paths) -> tuple[int, int]:
 
     A line already in queue.txt, or a second copy of one earlier in the
     clipboard file, is skipped instead of appended again: queue.txt keeps one
-    line per URL, and the engine would drop the duplicate later anyway.
+    line per queued link, and the engine would drop the duplicate later anyway.
+    Two scanned lines that differ only by referrer become one queue line.
     """
     lines = read_lines(paths.clipboard)
     if not lines:
@@ -118,11 +130,12 @@ def queue_all_clipboard(paths: Paths) -> tuple[int, int]:
     moved: list[str] = []
     skipped = 0
     for line in lines:
-        if line in known:
+        target = clipboard_queue_line(line)
+        if target in known:
             skipped += 1
             continue
-        known.add(line)
-        moved.append(line)
+        known.add(target)
+        moved.append(target)
     if moved:
         append_lines(paths.queue, moved)
     remove_lines(paths.clipboard, lines)
@@ -170,19 +183,44 @@ def retry_failed(paths: Paths) -> int:
 
 
 def retry_skipped(paths: Paths) -> int:
-    """Move every skipped link back into the queue (``skip.txt`` is a parked list)."""
+    """Move skipped links back into the queue; partial posts stay parked.
+
+    A URL already recorded in downloads.tsv is an incomplete/partial post (its
+    later.txt line is the marker): queued for retry with skip=true, kept in
+    later.txt until the retry completes. Unrecorded parked links leave later.txt
+    as before.
+    """
     lines = read_lines(paths.skip)
     if not lines:
         return 0
+    try:
+        knowledge = Knowledge.load(paths.config)
+        seen, _archived = load_sets(paths.archive, knowledge)
+    except OSError:
+        knowledge = None
+        seen = set()
+    keep: list[str] = []
+    if knowledge is not None:
+        for line in lines:
+            url = line.partition("\t")[0].strip()
+            keys = knowledge.keys(url)
+            ident = knowledge.seen_id(keys[0]) if keys else ""
+            if (
+                url in seen
+                or any(key in seen for key in keys)
+                or bool(ident and ident in seen)
+            ):
+                keep.append(line)
     append_lines(paths.queue, lines)
-    remove_lines(paths.skip, lines)
+    kept = set(keep)
+    remove_lines(paths.skip, [line for line in lines if line not in kept])
     return len(lines)
 
 
 def skip_all_failed(paths: Paths) -> int:
-    """Move every failed link into ``skip.txt`` (parked); returns the count.
+    """Move every failed link into ``later.txt`` (parked); returns the count.
 
-    A link already in skip.txt is not appended again. Removing the moved lines
+    A link already in later.txt is not appended again. Removing the moved lines
     (not clearing the file) keeps a failure the engine appends concurrently.
     """
     lines = read_lines(paths.fail)
@@ -206,7 +244,7 @@ def delete_all_failed(paths: Paths) -> int:
 
 
 def delete_all_skipped(paths: Paths) -> int:
-    """Clear skip.txt without queueing anything; returns the count."""
+    """Clear later.txt without queueing anything; returns the count."""
     lines = read_lines(paths.skip)
     if not lines:
         return 0
@@ -243,7 +281,7 @@ def delete_line(paths: Paths, source: Path, line: str) -> bool:
 
 
 def skip_one(paths: Paths, line: str) -> bool:
-    """Move a single queue or failed line into ``skip.txt`` (parked).
+    """Move a single queue or failed line into ``later.txt`` (parked).
 
     A queued link is the one case the pass dispatches from memory, so it keeps
     the pause guard; a failed line can be skipped live.

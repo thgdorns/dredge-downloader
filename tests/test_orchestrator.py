@@ -639,7 +639,7 @@ class FakePrivateWorker:
 
 
 def test_a_private_video_is_parked_in_skip_txt(tmp_path, monkeypatch):
-    """A private video cannot be fixed by retrying: skip.txt, not fail.txt."""
+    """A private video cannot be fixed by retrying: later.txt, not fail.txt."""
     paths = Paths(tmp_path)
     paths.ensure()
     settings = Settings.load(
@@ -735,6 +735,125 @@ def test_an_invalid_link_is_parked_in_skip_txt(tmp_path, monkeypatch):
     assert records.read_lines(paths.fail) == []
 
 
+class FakePartialWorker:
+    """A worker that saved some files and left the rest pending/locked."""
+
+    verdict = "PENDING|gallery-dl"
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def download(self, url, *, dest, flat, dest_tpl, ignore_records, lane_log,
+                 result, archive, slot, **kwargs):
+        Path(lane_log).write_text(f"[test] {url}\r\n", encoding="utf-8")
+        Path(archive).write_text(
+            "2026-01-01 00:00:00\texample.com/p\t123_thumb.png\t10\n",
+            encoding="utf-8",
+        )
+        Path(result).write_text(self.verdict, encoding="utf-8")
+        return self.verdict
+
+
+def test_a_partial_post_records_its_files_and_is_parked_in_skip_txt(
+    tmp_path, monkeypatch
+):
+    """A recorded post with more files owed is parked in later.txt, not fail.txt."""
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    records.write_lines(paths.queue, ["https://example.com/p"])
+    monkeypatch.setattr(orchestrator, "Worker", FakePartialWorker)
+
+    runtime = Runtime(paths, settings)
+    stats = run_pass(
+        runtime, Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(), out=lambda line: None,
+    )
+
+    assert stats is not None
+    assert stats.parked == 1
+    assert stats.failed == 0
+    assert records.read_lines(paths.skip) == ["https://example.com/p"]
+    assert records.read_lines(paths.fail) == []
+    assert "123_thumb.png" in paths.archive.read_text(encoding="utf-8")
+    assert "example.com/p" in runtime.seen
+
+
+def test_a_partial_verdict_is_parked_in_skip_txt_not_fail_txt(tmp_path, monkeypatch):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    records.write_lines(paths.queue, ["https://example.com/p"])
+    monkeypatch.setattr(orchestrator, "Worker", FakePartialWorker)
+    monkeypatch.setattr(FakePartialWorker, "verdict", "PARTIAL|gallery-dl")
+
+    stats = run_pass(
+        Runtime(paths, settings), Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(), out=lambda line: None,
+    )
+
+    assert stats is not None
+    assert records.read_lines(paths.skip) == ["https://example.com/p"]
+    assert records.read_lines(paths.fail) == []
+    monkeypatch.setattr(FakePartialWorker, "verdict", "PENDING|gallery-dl")
+
+
+def test_a_completed_retry_clears_its_skip_txt_marker(tmp_path):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    runtime = Runtime(paths, settings)
+    url = "https://example.com/p"
+    records.write_lines(paths.skip, [url])
+    runtime.skip_always.update(knowledge.keys(url))
+
+    _settle(
+        set(), runtime, knowledge, url, "OK|gallery-dl",
+        ["2026-01-01 00:00:00\texample.com/p\tnew.jpg\t10"],
+    )
+
+    assert records.read_lines(paths.skip) == []
+    assert "example.com/p" not in runtime.skip_always
+
+
+def test_catch_up_allows_a_recorded_post_that_is_parked_for_retry(tmp_path):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    url = "https://example.com/p"
+    keys = set(knowledge.keys(url))
+    paths.staged_queue.write_text(url + "\n", encoding="utf-8")
+
+    added = _catch_up_queue(
+        paths, knowledge, [], [], [], set(), settings,
+        seen=keys, skip_always=keys,
+    )
+
+    assert added == [url]
+
+
+def test_a_recorded_skip_txt_post_is_retried_as_a_partial(tmp_path):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    runtime = Runtime(paths, settings)
+    url = "https://example.com/p"
+    keys = set(knowledge.keys(url))
+    runtime.seen.update(keys)
+    runtime.skip_always.update(keys)
+
+    assert orchestrator._partial_retry(runtime, knowledge, url) is True
+
+
 def test_a_terminal_gets_one_line_per_lane(tmp_path, monkeypatch):
     paths = Paths(tmp_path)
     paths.ensure()
@@ -789,6 +908,31 @@ def test_catch_up_queue_adds_a_line_written_during_a_pass(tmp_path):
     assert _catch_up_queue(
         paths, knowledge, ordered, pending, remaining, queued, settings
     ) == []
+
+
+def test_catch_up_queue_skips_an_unchanged_file(tmp_path):
+    """The 0.5 s loop must not re-read queue.txt just to find nothing new."""
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    records.write_lines(paths.queue, ["https://example.com/a"])
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    ordered: list[str] = []
+    pending: list[int] = []
+    remaining: list[str] = []
+    queued: set[str] = set()
+    queue_sig: list[tuple[int, int] | None] = [None]
+
+    first = _catch_up_queue(
+        paths, knowledge, ordered, pending, remaining, queued, settings,
+        queue_sig=queue_sig,
+    )
+    second = _catch_up_queue(
+        paths, knowledge, ordered, pending, remaining, queued, settings,
+        queue_sig=queue_sig,
+    )
+
+    assert first == ["https://example.com/a"]
+    assert second == []
 
 
 def test_catch_up_queue_ignores_links_already_downloaded(tmp_path):
@@ -951,11 +1095,14 @@ def test_a_queued_name_goes_into_that_subfolder(tmp_path, monkeypatch):
         no_capture=True, progress_every_seconds=0,
     )
     records.write_lines(paths.queue, ["https://example.com/good\tSome Author"])
-    seen: list[tuple[str, Path, str]] = []
+    seen: list[tuple[str, Path, str, Path]] = []
 
     class RecordingWorker(FakeWorker):
         def download(self, url, **kwargs):
-            seen.append((url, Path(kwargs["dest"]), kwargs["dest_tpl"]))
+            seen.append((
+                url, Path(kwargs["dest"]), kwargs["dest_tpl"],
+                Path(kwargs["base_dest"]),
+            ))
             return super().download(url, **kwargs)
 
     monkeypatch.setattr(orchestrator, "Worker", RecordingWorker)
@@ -967,7 +1114,8 @@ def test_a_queued_name_goes_into_that_subfolder(tmp_path, monkeypatch):
 
     author = tmp_path / "dest" / "Some Author"
     assert seen == [
-        ("https://example.com/good", author, str(author / settings.tpl_flat))
+        ("https://example.com/good", author, str(author / settings.tpl_flat),
+         tmp_path / "dest")
     ]
 
 
@@ -1103,7 +1251,7 @@ def test_sleeping_for_space_happens_once_and_clears_the_switch(tmp_path, monkeyp
     paths.ensure()
     settings = Settings.load(paths, dest_default=tmp_path / "dest")
     runtime = Runtime(paths, settings)
-    runtime.sleep_when_no_space = True
+    runtime.when_done = "sleep"
     knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
     records.write_lines(paths.queue, ["https://example.com/a"])
 
@@ -1137,7 +1285,68 @@ def test_sleeping_for_space_happens_once_and_clears_the_switch(tmp_path, monkeyp
         cli.run_loop(runtime, knowledge, Engines())
 
     assert calls["sleeps"] == 1
-    assert runtime.sleep_when_no_space is False
+    assert runtime.when_done == "off"
+
+
+def test_when_done_sleep_fires_once_on_an_empty_queue(tmp_path, monkeypatch):
+    """The queue emptying is the other "done" moment the sleep has to cover."""
+    from dredge import cli
+    from dredge.engines import Engines
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    runtime = Runtime(paths, settings)
+    runtime.when_done = "sleep"
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+
+    class Stop(Exception):
+        pass
+
+    calls = {"sleeps": 0}
+
+    def fake_sleep():
+        calls["sleeps"] += 1
+        return True
+
+    def stop_wait(*args, **kwargs):
+        raise Stop
+
+    monkeypatch.setattr(cli, "_start_capture", lambda runtime: None)
+    monkeypatch.setattr(cli, "run_pass", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli.power, "sleep_now", fake_sleep)
+    monkeypatch.setattr(cli.state, "wait_for_change", stop_wait)
+
+    with pytest.raises(Stop):
+        cli.run_loop(runtime, knowledge, Engines())
+
+    assert calls["sleeps"] == 1
+    assert runtime.when_done == "off"
+
+
+def test_when_done_close_stops_the_run_and_asks_the_panel_to_shut_down(
+    tmp_path, monkeypatch,
+):
+    from dredge import cli
+    from dredge.engines import Engines
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    runtime = Runtime(paths, settings)
+    runtime.when_done = "close"
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+
+    monkeypatch.setattr(cli, "_start_capture", lambda runtime: None)
+    monkeypatch.setattr(cli, "run_pass", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        cli.state, "wait_for_change",
+        lambda *args, **kwargs: pytest.fail("close must end the run, not wait"),
+    )
+
+    assert cli.run_loop(runtime, knowledge, Engines()) == 0
+    # The panel polls this file and shuts itself down when it sees it.
+    assert paths.panel_stop.exists()
 
 
 def test_a_pause_mid_pass_stops_new_lanes(tmp_path, monkeypatch):
@@ -1210,6 +1419,46 @@ def test_a_429_retry_skips_the_files_the_first_attempt_saved(tmp_path, monkeypat
     assert calls == [False, True]
     # A restart must still see the post as unfinished.
     assert records.read_lines(paths.fail) == ["https://example.com/post/1"]
+
+
+def test_a_host_window_expiry_is_announced_once(tmp_path, monkeypatch):
+    """A DEFER with a host sets both the line and host windows; say it once."""
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    records.write_lines(paths.queue, ["https://example.com/post/1"])
+    calls: list[str] = []
+
+    class DeferringWorker(FakeWorker):
+        def download(self, url, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                until = f"{time.time() + 0.2:.0f}|example.com"
+                Path(kwargs["result"]).write_text(
+                    f"DEFER|{until}", encoding="utf-8"
+                )
+                return f"DEFER|{until}"
+            return super().download(url, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "Worker", DeferringWorker)
+    messages: list[str] = []
+    stats = run_pass(
+        Runtime(paths, settings), Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(), out=messages.append,
+    )
+
+    assert stats is not None
+    assert len(calls) == 2
+    expiry = [
+        message for message in messages
+        if "wait window over" in message
+        or "waiting links are free to download again" in message
+    ]
+    assert len(expiry) == 1
+    assert "example.com" in expiry[0]
 
 
 def test_a_link_that_keeps_deferring_ends_in_fail_txt(tmp_path, monkeypatch):
@@ -1451,4 +1700,82 @@ def test_a_line_added_while_the_plan_is_built_is_not_erased(tmp_path, monkeypatc
 
     assert seen == ["https://example.com/first", "https://example.com/second"]
     assert paths.queue.read_text(encoding="utf-8").strip() == ""
+
+
+class FakeParkedPartialWorker:
+    """A locked post: some visible files saved, URL returned as PENDING."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def download(self, url, *, dest, flat, dest_tpl, ignore_records, lane_log,
+                 result, archive, slot, **kwargs):
+        Path(lane_log).write_text(f"[test] {url}\r\n", encoding="utf-8")
+        Path(archive).write_text(
+            "2026-12-15 00:00:00\texample.com/post/123\tthumb.png\t10\n",
+            encoding="utf-8",
+        )
+        Path(result).write_text("PENDING|gallery-dl", encoding="utf-8")
+        return "PENDING|gallery-dl"
+
+
+def test_a_locked_partial_post_goes_to_skip_txt_with_its_row(tmp_path, monkeypatch):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    url = "https://example.com/post/123"
+    records.write_lines(paths.queue, [url])
+    monkeypatch.setattr(orchestrator, "Worker", FakeParkedPartialWorker)
+
+    runtime = Runtime(paths, settings)
+    stats = run_pass(
+        runtime, Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(), out=lambda line: None,
+    )
+
+    assert stats is not None
+    assert stats.parked == 1
+    assert stats.failed == 0
+    assert records.read_lines(paths.skip) == [url]
+    assert records.read_lines(paths.fail) == []
+    assert "thumb.png" in paths.archive.read_text(encoding="utf-8")
+    assert "example.com/post/123" in runtime.seen
+
+
+def test_settling_a_success_clears_its_skip_txt_marker(tmp_path):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    runtime = Runtime(paths, Settings.load(paths))
+    url = "https://example.com/post/1"
+    records.write_lines(paths.skip, [url])
+    runtime.skip_always.update(knowledge.keys(url))
+
+    _settle(set(), runtime, knowledge, url, "OK|gallery-dl", ["row"])
+
+    assert records.read_lines(paths.skip) == []
+    assert "example.com/post/1" not in runtime.skip_always
+
+
+def test_catch_up_queue_accepts_a_recorded_post_parked_for_retry(tmp_path):
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    url = "https://example.com/post/1"
+    keys = set(knowledge.keys(url))
+    records.write_lines(paths.staged_queue, [url])
+    ordered: list[str] = []
+    pending: list[int] = []
+    remaining: list[str] = []
+    queued: set[str] = set()
+
+    added = _catch_up_queue(
+        paths, knowledge, ordered, pending, remaining, queued, settings,
+        seen=keys, queue_sig=[None], skip_always=keys,
+    )
+
+    assert added == [url]
 

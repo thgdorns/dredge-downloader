@@ -1,27 +1,23 @@
 #!/usr/bin/env python3
-"""Delete duplicate downloads inside dredge's folders, on every drive.
+"""Delete enumerated duplicate downloads inside dredge's folders, on every drive.
 
-Two things count as a duplicate, and both are sent to the recycle bin:
+Only one thing counts as a duplicate, and it is sent to the recycle bin:
 
-    1. an enumerated copy - ``skip = "enumerate"`` makes gallery-dl write
-       ``photo.1.jpg`` instead of overwriting ``photo.jpg``, and a run that dies
-       before it records what it saved leaves those numbered copies behind. The
-       name must be ``<original>.<number><ext>`` (``photo.1.jpg``) or
-       ``<original>.<number>`` (``photo.jpg.1``), ``<original><ext>`` must sit
-       in the same folder, and both files must have exactly the same size;
-    2. the same file name and the same byte size anywhere across the scanned
-       folders - a link that was downloaded twice (another URL, another pass,
-       or the fallback switching drive letters) keeps its name and size, so the
-       copy that is not on the default destination goes.
+    an enumerated copy - ``skip = "enumerate"`` makes gallery-dl write
+    ``photo.1.jpg`` instead of overwriting ``photo.jpg``, and a run that dies
+    before it records what it saved leaves those numbered copies behind. The
+    name must be ``<original>.<number><ext>`` (``photo.1.jpg``) or
+    ``<original>.<number>`` (``photo.jpg.1``), ``<original><ext>`` must sit
+    in the same folder, and both files must have exactly the same size.
 
 The size check is the safety net: a file that differs in size is a different
 download, not a copy, and is left alone. Nothing is ever deleted when an
 enumerated copy's original is missing. ``--verify`` also compares SHA-256, which
 catches the rare case of two different files that happen to have the same size.
 
-Every destination in ``config/dredge.conf`` is scanned (the default one first,
-so its copy is the one kept), together with the same folder on each fallback
-drive that is mounted. ``--folder`` scans something else instead.
+Every destination in ``config/dredge.conf`` is scanned, together with the same
+folder on each fallback drive that is mounted. ``--folder`` scans something
+else instead.
 
 The delete is undoable: ``send2trash`` when it is installed, otherwise the
 Windows shell's recycle-bin delete (no extra package needed). On a platform
@@ -146,13 +142,12 @@ def sweep_folders(root: Path) -> list[Path]:
 
 
 def find_duplicates(
-    folders: list[Path], *, verify: bool, numbered_only: bool = False
+    folders: list[Path], *, verify: bool
 ) -> tuple[list[tuple[Path, Path, int]], int]:
     """``([(copy, kept_copy, size)], scanned_files)`` for everything to delete.
 
-    Enumerated copies are matched inside their own folder; the same-name and
-    same-size sweep runs across all folders at once, so a second download that
-    landed on another drive is caught too.
+    Enumerated copies are matched inside their own folder only: the original
+    must sit beside the numbered copy with the same byte size.
     """
     files: list[tuple[Path, int]] = []
     scanned = 0
@@ -178,23 +173,6 @@ def find_duplicates(
             print(f"  kept   {path}  (same size as {original.name}, different content)")
             continue
         doomed[path] = (original, size)
-
-    groups: dict[tuple[str, int], list[Path]] = {}
-    if not numbered_only:
-        for path, size in files:
-            if path in doomed:
-                continue
-            groups.setdefault((path.name, size), []).append(path)
-        for (name, size), paths in groups.items():
-            if len(paths) < 2:
-                continue
-            keep = paths[0]         # the default destination is scanned first
-            keep_digest = digest(keep) if verify else ""
-            for path in paths[1:]:
-                if verify and digest(path) != keep_digest:
-                    print(f"  kept   {path}  (same name and size as {keep}, different content)")
-                    continue
-                doomed[path] = (keep, size)
 
     found = [(path, keep, size) for path, (keep, size) in doomed.items()]
     return found, scanned
@@ -252,9 +230,9 @@ def delete(path: Path, *, permanent: bool) -> str:
 def main(argv: list[str] | None = None) -> int:
     _safe_console()
     parser = argparse.ArgumentParser(
-        description="Find duplicate downloads in dredge's download folders - "
-                    "<name>.N.<ext> copies, and the same name and size on another "
-                    "drive - and delete them (recycle bin unless --permanent).",
+        description="Find enumerated duplicate downloads in dredge's download "
+                    "folders - <name>.N.<ext> copies of a file in the same folder - "
+                    "and delete them (recycle bin unless --permanent).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("Examples:", 1)[1] if "Examples:" in __doc__ else None,
     )
@@ -280,11 +258,6 @@ def main(argv: list[str] | None = None) -> int:
              "that is not a copy)",
     )
     parser.add_argument(
-        "--numbered-only", action="store_true",
-        help="only delete <name>.1.<ext> style copies; skip the same-name sweep "
-             "across folders",
-    )
-    parser.add_argument(
         "--quiet", action="store_true",
         help="only print the summary, not every copy found",
     )
@@ -306,9 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         print("scanning:")
         for folder in folders:
             print(f"  {_display(folder)}")
-    found, scanned = find_duplicates(
-        folders, verify=args.verify, numbered_only=args.numbered_only
-    )
+    found, scanned = find_duplicates(folders, verify=args.verify)
 
     total = sum(size for _, _, size in found)
     if not args.quiet:

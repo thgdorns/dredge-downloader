@@ -10,7 +10,7 @@ is listed by whichever engine can do it cheapest:
 4. yt-dlp as a last resort, flat first, then a normal simulated extraction.
 
 Nothing is downloaded, and nothing is queued before the list is classified:
-items already in the queue, skip.txt, fail.txt/offline.txt - or in the archive
+items already in the queue, later.txt, fail.txt/offline.txt - or in the archive
 when the records check is on - are counted and left alone. This applies to
 post-level items; ``-g`` file lists are not filtered by gallery-dl's archive
 (see :func:`gdl_file_urls`).
@@ -44,7 +44,7 @@ _HTTP = re.compile(r"(?i)^https?://")
 class Item:
     url: str
     title: str = ""
-    why: str = ""          # "", queued, skip.txt, failed/offline, downloaded
+    why: str = ""          # "", queued, later.txt, failed/offline, downloaded
 
 
 @dataclass
@@ -62,7 +62,7 @@ class Result:
         return (
             f"{self.counts.get('new', 0)} new -> queue.txt; "
             f"{self.counts.get('queued', 0)} already queued; "
-            f"{self.counts.get('skip', 0)} in skip.txt; "
+            f"{self.counts.get('skip', 0)} in later.txt; "
             f"{self.counts.get('failed', 0)} known-failed/offline; "
             f"{self.counts.get('downloaded', 0)} already downloaded; "
             f"{self.counts.get('unusable', 0)} unusable"
@@ -259,12 +259,12 @@ def classify(
         if _has(queued, item.url, keys, ident):
             why = "queued"
         elif archive_check and _has(skip, item.url, keys, ident):
-            why = "skip.txt"
+            why = "later.txt"
         elif archive_check and _has(failed, item.url, keys, ident):
             why = "failed/offline"
         elif archive_check and _has(seen, item.url, keys, ident):
             why = "downloaded"
-        counts[{"": "new", "queued": "queued", "skip.txt": "skip",
+        counts[{"": "new", "queued": "queued", "later.txt": "skip",
                 "failed/offline": "failed", "downloaded": "downloaded"}[why]] += 1
         out.append(Item(item.url, item.title, why))
     return out, counts
@@ -402,8 +402,11 @@ def run_mode(
     watcher = ClipboardWatcher()
     handled: set[str] = set()
 
-    def handle(url: str) -> None:
-        if url in handled:
+    def handle(line: str) -> None:
+        # A clipboard line may carry a folder and a referrer after the URL; a
+        # probe is about the URL itself.
+        url = line.partition("\t")[0].strip()
+        if not url or url in handled:
             return
         handled.add(url)
         result = probe(
@@ -415,9 +418,9 @@ def run_mode(
             out(paint.yellow(f"    {url_host(url)} is a file host: the link has no per-file URLs."))
             return
         report = format_result(result)
-        for position, line in enumerate(report.splitlines()):
+        for position, text in enumerate(report.splitlines()):
             # the summary line under the probe heading was Gray in the legacy menu
-            out(paint.gray(line) if position == 1 else line)
+            out(paint.gray(text) if position == 1 else text)
         if result.new:
             records.append_lines(paths.queue, [item.url for item in result.new])
             for item in result.new:

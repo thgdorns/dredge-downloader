@@ -14,7 +14,13 @@ FILEHOSTS = ("mega.nz", "mediafire.com")
 
 
 def knowledge() -> Knowledge:
-    return Knowledge(rules={}, global_rule=SiteRule(host="*"), mirrors=MirrorTable())
+    return Knowledge(
+        rules={
+            "mega.nz": parse_rule("mega.nz"),
+        },
+        global_rule=SiteRule(host="*"),
+        mirrors=MirrorTable(),
+    )
 
 
 def settings_with(destinations=None, default="default"):
@@ -76,14 +82,9 @@ def test_folder_rule_that_does_not_match_means_single_file():
     assert filehost_folder(url, knowledge_, FILEHOSTS) == ""
 
 
-def test_mega_folder_falls_back_to_the_id_without_decryption():
+def test_a_mega_folder_is_left_to_megatools_default():
     url = "https://mega.nz/folder/AbCdEf12#KeyPart"
-    assert filehost_folder(url, knowledge(), FILEHOSTS) == "AbCdEf12"
-
-
-def test_a_decrypted_mega_name_is_used_when_given():
-    url = "https://mega.nz/folder/AbCdEf12#KeyPart"
-    assert filehost_folder(url, knowledge(), FILEHOSTS, mega_name="My Folder") == "My Folder"
+    assert filehost_folder(url, knowledge(), FILEHOSTS) == ""
 
 
 def test_path_traversal_in_a_folder_name_is_neutralised():

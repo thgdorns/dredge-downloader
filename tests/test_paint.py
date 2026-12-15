@@ -11,6 +11,13 @@ def test_paint_wraps_and_strips(monkeypatch):
     assert paint.strip(text) == "boom"
 
 
+def test_quick_edit_is_cleared_and_extended_flags_are_set():
+    # QuickEdit is bit 0x40; 0x80 makes the change effective on Windows.
+    assert paint._without_quick_edit(0x0040) == 0x0080
+    assert paint._without_quick_edit(0x0080 | 0x0004) == 0x0084
+    assert paint._without_quick_edit(0x0040 | 0x0080 | 0x0004) == 0x0084
+
+
 def test_paint_is_plain_when_colour_is_off(monkeypatch):
     monkeypatch.setattr(paint, "enabled", lambda: False)
 

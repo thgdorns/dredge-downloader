@@ -203,6 +203,7 @@ def run(
     timeout: float | None = None,
     stop_on: str | None = None,
     stall: float | None = None,
+    watch: Callable[[str], bool] | None = None,
 ) -> tuple[int, str]:
     """Run a command, stream its output to ``sink``, return ``(rc, text)``.
 
@@ -214,6 +215,10 @@ def run(
     ``stall`` is the silent case: an engine that prints nothing at all (a
     stalled socket, a hung megatools) never trips ``stop_on`` and never returns,
     so a watchdog kills it after that many seconds without output.
+
+    ``watch`` sees every complete line and returns True to kill the process.
+    gdown uses it to stop a folder after a run of per-file access refusals;
+    otherwise it would spend minutes printing one failure per file.
     """
     lines: list[str] = []
     stop = re.compile(stop_on) if stop_on else None
@@ -271,6 +276,12 @@ def run(
             lines.append(line)
             if sink:
                 sink(line)
+            if watch is not None and watch(line):
+                lines.append(
+                    "[dredge] engine stopped: repeated per-file access failures"
+                )
+                proc.kill()
+                break
             if stop is not None and stop.search(line):
                 lines.append("[dredge] engine stopped: it cannot make progress")
                 proc.kill()

@@ -8,6 +8,7 @@ pointing both at the same root produces the same decisions.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -47,6 +48,16 @@ MEDIA_EXT = (
 AV_EXT = (
     "mp4|mkv|webm|mov|avi|flv|wmv|m4v|ts|mpg|mpeg|3gp|mp3|m4a|flac|wav|opus|aac"
 )
+
+# What a run does when it is done: the queue is empty or no destination drive
+# has room. The order is the menu order in both the console and the panel.
+WHEN_DONE_ACTIONS = ("off", "close", "sleep", "shutdown")
+WHEN_DONE_LABELS = {
+    "off": "Nothing",
+    "close": "Close Dredge and the web interface",
+    "sleep": "Put PC to sleep",
+    "shutdown": "Shutdown PC",
+}
 
 
 @dataclass(frozen=True)
@@ -145,7 +156,7 @@ class Paths:
 
     @property
     def skip(self) -> Path:
-        return self.data / "skip.txt"
+        return self.data / "later.txt"
 
     @property
     def fold_pending(self) -> Path:
@@ -164,6 +175,16 @@ class Paths:
     @property
     def paused(self) -> Path:
         return self.state / "paused"
+
+    @property
+    def panel_stop(self) -> Path:
+        """The engine touches this to make a running panel shut down."""
+        return self.state / "panel-stop"
+
+    @property
+    def live_options(self) -> Path:
+        """Run-only switches shared by the console menu and the web panel."""
+        return self.state / "live-options.json"
 
     @property
     def lock(self) -> Path:
@@ -299,15 +320,16 @@ class Settings:
     no_capture: bool = False
     no_prompt: bool = False
     ignore_records: bool = False
+    # Automatic sidecar scan (menu 1 -> S). "on" makes every download read its
+    # .description/JSON sidecars for links, stage them in clipboard.txt and
+    # recycle the sidecar; a post with no files is read from the engine's JSON
+    # metadata instead, so nothing is left on disk. Saved in config/dredge.conf,
+    # so the choice survives a restart.
+    scan_links: str = "off"
     progress_every_seconds: int = 15
     # "WARNING: one URL produced N files (looks like a page listing)". A pixiv
     # gallery legitimately does this, so it can be turned off.
     warn_page_listing: str = "on"
-    # A mirror can keep only a thumbnail of a post's files. A preview-only post
-    # with no incomplete-import warning is offline (its originals are gone);
-    # this saves the post text as a .description beside it anyway, and does the
-    # same for a parked import (a preference, not a default).
-    preview_description: str = "off"
     # e-hentai charges GP for an original image unless the account is a donator
     # or the gallery is young, so the shipped default takes the 1280px resized
     # copy and never spends anything. "high" asks for the original and lets the
@@ -400,9 +422,8 @@ def _read_conf(path: Path) -> tuple[dict[str, object], dict[str, dict[str, str]]
         "gdl": str, "megatools": str, "mediafire": str, "gdown": str,
         "cookies_browser": str,
         "idle_seconds": int, "progress_every_seconds": int,
-        "stall_seconds": int, "warn_page_listing": str,
+        "stall_seconds": int, "warn_page_listing": str, "scan_links": str,
         "quota_block_minutes": int, "timeout_block_minutes": int,
-        "preview_description": str,
         "exhentai_quality": str, "save_gp_peak": str, "ugoira_quality": str,
         "fold_batch_rows": int, "fold_batch_seconds": int,
     }
@@ -452,11 +473,18 @@ def save_setting(path: str | Path, key: str, value: str) -> None:
         text = pattern.sub(line, text, count=1)
     else:
         text = text.rstrip() + ("\n\n" if text.strip() else "") + line + "\n"
+    tmp = p.with_name(p.name + ".tmp")
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8", newline="")
+        # The engine re-reads this file while it runs; publish a whole config
+        # at once so it never sees a half-written scan_links line.
+        tmp.write_text(text, encoding="utf-8", newline="")
+        os.replace(tmp, p)
     except OSError:
-        pass
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        with contextlib.suppress(OSError):
+            p.write_text(text, encoding="utf-8", newline="")
 
 
 @dataclass
@@ -468,14 +496,18 @@ class Runtime:
     max_downloads: int = field(default=4)
     archive_check: bool = True
     strict_generic: bool = False
-    # Off at every start: sleeping on a full disk is opt-in per run from the
-    # checks menu, never a saved default.
-    sleep_when_no_space: bool = False
+    # Off at every start: closing, sleeping or shutting down the machine when
+    # the run is done is opt-in per run from the checks menu, never a saved
+    # default. One of ``WHEN_DONE_ACTIONS``.
+    when_done: str = "off"
     pause_shown: bool = False
     # record sets, kept current by state.py
     seen: set[str] = field(default_factory=set)
     archived: set[str] = field(default_factory=set)
     failed: set[str] = field(default_factory=set)
+    # The destination the failure/skip line carried, by the same keys as
+    # ``failed``: a plain retry line can then keep the folder it failed under.
+    failed_specs: dict[str, str] = field(default_factory=dict)
     skip_always: set[str] = field(default_factory=set)
     arc_loaded: bool = False
     arc_sig: str = ""

@@ -91,19 +91,43 @@ def test_checks_menu_reports_the_current_switches(tmp_path, monkeypatch):
     assert "lanes" in text
     assert "pause/resume" in text
     assert "strict mode     [OFF]" in text
-    assert "sleep on low disk  [OFF]" in text
+    assert "when done       [OFF]" in text
+    assert "scan downloaded URL for more links  [OFF]" in text
     # ON is Gray, OFF is Yellow: the legacy menu warned about a disabled check
     assert colors[0] == "gray"
 
 
 def test_strict_mode_option_toggles(tmp_path, monkeypatch):
-    _, runtime, knowledge = setup(tmp_path)
+    paths, runtime, knowledge = setup(tmp_path)
     answers = iter(["8"])
     monkeypatch.setattr(tui.menu, "select", lambda *a, **k: next(answers, None))
 
     tui.show_checks_menu(runtime, knowledge)
 
     assert runtime.strict_generic is True
+    assert state.read_live_options(paths)["strict_mode"] is True
+
+
+def test_records_check_option_is_published_to_the_panel(tmp_path, monkeypatch):
+    paths, runtime, knowledge = setup(tmp_path)
+    answers = iter(["1", None])
+    monkeypatch.setattr(tui.menu, "select", lambda *a, **k: next(answers, None))
+
+    tui.show_checks_menu(runtime, knowledge)
+
+    assert runtime.archive_check is False
+    assert state.read_live_options(paths)["records_check"] is False
+
+
+def test_the_scan_toggle_is_saved_to_the_config(tmp_path, monkeypatch):
+    paths, runtime, knowledge = setup(tmp_path)
+    answers = iter(["S", None])
+    monkeypatch.setattr(tui.menu, "select", lambda *a, **k: next(answers, None))
+
+    tui.show_checks_menu(runtime, knowledge)
+
+    assert runtime.settings.scan_links == "on"
+    assert "scan_links = on" in paths.settings.read_text(encoding="utf-8")
 
 
 def test_pausing_writes_the_pending_rows(tmp_path):
@@ -121,18 +145,40 @@ def test_pausing_writes_the_pending_rows(tmp_path):
     assert paths.fold_pending.read_text(encoding="utf-8") == ""
 
 
-def test_sleep_on_low_disk_option_toggles_for_this_run_only(tmp_path, monkeypatch):
+def test_when_done_is_a_submenu_and_run_only(tmp_path, monkeypatch):
     paths, runtime, knowledge = setup(tmp_path)
-    answers = iter(["9", None])
+    answers = iter(["9", "3", None])
     monkeypatch.setattr(tui.menu, "select", lambda *a, **k: next(answers, None))
 
     tui.show_checks_menu(runtime, knowledge)
 
-    # Opt-in per run: the switch lives on the runtime, never in dredge.conf,
+    # Opt-in per run: the choice lives on the runtime, never in dredge.conf,
     # so every start begins with it off.
-    assert runtime.sleep_when_no_space is True
+    assert runtime.when_done == "sleep"
+    assert state.read_live_options(paths)["when_done"] == "sleep"
     text = paths.settings.read_text(encoding="utf-8") if paths.settings.exists() else ""
-    assert "sleep_when_no_space" not in text
+    assert "when_done" not in text
+
+
+def test_when_done_submenu_offers_the_four_actions(tmp_path, monkeypatch):
+    _, runtime, knowledge = setup(tmp_path)
+    shown: list[str] = []
+    answers = iter(["9", None])
+
+    def fake_select(title, items, close="close"):
+        if title == "when done":
+            shown.extend(item.label for item in items)
+        return next(answers, None)
+
+    monkeypatch.setattr(tui.menu, "select", fake_select)
+    tui.show_checks_menu(runtime, knowledge)
+
+    assert shown == [
+        "Nothing",
+        "Close Dredge and the web interface",
+        "Put PC to sleep",
+        "Shutdown PC",
+    ]
 
 
 def test_the_top_level_menu_offers_the_clipboard(tmp_path, monkeypatch):
@@ -242,6 +288,20 @@ def test_retry_skipped_does_not_queue_a_line_twice(tmp_path):
     tui.retry_skipped(runtime, knowledge)
 
     assert records.read_lines(paths.queue).count("https://example.com/skip") == 1
+
+
+def test_retry_skipped_keeps_a_recorded_partial_parked(tmp_path):
+    """A recorded row + skip line is an incomplete post: keep the marker."""
+    paths, runtime, knowledge = setup(tmp_path)
+    url = "https://example.com/skip"
+    runtime.seen.update(knowledge.keys(url))
+    state.update_failed_set(runtime, knowledge)
+
+    tui.retry_skipped(runtime, knowledge)
+
+    assert "https://example.com/skip" in records.read_lines(paths.queue)
+    assert records.read_lines(paths.skip) == ["https://example.com/skip"]
+    assert "example.com/skip" in runtime.skip_always
 
 
 def test_latest_run_log_is_the_newest_file(tmp_path):

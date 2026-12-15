@@ -115,6 +115,112 @@ def test_a_megadl_lane_shows_its_url_and_file(tmp_path):
     assert lane.target.startswith("Ariake - Black Mamba")
 
 
+def test_a_megadl_lane_shows_progress_and_speed(tmp_path):
+    """megatools prints the percentage, exact bytes and speed on one line."""
+    import time
+
+    paths = root(tmp_path)
+    log = paths.logs / "lane1.log"
+    log.write_text(
+        "[17:57:24] [megadl] https://mega.nz/file/abc#key\n"
+        "Adios.rar: 0.02% - 522.8\u00a0KiB (535340 bytes) of 2.7\u00a0GiB "
+        "(501.2\u00a0KiB/s)\n",
+        encoding="utf-8",
+    )
+    now = time.time()
+    os.utime(log, (now, now))
+
+    lane = model.read_lane(paths, 1)
+
+    assert lane is not None
+    assert lane.engine == "megatools"
+    assert lane.target == "Adios.rar"
+    assert lane.percent_text == "0.02%"
+    assert lane.done == 535340
+    assert round(lane.total / 1024**3, 1) == 2.7
+    assert round(lane.speed / 1024, 1) == 501.2
+    assert lane.active is True
+
+
+def test_a_gdown_lane_shows_progress_target_and_speed(tmp_path):
+    """gdown prints To: and a tqdm bar; the lane panel used to show neither."""
+    import time
+
+    paths = root(tmp_path)
+    log = paths.logs / "lane1.log"
+    log.write_text(
+        "[19:06:49] [gdown] https://drive.google.com/drive/folders/abc\n"
+        "Downloading...\n"
+        "From: https://drive.google.com/uc?id=1HehGX\n"
+        "To: E:\\Downloads\\Hurry-Workshop\\Yaoyorozu momo1\\38.png\n"
+        " 20%|██        | 524k/2.57M [00:00<00:01, 1.91MB/s]\n",
+        encoding="utf-8",
+    )
+    now = time.time()
+    os.utime(log, (now, now))
+
+    lane = model.read_lane(paths, 1)
+
+    assert lane is not None
+    assert lane.engine == "gdown"
+    assert lane.target == "38.png"
+    assert lane.target_path == r"E:\Downloads\Hurry-Workshop\Yaoyorozu momo1\38.png"
+    assert lane.percent_text == "20%"
+    assert lane.done == 524 * 1024
+    assert lane.total == 2.57 * 1024**2
+    assert round(lane.speed / 1e6, 2) == 1.91
+    assert lane.active is True
+
+
+def test_a_multi_file_lane_target_uses_the_last_path(tmp_path):
+    """Gallery lanes list every file written so far; the lane link uses the last."""
+    paths = root(tmp_path)
+    (paths.logs / "lane1.log").write_text(
+        "[12:00:00] [gallery-dl] https://example.com/post/1\n", encoding="utf-8"
+    )
+    (paths.logs / "lane1.target").write_text(
+        "E:\\Downloads\\creator\\a.png\nE:\\Downloads\\creator\\b.png\n",
+        encoding="utf-8",
+    )
+
+    lane = model.read_lane(paths, 1)
+
+    assert lane is not None
+    assert lane.target_path == r"E:\Downloads\creator\b.png"
+    assert lane.target == "b.png"
+
+
+def test_a_gdown_folder_resets_progress_for_each_file(tmp_path):
+    paths = root(tmp_path)
+    (paths.logs / "lane1.log").write_text(
+        "[19:06:49] [gdown] https://drive.google.com/drive/folders/abc\n"
+        "To: E:\\Downloads\\folder\\first.png\n"
+        " 50%|█████     | 1.00M/2.00M [00:00<00:00, 1.00MB/s]\n"
+        "To: E:\\Downloads\\folder\\second.png\n",
+        encoding="utf-8",
+    )
+
+    lane = model.read_lane(paths, 1)
+
+    assert lane is not None
+    assert lane.target == "second.png"
+    assert lane.percent_text == ""
+    assert lane.done == lane.total == lane.speed == 0.0
+
+
+def test_a_mdrs_lane_is_labelled_mdrs(tmp_path):
+    paths = root(tmp_path)
+    (paths.logs / "lane1.log").write_text(
+        "[19:06:49] [mdrs] https://www.mediafire.com/file/abc/file.zip/file\n",
+        encoding="utf-8",
+    )
+
+    lane = model.read_lane(paths, 1)
+
+    assert lane is not None
+    assert lane.engine == "mdrs"
+
+
 def test_lane_reads_gallery_dl_field_order(tmp_path):
     """gallery-dl prints bytes, bytes/s, total (a different order from yt-dlp)."""
     paths = root(tmp_path)
@@ -220,6 +326,26 @@ def test_archive_rows_are_cached_by_mtime(tmp_path):
     assert model.archive_last_row(paths) == "2026-12-10 11:00:00"
 
 
+def test_load_archive_keeps_raw_lines_until_a_page_is_shown(tmp_path):
+    paths = root(tmp_path)
+    paths.archive.write_text(
+        "2026-12-10 10:00:00\turl-a\ta.mp4\t10\tAuthor\n"
+        "2026-12-10 09:00:00\turl-b\tb.mp4\t20\n",
+        encoding="utf-8",
+    )
+
+    rows = model.load_archive(paths)
+
+    assert rows == [
+        "2026-12-10 10:00:00\turl-a\ta.mp4\t10\tAuthor",
+        "2026-12-10 09:00:00\turl-b\tb.mp4\t20",
+    ]
+    assert model.archive_fields(rows[0]) == (
+        "2026-12-10 10:00:00", "url-a", "a.mp4", "10", "Author"
+    )
+    assert model.archive_fields(rows[1])[4] == ""
+
+
 def test_snapshot_collects_the_records_lanes_and_run(tmp_path):
     paths = root(tmp_path)
     paths.queue.write_text("https://example.com/q1\n", encoding="utf-8")
@@ -284,6 +410,25 @@ def test_folder_label_names_the_destination_or_the_tab_suffix(tmp_path):
     ) == "(porn)"
 
 
+def test_a_clipboard_lines_third_field_is_the_referrer_not_the_folder(tmp_path):
+    settings = settings_for(tmp_path)
+    knowledge = knowledge_for()
+    line = (
+        "https://example.com/x\tHurry-Workshop\\119545702\t"
+        "https://example.com/post/1"
+    )
+
+    assert model.folder_label(line, knowledge, settings) == "Hurry-Workshop\\119545702"
+    assert model.clipboard_fields(line) == (
+        "https://example.com/x",
+        "Hurry-Workshop\\119545702",
+        "https://example.com/post/1",
+    )
+    assert model.clipboard_fields("https://example.com/x") == (
+        "https://example.com/x", "", "",
+    )
+
+
 def test_folder_label_without_settings_is_blank():
     assert model.folder_label("https://example.com/x", None, None) == ""
 
@@ -295,4 +440,19 @@ def test_destination_name_maps_a_finished_folder_back_to_its_destination(tmp_pat
     assert model.destination_name(r"E:\Downloads\creator", settings) == "(default)"
     assert model.destination_name(r"D:\Elsewhere\folder", settings) == "folder"
     assert model.destination_name("", settings) == ""
+
+
+def test_destination_relative_is_the_folder_below_the_destination_root(tmp_path):
+    settings = settings_for(tmp_path)
+
+    assert model.destination_relative(
+        r"E:\Downloads\Hurry-Workshop\Yaoyorozu momo1\38.png",
+        settings,
+        is_file=True,
+    ) == r"Hurry-Workshop\Yaoyorozu momo1"
+    assert model.destination_relative(r"E:\Downloads", settings) == "(default)"
+    assert model.destination_relative(r"E:\OTR\porn", settings) == "(porn)"
+    assert model.destination_relative(
+        r"D:\Elsewhere\folder\file.mp4", settings, is_file=True
+    ) == "folder"
 

@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import dredge.worker as worker_module
+from dredge import records
 from dredge.config import Paths, Settings
 from dredge.engines import Engines
 from dredge.sites import MirrorTable, SiteRule, parse_rule
@@ -19,9 +20,15 @@ def knowledge(rule: SiteRule | None = None) -> Knowledge:
 def make_runner(behaviour: dict[str, dict]):
     """Fake engine call: writes the "downloaded" files and the manifest."""
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         engine = "gdl" if Path(str(args[0])).stem.lower() in ("gdl", "gallery-dl") else "yt"
         spec = behaviour.get(engine, {})
+        if "--dump-json" in args:
+            text = spec.get("dump", spec.get("text", ""))
+            if sink and text:
+                for line in text.splitlines():
+                    sink(line)
+            return spec.get("dump_rc", 0), text
         dest = None
         for flag in ("-d", "-D", "-P"):
             if flag in args:
@@ -36,21 +43,27 @@ def make_runner(behaviour: dict[str, dict]):
                 # after_move:extractor belongs to the extractor file
                 if template.startswith(("after_move:filepath", "after:{_path}")):
                     manifest = Path(args[index + 2])
-        if dest and "--write-info-json" in args and spec.get("info") is not None:
-            # the post metadata gallery-dl writes even when every file is skipped
-            info_dir = dest / spec.get("info_dir", "")
-            info_dir.mkdir(parents=True, exist_ok=True)
-            (info_dir / "info.json").write_text(
-                json.dumps(spec["info"]), encoding="utf-8"
-            )
         names = spec.get("files") or ([spec["file"]] if spec.get("file") else [])
+        contents = spec.get("contents") or {}
         saved: list[str] = []
         if dest:
             dest.mkdir(parents=True, exist_ok=True)
             for name in names:
                 path = dest / name
-                path.write_bytes(b"x" * spec.get("size", 200_000))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if name in contents:
+                    path.write_text(contents[name], encoding="utf-8")
+                else:
+                    path.write_bytes(b"x" * spec.get("size", 200_000))
                 saved.append(str(path))
+            # A sidecar is written next to the media but is not part of the
+            # download manifest, exactly as the engines report it.
+            for name, body in contents.items():
+                if name in names:
+                    continue
+                path = dest / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body, encoding="utf-8")
         if manifest and saved:
             manifest.parent.mkdir(parents=True, exist_ok=True)
             manifest.write_text("\n".join(saved), encoding="utf-8")
@@ -97,15 +110,13 @@ def test_a_preview_only_post_is_offline_without_fetching_the_text(
 
     gallery-dl skips every file, exits 0 and never mentions a pending import, so
     the archive considers the post complete. Nothing can fetch the originals, so
-    the post is dead - like a kemono post whose file URLs answer 404. The
-    description stays a preference, so nothing is written by default.
+    the post is dead - like a kemono post whose file URLs answer 404. No text
+    sidecar is written: the description postprocessor was abandoned.
     """
     behaviour = {"gdl": {
         "rc": 0,
         "text": "[pawchive][info] 1: Skipping abc.jpg ('preview only')",
         "files": [],
-        "info": {"id": "1", "title": "A post", "content": "<p>Hello</p>"},
-        "info_dir": "creator/1",
     }}
 
     verdict, root = run(
@@ -115,41 +126,6 @@ def test_a_preview_only_post_is_offline_without_fetching_the_text(
     assert verdict == "OFFLINE"
     assert not list((root / "dest").rglob("*.description"))
     assert not list((root / "dest").rglob("info.json"))
-
-
-def test_a_preview_only_post_is_offline_but_keeps_its_text_when_asked(
-    tmp_path, monkeypatch
-):
-    """With preview_description on, the dead post still leaves its text.
-
-    The post is offline (the full files are gone), but the post text is the only
-    thing that can still be saved, so the .description is written beside nothing.
-    """
-    behaviour = {"gdl": {
-        "rc": 0,
-        "text": "[pawchive][info] 1: Skipping abc.jpg ('preview only')",
-        "files": [],
-        "info": {
-            "id": "1",
-            "title": "A post",
-            "content": "<p>Hello &amp; welcome</p><p>second line</p>",
-            "published": "2025-12-30T22:02:47",
-        },
-        "info_dir": "creator/1",
-    }}
-
-    verdict, root = run(
-        tmp_path, monkeypatch, behaviour, url="https://example.com/post/1",
-        preview_description="on",
-    )
-
-    assert verdict == "OFFLINE"
-    description = root / "dest" / "creator" / "1" / "1_A post.description"
-    assert description.exists()
-    text = description.read_text(encoding="utf-8")
-    assert "Hello & welcome" in text
-    assert "second line" in text
-    assert "https://example.com/post/1" in text
 
 
 def test_a_missing_gallery_dl_token_asks_the_pass_to_authorize(tmp_path, monkeypatch):
@@ -188,14 +164,14 @@ def test_an_incomplete_mega_folder_link_is_parked(tmp_path, monkeypatch):
     """megatools refuses a folder link with no #key before asking MEGA anything.
 
     Nothing can be said about the folder then - not even whether it exists - so
-    the link is parked (skip.txt), not failed: the same folder with its key is
+    the link is parked (later.txt), not failed: the same folder with its key is
     the same archive key and stays fetchable.
     """
     rule = parse_rule('mega.nz engine=megadl')
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         return 0, (
             "WARNING: Skipping invalid Mega download link: "
             "https://mega.nz/folder/P90Hya7a"
@@ -227,7 +203,7 @@ def test_an_unsupported_url_follows_its_redirect_once(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         text = "Unsupported URL: https://pawchive.pw/patreon/post/166153284"
         if sink:
@@ -238,7 +214,7 @@ def test_an_unsupported_url_follows_its_redirect_once(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_module, 'run', fake)
     worker = Worker(paths, settings, Engines(gdl='gallery-dl'), knowledge(rule))
     canonical = 'https://pawchive.pw/patreon/user/179582398/post/166153284'
-    monkeypatch.setattr(worker, '_redirect_target', lambda url: canonical)
+    monkeypatch.setattr(worker, '_redirect_target', lambda url, **kwargs: canonical)
 
     verdict = worker.download(
         'https://pawchive.pw/patreon/post/166153284',
@@ -262,13 +238,13 @@ def test_no_redirect_means_no_second_attempt(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         return 1, 'Unsupported URL: https://pawchive.pw/patreon/post/1'
 
     monkeypatch.setattr(worker_module, 'run', fake)
     worker = Worker(paths, settings, Engines(gdl='gallery-dl'), knowledge(rule))
-    monkeypatch.setattr(worker, '_redirect_target', lambda url: None)
+    monkeypatch.setattr(worker, '_redirect_target', lambda url, **kwargs: None)
 
     verdict = worker.download(
         'https://pawchive.pw/patreon/post/1',
@@ -293,7 +269,7 @@ def test_eblocked_names_a_link_not_the_ip(tmp_path, monkeypatch):
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         return 1, (
             "ERROR: Download failed for 'https://mega.nz/file/x#k': "
             "API call 'g' failed: Server returned error EBLOCKED"
@@ -326,7 +302,7 @@ def test_a_wrong_mega_key_is_parked_not_failed(tmp_path, monkeypatch):
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         return 1, (
             "WARNING: Skipping FS node sx5SgIDS because it has malformed attributes\n"
             "WARNING: Skipping FS node UhIR0ZrJ because it has malformed attributes"
@@ -353,7 +329,7 @@ def test_a_deleted_mega_file_is_offline_not_failed(tmp_path, monkeypatch):
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         return 1, (
             "ERROR: Download failed for 'https://mega.nz/file/78sCWSjC#x': API "
             "call 'g' failed: Server returned error ENOENT"
@@ -374,33 +350,33 @@ def test_a_deleted_mega_file_is_offline_not_failed(tmp_path, monkeypatch):
     assert 'ENOENT' in log
 
 
-def test_a_folderview_link_is_given_to_gdown_as_a_folder(tmp_path, monkeypatch):
-    """gdown reads the last path segment as the id: "folderview" is not one.
+def test_a_folderview_link_is_rewritten_for_gdown(tmp_path, monkeypatch):
+    """gdown only auto-detects /drive/folders/<id>, so sites.txt rewrites it.
 
-    The sites.txt rewrite turns the legacy shape into /drive/folders/<id> (for
-    the engine and for the archive key), and --folder tells gdown to treat it as
-    a folder - without it a /drive/u/0/folders link is downloaded as a file.
+    No engine flag is needed: the URL the worker hands to gdown is already the
+    folder shape, and the archive key follows the same rewrite.
     """
     rule = parse_rule(
         r"drive.google.com engine=gdown "
-        r"rewrite=^https?://drive\.google\.com/folderview\?id=([A-Za-z0-9_-]+).*$"
+        r"rewrite=^https?://drive\.google\.com/(?:folderview\?id=|"
+        r"drive/u/[0-9]+/folders/)([A-Za-z0-9_-]+).*$"
         r"=>https://drive.google.com/drive/folders/\1"
     )
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
-        target = Path(args[args.index("-O") + 1].rstrip("\\/"))
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "clip.mp4").write_bytes(b"x" * 200_000)
+        folder = Path(args[args.index("-O") + 1]) / "aih kob"
+        folder.mkdir(parents=True, exist_ok=True)
+        clip = folder / "clip.mp4"
+        if sink:
+            sink(f"To: {clip}")
+        clip.write_bytes(b"x" * 200_000)
         return 0, ""
 
     monkeypatch.setattr(worker_module, "run", fake)
-    monkeypatch.setattr(
-        worker_module, "drive_folder_name", lambda fid, timeout=15.0: "aih kob"
-    )
     worker = Worker(paths, settings, Engines(gdown="gdown"), knowledge(rule))
 
     verdict = worker.download(
@@ -412,7 +388,7 @@ def test_a_folderview_link_is_given_to_gdown_as_a_folder(tmp_path, monkeypatch):
     )
 
     assert verdict == "OK|gdown"
-    assert "--folder" in calls[0]
+    assert "--folder" not in calls[0]
     assert (
         "https://drive.google.com/drive/folders/0B6mvlPjq2f4UbW1xNkdWSnQ0NHc"
         in calls[0]
@@ -425,7 +401,7 @@ def test_a_deleted_drive_file_is_offline_not_failed(tmp_path, monkeypatch):
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         return 1, (
             "Failed to retrieve file url: Cannot retrieve the public link of the "
             "file. You may need to change the permission to 'Anyone with the "
@@ -455,7 +431,7 @@ def test_a_throttled_drive_file_is_failed_not_offline(tmp_path, monkeypatch):
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         return 1, (
             "Cannot retrieve the public link of the file. You may need to change "
             "the permission to 'Anyone with the link', or have had many accesses."
@@ -478,25 +454,23 @@ def test_a_throttled_drive_file_is_failed_not_offline(tmp_path, monkeypatch):
     assert verdict == "FAILED"
 
 
-def test_a_drive_folder_is_named_after_the_folder_not_its_id(tmp_path, monkeypatch):
+def test_a_drive_folder_takes_the_name_gdown_gives_it(tmp_path, monkeypatch):
     rule = parse_rule('drive.google.com engine=gdown')
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
-    paths.cookies.parent.mkdir(parents=True, exist_ok=True)
-    paths.cookies.write_text('# Netscape HTTP Cookie File\n', encoding='utf-8')
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
-        target = Path(args[args.index('-O') + 1])
-        target.mkdir(parents=True, exist_ok=True)
-        (target / 'clip.mp4').write_bytes(b'x' * 10)
+        folder = Path(args[args.index('-O') + 1]) / '加长HMV'
+        folder.mkdir(parents=True, exist_ok=True)
+        clip = folder / 'clip.mp4'
+        if sink:
+            sink(f'To: {clip}')
+        clip.write_bytes(b'x' * 10)
         return 0, 'Download completed'
 
     monkeypatch.setattr(worker_module, 'run', fake)
-    monkeypatch.setattr(
-        worker_module, 'drive_folder_name', lambda fid, timeout=15.0: '加长HMV'
-    )
     worker = Worker(paths, settings, Engines(gdown='gdown'), knowledge(rule))
     verdict = worker.download(
         'https://drive.google.com/drive/folders/FOLDERID?usp=sharing',
@@ -507,37 +481,24 @@ def test_a_drive_folder_is_named_after_the_folder_not_its_id(tmp_path, monkeypat
     )
 
     assert verdict == 'OK|gdown'
-    assert Path(calls[0][calls[0].index('-O') + 1]).name == '加长HMV'
+    assert calls[0][calls[0].index('-O') + 1].endswith(os.sep)
+    assert (tmp_path / 'dest' / '加长HMV' / 'clip.mp4').is_file()
+    row = (tmp_path / 'lane1.archive').read_text(encoding='utf-8')
+    assert 'clip.mp4' in row
 
 
-def test_a_drive_folder_falls_back_to_the_id(monkeypatch):
-    class Fake:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self):
-            return b'not a drive page'
-
-    monkeypatch.setattr(worker_module.urllib.request, 'urlopen', lambda *a, **k: Fake())
-    assert worker_module.drive_folder_name('abc123') == ''
-
-
-def test_a_drive_folder_name_is_cleaned(monkeypatch):
-    class Fake:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self):
-            return b'<title>a/b: c &#x27;d&#x27; - Google Drive</title>'
-
-    monkeypatch.setattr(worker_module.urllib.request, 'urlopen', lambda *a, **k: Fake())
-    assert worker_module.drive_folder_name('abc123') == "a_b_ c 'd'"
+def test_a_gdown_to_line_names_the_folder_under_the_destination():
+    dest = Path(r'E:\Downloads\post')
+    assert worker_module._gdown_watch(
+        rf'To: {dest}\Folder\01.png', dest
+    ) == dest / 'Folder'
+    # a Google native export's To: line is the directory itself
+    assert worker_module._gdown_watch(
+        str(dest) + '\\Folder\\', dest
+    ) == dest / 'Folder'
+    # a single-file link lands directly in the destination
+    assert worker_module._gdown_watch(rf'To: {dest}\clip.mp4', dest) == dest
+    assert worker_module._gdown_watch(r'To: E:\elsewhere\x', dest) is None
 
 
 def _listing_html(gid: str, first: int, count: int = 20) -> str:
@@ -630,12 +591,12 @@ def test_listing_links_give_up_when_a_page_is_missing(tmp_path, monkeypatch):
 
 def test_a_page_list_on_a_gallery_is_fetched_as_image_page_links(tmp_path, monkeypatch):
     """The page list becomes /s/ links, one gallery-dl call with --range 1 each."""
-    rule = parse_rule("e-hentai.org engine=gdl")
+    rule = parse_rule("e-hentai.org engine=gdl itempage=/s/[0-9a-f]{6,}/\\d+-\\d+")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         return 0, ""
 
@@ -664,12 +625,12 @@ def test_a_page_list_on_a_gallery_is_fetched_as_image_page_links(tmp_path, monke
 
 
 def _page_run(tmp_path, monkeypatch, *, write_numbers: bool):
-    rule = parse_rule("e-hentai.org engine=gdl")
+    rule = parse_rule("e-hentai.org engine=gdl itempage=/s/[0-9a-f]{6,}/\\d+-\\d+")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     hashes = {459: "c339d6c4b6", 461: "52f2b498fb"}
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         dest = Path(args[args.index("-d") + 1])
         folder = dest / "Artist" / "Title"
         folder.mkdir(parents=True, exist_ok=True)
@@ -731,12 +692,12 @@ def test_files_without_a_page_stay_on_the_gallery_row(tmp_path, monkeypatch):
 
 
 def test_without_a_listing_the_page_list_is_still_a_range(tmp_path, monkeypatch):
-    rule = parse_rule("e-hentai.org engine=gdl")
+    rule = parse_rule("e-hentai.org engine=gdl itempage=/s/[0-9a-f]{6,}/\\d+-\\d+")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         return 0, ""
 
@@ -774,7 +735,7 @@ def test_a_ppixiv_page_in_the_fragment_becomes_a_range(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         dest = Path(args[args.index('-d') + 1])
         dest.mkdir(parents=True, exist_ok=True)
@@ -804,7 +765,7 @@ def test_a_link_without_a_page_uses_the_rule_default(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         dest = Path(args[args.index('-d') + 1])
         dest.mkdir(parents=True, exist_ok=True)
@@ -882,13 +843,12 @@ def test_a_file_already_on_disk_is_a_success(tmp_path, monkeypatch):
     assert verdict == "OK|yt-dlp"
 
 
-def test_a_pending_import_is_parked_with_its_text(tmp_path, monkeypatch):
-    """The archive has the post but not its files yet: park it, keep the text.
+def test_a_pending_import_is_parked(tmp_path, monkeypatch):
+    """The archive has the post but not its files yet: park it.
 
     gallery-dl answers every file URL with 404 while it warns "Incomplete/Missing
     file import ('pending')". Retrying that is pointless until the mirror
-    imports the post, so the link goes to skip.txt - but the post text is worth
-    saving now, because it is all that exists.
+    imports the post, so the link goes to later.txt. No text sidecar is written.
     """
     behaviour = {"gdl": {
         "rc": 1,
@@ -897,24 +857,14 @@ def test_a_pending_import_is_parked_with_its_text(tmp_path, monkeypatch):
             "[download][error] Failed to download 1_title_01_001.jpg"
         ),
         "files": [],
-        "info": {
-            "id": "1",
-            "title": "A pending post",
-            "content": "<p>coming soon</p>",
-            "published": "2026-06-10T22:00:00",
-        },
-        "info_dir": "creator/1",
     }}
 
     verdict, root = run(
         tmp_path, monkeypatch, behaviour, url="https://example.com/post/1",
-        preview_description="on",
     )
 
     assert verdict == "PENDING|gallery-dl"
-    description = root / "dest" / "creator" / "1" / "1_A pending post.description"
-    assert description.exists()
-    assert "coming soon" in description.read_text(encoding="utf-8")
+    assert not list((root / "dest").rglob("*.description"))
 
 
 def test_a_scraped_import_with_only_previews_is_parked(tmp_path, monkeypatch):
@@ -923,7 +873,7 @@ def test_a_scraped_import_with_only_previews_is_parked(tmp_path, monkeypatch):
     A post whose full files exceed pawchive's archive size limit answers with
     "Incomplete/Missing file import ('scraped')" and preview-only skips. The
     site says the files can arrive later (favorite the creator), so the link is
-    parked in skip.txt - unlike a preview-only post with no such warning.
+    parked in later.txt - unlike a preview-only post with no such warning.
     """
     behaviour = {"gdl": {
         "rc": 0,
@@ -932,93 +882,18 @@ def test_a_scraped_import_with_only_previews_is_parked(tmp_path, monkeypatch):
             "[pawchive][info] 1: Skipping abc.jpg ('preview only')"
         ),
         "files": [],
-        "info": {
-            "id": "1",
-            "title": "An oversized post",
-            "content": "<p>one file is too big</p>",
-            "published": "2026-10-01T04:00:11",
-        },
-        "info_dir": "creator/1",
     }}
 
     verdict, root = run(
         tmp_path, monkeypatch, behaviour, url="https://example.com/post/1",
-        preview_description="on",
     )
 
     assert verdict == "PENDING|gallery-dl"
-    description = root / "dest" / "creator" / "1" / "1_An oversized post.description"
-    assert description.exists()
-    assert "one file is too big" in description.read_text(encoding="utf-8")
-
-
-def test_a_description_rule_writes_one_description_and_no_json(tmp_path, monkeypatch):
-    """`description` on the rule: one <id>_<title>.description, no info.json.
-
-    gallery-dl is asked for --write-info-json (one file per post) instead of the
-    per-file metadata postprocessor; Dredge turns that into the plain-text
-    sidecar and removes the json again, so the post folder keeps exactly one
-    description.
-    """
-    rule = parse_rule("example.com engine=gdl description")
-    behaviour = {"gdl": {
-        "rc": 0,
-        "files": ["a.jpg"],
-        "info": {
-            "id": "1",
-            "title": "A post",
-            "content": "<p>hello &amp; welcome</p>",
-            "published": "2026-01-01T00:00:00",
-        },
-        "info_dir": "creator/1",
-    }}
-
-    verdict, root = run(
-        tmp_path, monkeypatch, behaviour, rule=rule,
-        url="https://example.com/post/1",
-    )
-
-    assert verdict == "OK|gallery-dl"
-    folder = root / "dest" / "creator" / "1"
-    description = folder / "1_A post.description"
-    assert description.exists()
-    assert "hello & welcome" in description.read_text(encoding="utf-8")
-    assert not (folder / "info.json").exists()
-    assert not list(folder.glob("*.json"))
-
-
-def test_a_description_rule_does_not_ask_for_info_json_on_a_creator_page(
-    tmp_path, monkeypatch
-):
-    """A creator page would leave one info.json per post behind."""
-    rule = parse_rule(
-        "example.com engine=gdl description playlist=user postid=^(\\d+)_ "
-        "posturl=https://{host}/{service}/user/{user}/post/{id}"
-    )
-    calls: list[list[str]] = []
-
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
-        calls.append(list(args))
-        return 0, ""
-
-    monkeypatch.setattr(worker_module, "run", fake)
-    paths = Paths(tmp_path)
-    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
-    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
-    worker.download(
-        "https://example.com/patreon/user/12345",
-        dest=tmp_path / "dest",
-        lane_log=tmp_path / "lane1.log",
-        result=tmp_path / "lane1.result",
-        archive=tmp_path / "lane1.archive",
-    )
-
-    assert calls
-    assert all("--write-info-json" not in call for call in calls)
+    assert not list((root / "dest").rglob("*.description"))
 
 
 def test_a_private_video_is_parked_not_failed(tmp_path, monkeypatch):
-    """yt-dlp names the condition, and no retry can change it: skip.txt, not fail.txt."""
+    """yt-dlp names the condition, and no retry can change it: later.txt, not fail.txt."""
     text = "ERROR: [iwara] abc: Private video. Login if you have permissions to watch."
     verdict, _ = run(tmp_path, monkeypatch, {
         "gdl": {"rc": 1, "text": text},
@@ -1080,7 +955,7 @@ def test_a_dry_run_never_writes_a_row(tmp_path, monkeypatch):
     )
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         return 0, ""
 
@@ -1263,6 +1138,65 @@ def test_keep_rule_keeps_only_the_first_file(tmp_path, monkeypatch):
     assert row.split("\t")[2] == "first.jpg"
 
 
+def test_min_and_keep_are_gallery_dl_pre_filters(tmp_path, monkeypatch):
+    """The engine should skip what Dredge used to download and delete."""
+    rule = parse_rule("example.com engine=gdl min=1M keep=2")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        calls.append(list(args))
+        dest = Path(args[args.index("-d") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "clip.mp4").write_bytes(b"x" * 200_000)
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(yt="yt-dlp", gdl="gallery-dl"),
+                    knowledge(rule))
+    verdict = worker.download(
+        "https://example.com/post/1",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|gallery-dl"
+    args = calls[0]
+    assert args[args.index("--filesize-min") + 1] == str(1024 * 1024)
+    assert args[args.index("--range") + 1] == "1-2"
+
+
+def test_min_and_keep_are_yt_dlp_pre_filters(tmp_path, monkeypatch):
+    rule = parse_rule("example.com engine=yt-dlp min=1M keep=2")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+    inner = make_runner({"yt": {"rc": 0, "file": "clip.mp4"}})
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        return inner(args, **kwargs)
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(yt="yt-dlp", gdl="gallery-dl"),
+                    knowledge(rule))
+    verdict = worker.download(
+        "https://example.com/post/1",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict.startswith("OK|yt-dlp")
+    args = calls[0]
+    assert args[args.index("--min-filesize") + 1] == str(1024 * 1024)
+    assert args[args.index("--playlist-items") + 1] == "1-2"
+
+
 def test_a_public_drive_folder_never_touches_the_cookie_jar(tmp_path, monkeypatch):
     """Drive is for public folders, so the anonymous run is the only one.
 
@@ -1276,11 +1210,14 @@ def test_a_public_drive_folder_never_touches_the_cookie_jar(tmp_path, monkeypatc
     paths.cookies.write_text('# Netscape HTTP Cookie File\n', encoding='utf-8')
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
-        target = Path(args[args.index('-O') + 1])
-        target.mkdir(parents=True, exist_ok=True)
-        (target / 'clip.mp4').write_bytes(b'x' * 200_000)
+        folder = Path(args[args.index('-O') + 1]) / 'Folder'
+        folder.mkdir(parents=True, exist_ok=True)
+        clip = folder / 'clip.mp4'
+        if sink:
+            sink(f'To: {clip}')
+        clip.write_bytes(b'x' * 200_000)
         return 0, 'Download completed'
 
     monkeypatch.setattr(worker_module, 'run', fake)
@@ -1298,6 +1235,55 @@ def test_a_public_drive_folder_never_touches_the_cookie_jar(tmp_path, monkeypatc
     assert '--no-cookies' in calls[0]
 
 
+def test_a_gdown_folder_stops_a_run_of_refusals_and_retries_with_cookies(
+    tmp_path, monkeypatch
+):
+    """Six concurrent folders used to grind through every refused file first."""
+    rule = parse_rule('drive.google.com engine=gdown refusals=8')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+    paths.cookies.parent.mkdir(parents=True, exist_ok=True)
+    paths.cookies.write_text('# Netscape HTTP Cookie File\n', encoding='utf-8')
+    calls: list[str] = []
+    watched: list[int] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None,
+             stall=None, watch=None):
+        calls.append('cookies' if '--cookies' in args else 'anonymous')
+        if '--no-cookies' in args:
+            for _ in range(20):
+                refused = (
+                    r"Failed to download E:\Downloads\x\1.png: "
+                    "Failed to retrieve file url:"
+                )
+                watched.append(1)
+                if watch is not None and watch(refused):
+                    return 1, 'repeated refusals'
+            return 1, 'repeated refusals'
+        target = Path(args[args.index('-O') + 1]) / 'Folder'
+        target.mkdir(parents=True, exist_ok=True)
+        clip = target / 'clip.mp4'
+        if sink:
+            sink(f'To: {clip}')
+        clip.write_bytes(b'x' * 200_000)
+        return 0, 'Download completed'
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(paths, settings, Engines(gdown='gdown'), knowledge(rule))
+    verdict = worker.download(
+        'https://drive.google.com/drive/folders/FOLDERID',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'OK|gdown'
+    assert calls == ['anonymous', 'cookies']
+    # The watcher stopped the anonymous run at the eighth refusal.
+    assert len(watched) == 8
+
+
 def test_a_private_drive_link_falls_back_to_the_cookie_jar(tmp_path, monkeypatch):
     rule = parse_rule('drive.google.com engine=gdown')
     paths = Paths(tmp_path)
@@ -1306,12 +1292,15 @@ def test_a_private_drive_link_falls_back_to_the_cookie_jar(tmp_path, monkeypatch
     paths.cookies.write_text('# Netscape HTTP Cookie File\n', encoding='utf-8')
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         if '--no-cookies' not in args:
-            target = Path(args[args.index('-O') + 1])
+            target = Path(args[args.index('-O') + 1]) / 'Folder'
             target.mkdir(parents=True, exist_ok=True)
-            (target / 'clip.mp4').write_bytes(b'x' * 200_000)
+            clip = target / 'clip.mp4'
+            if sink:
+                sink(f'To: {clip}')
+            clip.write_bytes(b'x' * 200_000)
             return 0, 'Download completed'
         return 1, "Cannot retrieve the public link of the file."
 
@@ -1338,7 +1327,7 @@ def test_filehost_engine_downloads_into_the_destination(tmp_path, monkeypatch):
     targets: list[Path] = []
     stops: list[str | None] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         stops.append(stop_on)
         target = Path(args[args.index('--path') + 1])
         targets.append(target)
@@ -1365,12 +1354,44 @@ def test_filehost_engine_downloads_into_the_destination(tmp_path, monkeypatch):
     assert not (tmp_path / 'dest' / '~fh-lane1').exists()
 
 
+def test_a_mega_file_link_records_only_its_own_file(tmp_path, monkeypatch):
+    """A concurrent lane's file in the destination root is not this link's."""
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        target = Path(args[args.index('--path') + 1])
+        (target / 'clip.mp4').write_bytes(b'x' * 200_000)
+        other = target / 'other_lane'
+        other.mkdir()
+        (other / 'photo.jpg').write_bytes(b'y' * 1_000)
+        return 0, ''
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(
+        paths, settings, Engines(megadl='megatools'), knowledge(rule)
+    )
+    verdict = worker.download(
+        'https://mega.nz/file/abc#key',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'OK|megadl'
+    row = (tmp_path / 'lane1.archive').read_text(encoding='utf-8')
+    assert 'clip.mp4' in row
+    assert 'photo.jpg' not in row
+
+
 def test_a_killed_mega_download_keeps_its_partial_file(tmp_path, monkeypatch):
     rule = parse_rule('mega.nz engine=megadl')
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         target = Path(args[args.index('--path') + 1])
         (target / '.megatmp.ABC123').write_bytes(b'x' * 4096)
         return 1, 'WARNING: chunk download failed (Server returned 509 (over quota))'
@@ -1436,7 +1457,7 @@ def test_gallery_dl_archived_file_missing_here_is_not_recorded(
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         text = "# G:\\Downloads\\old\\clip.mp4"
         if sink:
@@ -1460,35 +1481,36 @@ def test_gallery_dl_archived_file_missing_here_is_not_recorded(
     assert not record.exists() or not record.read_text(encoding="utf-8").strip()
 
 
-def test_a_mega_folder_uses_its_online_name(tmp_path, monkeypatch):
+def test_a_mega_folder_uses_megatools_default_layout(tmp_path, monkeypatch):
+    """A MEGA folder drops into the destination, so the queue line names the author."""
     rule = parse_rule("mega.nz engine=megadl")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     targets: list[Path] = []
+    author_dir = tmp_path / "dest" / "Some Author"
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         target = Path(args[args.index("--path") + 1])
         targets.append(target)
         (target / "clip.mp4").write_bytes(b"x" * 200_000)
         return 0, ""
 
     monkeypatch.setattr(worker_module, "run", fake)
-    monkeypatch.setattr(worker_module, "mega_folder_name", lambda url: "VR")
     worker = Worker(
         paths, settings, Engines(megadl="megatools"), knowledge(rule),
         filehosts=("mega.nz",),
     )
     verdict = worker.download(
-        "https://mega.nz/folder/ABC#key",
-        dest=tmp_path / "dest",
+        "https://mega.nz/folder/AbCdEf12#key",
+        dest=author_dir,
         lane_log=tmp_path / "lane1.log",
         result=tmp_path / "lane1.result",
         archive=tmp_path / "lane1.archive",
     )
 
     assert verdict == "OK|megadl"
-    assert targets == [tmp_path / "dest" / "VR"]
-    assert (tmp_path / "dest" / "VR" / "clip.mp4").exists()
+    assert targets == [author_dir]
+    assert (author_dir / "clip.mp4").exists()
 
 
 def test_gallery_dl_uses_the_ytdlp_display_name_for_the_author_folder(
@@ -1499,7 +1521,7 @@ def test_gallery_dl_uses_the_ytdlp_display_name_for_the_author_folder(
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         if "--print" in args:
             return 0, "マレーバク大佐\n"
@@ -1540,7 +1562,7 @@ def test_engine_yt_dlp_tries_yt_dlp_before_gallery_dl(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         if "gallery-dl" in Path(str(args[0])).stem:
             return 0, ""
@@ -1655,7 +1677,7 @@ def test_engine_yt_dlp_never_falls_through(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         return 1, "ERROR: aria2c exited with code 1"
 
@@ -1682,7 +1704,7 @@ def test_engine_gdl_never_falls_through(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         if "gallery-dl" in Path(str(args[0])).stem:
             return 1, "ERROR: Unsupported URL"
@@ -1714,7 +1736,7 @@ def test_engine_megadl_never_falls_through(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         if "megatools" in str(args[0]):
             return 1, "ERROR: 509 bandwidth limit exceeded"
@@ -1819,7 +1841,7 @@ def test_the_gdown_engine_downloads_into_the_destination(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         target = Path(args[args.index("-O") + 1].rstrip("\\/"))
         target.mkdir(parents=True, exist_ok=True)
@@ -1844,24 +1866,23 @@ def test_the_gdown_engine_downloads_into_the_destination(tmp_path, monkeypatch):
     assert (tmp_path / "dest" / "clip.mp4").is_file()
 
 
-def test_a_drive_folder_link_gets_a_folder_named_by_its_id(tmp_path, monkeypatch):
+def test_a_drive_folder_link_uses_the_folder_name_gdown_created(tmp_path, monkeypatch):
     rule = parse_rule("drive.google.com engine=gdown")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
-        target = Path(args[args.index("-O") + 1])
+        target = Path(args[args.index("-O") + 1]) / "olaol"
         target.mkdir(parents=True, exist_ok=True)
-        (target / "clip.mp4").write_bytes(b"x" * 200_000)
+        clip = target / "clip.mp4"
+        if sink:
+            sink(f"To: {clip}")
+        clip.write_bytes(b"x" * 200_000)
         return 0, ""
 
     monkeypatch.setattr(worker_module, "run", fake)
-    # No network in a unit test: an empty name keeps the id-based fallback.
-    monkeypatch.setattr(
-        worker_module, "drive_folder_name", lambda fid, timeout=15.0: ""
-    )
     worker = Worker(paths, settings, Engines(gdown="gdown"), knowledge(rule))
     verdict = worker.download(
         "https://drive.google.com/drive/folders/15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl",
@@ -1872,10 +1893,8 @@ def test_a_drive_folder_link_gets_a_folder_named_by_its_id(tmp_path, monkeypatch
     )
 
     assert verdict == "OK|gdown"
-    assert calls[0][calls[0].index("-O") + 1] == str(
-        tmp_path / "dest" / "15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl"
-    )
-    assert (tmp_path / "dest" / "15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl" / "clip.mp4").is_file()
+    assert calls[0][calls[0].index("-O") + 1] == str(tmp_path / "dest") + os.sep
+    assert (tmp_path / "dest" / "olaol" / "clip.mp4").is_file()
 
 
 def test_a_drive_file_with_no_extension_is_still_a_download(tmp_path, monkeypatch):
@@ -1884,16 +1903,16 @@ def test_a_drive_file_with_no_extension_is_still_a_download(tmp_path, monkeypatc
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
-        target = Path(args[args.index("-O") + 1])
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "60FPS_LOWBIT").write_bytes(b"x" * 200_000)
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        folder = Path(args[args.index("-O") + 1]) / "olaol"
+        folder.mkdir(parents=True, exist_ok=True)
+        clip = folder / "60FPS_LOWBIT"
+        if sink:
+            sink(f"To: {clip}")
+        clip.write_bytes(b"x" * 200_000)
         return 0, ""
 
     monkeypatch.setattr(worker_module, "run", fake)
-    monkeypatch.setattr(
-        worker_module, "drive_folder_name", lambda fid, timeout=15.0: "olaol"
-    )
     worker = Worker(paths, settings, Engines(gdown="gdown"), knowledge(rule))
     verdict = worker.download(
         "https://drive.google.com/drive/folders/15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl",
@@ -1914,10 +1933,13 @@ def test_a_filehost_lane_ignores_files_another_lane_wrote(tmp_path, monkeypatch)
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
-        target = Path(args[args.index("-O") + 1])
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "mine.mp4").write_bytes(b"x" * 200_000)
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        folder = Path(args[args.index("-O") + 1]) / "olaol"
+        folder.mkdir(parents=True, exist_ok=True)
+        mine = folder / "mine.mp4"
+        if sink:
+            sink(f"To: {mine}")
+        mine.write_bytes(b"x" * 200_000)
         # Another lane, another link, the same destination root.
         other = tmp_path / "dest" / "Phel" / "159011225"
         other.mkdir(parents=True, exist_ok=True)
@@ -1925,9 +1947,6 @@ def test_a_filehost_lane_ignores_files_another_lane_wrote(tmp_path, monkeypatch)
         return 0, ""
 
     monkeypatch.setattr(worker_module, "run", fake)
-    monkeypatch.setattr(
-        worker_module, "drive_folder_name", lambda fid, timeout=15.0: "olaol"
-    )
     worker = Worker(paths, settings, Engines(gdown="gdown"), knowledge(rule))
     verdict = worker.download(
         "https://drive.google.com/drive/folders/15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl",
@@ -1950,19 +1969,19 @@ def test_a_short_link_is_resolved_before_the_engine_lookup(tmp_path, monkeypatch
     calls: list[list[str]] = []
     final = "https://drive.google.com/drive/folders/15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl"
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
-        target = Path(args[args.index("-O") + 1])
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "clip.mp4").write_bytes(b"x" * 200_000)
+        folder = Path(args[args.index("-O") + 1]) / "Folder"
+        folder.mkdir(parents=True, exist_ok=True)
+        clip = folder / "clip.mp4"
+        if sink:
+            sink(f"To: {clip}")
+        clip.write_bytes(b"x" * 200_000)
         return 0, ""
 
     monkeypatch.setattr(worker_module, "run", fake)
     monkeypatch.setattr(
         worker_module, "resolve_short_url", lambda url, hosts: final
-    )
-    monkeypatch.setattr(
-        worker_module, "drive_folder_name", lambda fid, timeout=15.0: ""
     )
     worker = Worker(
         paths, settings, Engines(gdown="gdown"), knowledge(rule),
@@ -1978,10 +1997,8 @@ def test_a_short_link_is_resolved_before_the_engine_lookup(tmp_path, monkeypatch
 
     assert verdict == "OK|gdown"
     assert calls[0][-1] == final
-    assert calls[0][calls[0].index("-O") + 1] == str(
-        tmp_path / "dest" / "15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl"
-    )
-    assert (tmp_path / "dest" / "15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl" / "clip.mp4").is_file()
+    assert calls[0][calls[0].index("-O") + 1] == str(tmp_path / "dest") + os.sep
+    assert (tmp_path / "dest" / "Folder" / "clip.mp4").is_file()
 
 
 def test_gdown_uses_a_throwaway_copy_of_the_cookies(tmp_path, monkeypatch):
@@ -1994,7 +2011,7 @@ def test_gdown_uses_a_throwaway_copy_of_the_cookies(tmp_path, monkeypatch):
     calls: list[list[str]] = []
     contents: list[str] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         if "--no-cookies" in args:
             return 1, "Cannot retrieve the public link of the file."
@@ -2029,7 +2046,7 @@ def test_gdown_without_a_cookie_file_asks_for_none(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         target = Path(args[args.index("-O") + 1].rstrip("\\/"))
         target.mkdir(parents=True, exist_ok=True)
@@ -2092,7 +2109,7 @@ def test_gallery_key_reads_gallery_links_only():
 
 
 def test_low_quality_asks_gallery_dl_for_the_resized_copy(tmp_path, monkeypatch):
-    rule = parse_rule("exhentai.org engine=gdl also=e-hentai.org")
+    rule = parse_rule("exhentai.org engine=gdl also=e-hentai.org quality=exhentai")
     paths = Paths(tmp_path)
     settings = Settings.load(
         paths, dest_default=tmp_path / "dest", dry_run=False,
@@ -2122,7 +2139,7 @@ def test_low_quality_asks_gallery_dl_for_the_resized_copy(tmp_path, monkeypatch)
 
 
 def test_high_quality_pins_the_original_and_stop(tmp_path, monkeypatch):
-    rule = parse_rule("exhentai.org engine=gdl also=e-hentai.org")
+    rule = parse_rule("exhentai.org engine=gdl also=e-hentai.org quality=exhentai")
     paths = Paths(tmp_path)
     settings = Settings.load(
         paths, dest_default=tmp_path / "dest", dry_run=False,
@@ -2152,8 +2169,73 @@ def test_high_quality_pins_the_original_and_stop(tmp_path, monkeypatch):
     assert "original=false" not in calls[0]
 
 
+def test_ugoira_low_uses_the_engine_flag_to_reencode(tmp_path, monkeypatch):
+    """--ugoira vp9 replaces the extractor-scoped config postprocessor."""
+    rule = parse_rule("pixiv.net engine=gdl quality=ugoira")
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False,
+        ugoira_quality="low",
+    )
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        dest = Path(args[args.index("-d") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "clip.webm").write_bytes(b"x" * 4096)
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    worker.download(
+        "https://www.pixiv.net/artworks/1",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert "--ugoira" in calls[0]
+    assert "vp9" in calls[0]
+    assert "extractor.pixiv.postprocessors=null" in calls[0]
+    assert "ugoira=webm" not in calls[0]
+
+
+def test_ugoira_high_uses_the_engine_flag_to_keep_quality(tmp_path, monkeypatch):
+    rule = parse_rule("pixiv.net engine=gdl quality=ugoira")
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False,
+        ugoira_quality="high",
+    )
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        dest = Path(args[args.index("-d") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "clip.webm").write_bytes(b"x" * 4096)
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    worker.download(
+        "https://www.pixiv.net/artworks/1",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert "--ugoira" in calls[0]
+    assert "vp9-lossless" in calls[0]
+    assert "extractor.pixiv.postprocessors=null" in calls[0]
+    assert "ugoira=copy" not in calls[0]
+
+
 def test_a_peak_gallery_waits_instead_of_paying_gp(tmp_path, monkeypatch):
-    rule = parse_rule("exhentai.org engine=gdl serial=2 also=e-hentai.org")
+    rule = parse_rule("exhentai.org engine=gdl serial=2 also=e-hentai.org quality=exhentai gp=peak")
     paths = Paths(tmp_path)
     settings = Settings.load(
         paths, dest_default=tmp_path / "dest", dry_run=False,
@@ -2191,7 +2273,7 @@ def test_a_peak_gallery_waits_instead_of_paying_gp(tmp_path, monkeypatch):
 
 def test_a_low_quality_link_is_never_deferred(tmp_path, monkeypatch):
     """No original is requested, so there is no GP to save; run it now."""
-    rule = parse_rule("exhentai.org engine=gdl also=e-hentai.org")
+    rule = parse_rule("exhentai.org engine=gdl also=e-hentai.org quality=exhentai")
     paths = Paths(tmp_path)
     settings = Settings.load(
         paths, dest_default=tmp_path / "dest", dry_run=False,
@@ -2227,21 +2309,13 @@ def test_a_low_quality_link_is_never_deferred(tmp_path, monkeypatch):
 # -- an empty post must not be recorded as a download -----------------------
 
 
-def test_a_post_with_no_files_is_recorded_with_its_text(tmp_path, monkeypatch):
-    """--write-info-json alone is not a success; the .description row is."""
-    rule = parse_rule("pawchive.pw engine=gdl description")
+def test_a_post_with_no_files_is_offline(tmp_path, monkeypatch):
+    """gallery-dl exits 0 with no files: nothing to record, so OFFLINE."""
+    rule = parse_rule("pawchive.pw engine=gdl")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
 
     def fake(args, **kwargs):
-        if "--write-info-json" in args:
-            folder = Path(args[args.index("-d") + 1]) / "7pupu" / "168050383"
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / "info.json").write_text(
-                json.dumps({"id": "168050383", "title": "Monthly announcement",
-                            "content": "just text"}),
-                encoding="utf-8",
-            )
         return 0, ""
 
     monkeypatch.setattr(worker_module, "run", fake)
@@ -2254,13 +2328,9 @@ def test_a_post_with_no_files_is_recorded_with_its_text(tmp_path, monkeypatch):
         archive=tmp_path / "lane1.archive",
     )
 
-    assert verdict == "OK|gallery-dl"
-    kept = tmp_path / "dest" / "7pupu" / "168050383" / "168050383_Monthly announcement.description"
-    assert kept.is_file()
-    assert not (kept.parent / "info.json").exists()
-    archive = (tmp_path / "lane1.archive").read_text(encoding="utf-8")
-    assert "pawchive.pw/patreon/user/26103371/post/168050383" in archive
-    assert kept.name in archive
+    assert verdict == "OFFLINE"
+    assert not list((tmp_path / "dest").rglob("*"))
+    assert not (tmp_path / "lane1.archive").exists()
 
 
 def test_gallery_dl_never_consults_its_own_archive(tmp_path, monkeypatch):
@@ -2290,7 +2360,7 @@ def test_gallery_dl_never_consults_its_own_archive(tmp_path, monkeypatch):
 
 def _partial_fake(calls: list[list[str]], failed_name: str):
     """gallery-dl stand-in: saves photo.jpg, fails one attachment, exits 1."""
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         dest = Path(args[args.index("-d") + 1])
         folder = dest / "37263429" / "170157088"
@@ -2358,7 +2428,7 @@ def test_a_retry_of_a_partial_post_skips_what_is_saved(tmp_path, monkeypatch):
 
 def test_an_archive_skip_with_files_on_disk_stays_a_success(tmp_path, monkeypatch):
     """Nothing to fix when the skipped files really are there."""
-    rule = parse_rule("pawchive.pw engine=gdl description")
+    rule = parse_rule("pawchive.pw engine=gdl")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
@@ -2400,7 +2470,7 @@ def test_a_429_waits_instead_of_failing_the_whole_host(tmp_path, monkeypatch):
         "[download][error] Failed to download post_01.jpg"
     )
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         if sink:
             for line in text.splitlines():
                 sink(line)
@@ -2429,7 +2499,7 @@ def test_a_host_marked_ipv4_gets_gallery_dl_dash_4(tmp_path, monkeypatch):
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     seen: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         seen.append(list(args))
         return 1, "Unsupported URL"
 
@@ -2461,7 +2531,7 @@ def test_a_host_that_stops_answering_waits_instead_of_failing(tmp_path, monkeypa
     text = "[dredge] engine stopped: no output for 120s"
     seen: dict[str, float] = {}
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         seen["stall"] = stall
         if sink:
             for line in text.splitlines():
@@ -2487,7 +2557,7 @@ def test_a_host_that_stops_answering_waits_instead_of_failing(tmp_path, monkeypa
 
 def test_a_creator_page_is_listed_through_the_api(tmp_path, monkeypatch):
     """A creator page is expanded into new post URLs, not crawled again."""
-    rule = parse_rule("pawchive.pw playlist=user engine=gdl")
+    rule = parse_rule("pawchive.pw playlist=user engine=gdl api=/api/v1/{service}/user/{user}?o={offset}")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     known = knowledge(rule)
@@ -2496,7 +2566,7 @@ def test_a_creator_page_is_listed_through_the_api(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         worker, "_get_json",
-        lambda url: [{"id": "111"}, {"id": "222"}, {"id": "333"}],
+        lambda url, **kwargs: [{"id": "111"}, {"id": "222"}, {"id": "333"}],
     )
     calls: list[list[str]] = []
     monkeypatch.setattr(worker_module, "run", lambda *a, **k: calls.append(a) or (1, ""))
@@ -2519,13 +2589,123 @@ def test_a_creator_page_is_listed_through_the_api(tmp_path, monkeypatch):
     ]
 
 
+def test_a_locked_post_records_visible_files_and_is_parked(
+    tmp_path, monkeypatch
+):
+    """Paid/plan-locked content: record what is visible, park in later.txt."""
+    rule = parse_rule(r"fantia.jp engine=gdl locked=Unable\s+to\s+download")
+    verdict, root = run(
+        tmp_path, monkeypatch,
+        {"gdl": {
+            "rc": 0,
+            "files": ["123_thumb.png"],
+            "text": "[fantia][warning] Unable to download 'catchable' files "
+                    "from https://fantia.jp/posts/123#post-content-id-1\n",
+        }},
+        rule=rule,
+        url="https://fantia.jp/posts/123",
+    )
+
+    assert verdict == "PENDING|gallery-dl"
+    row = (root / "lane1.archive").read_text(encoding="utf-8")
+    assert "123_thumb.png" in row
+
+
+def test_a_fully_locked_post_is_pending_not_offline(tmp_path, monkeypatch):
+    rule = parse_rule(r"fantia.jp engine=gdl locked=Unable\s+to\s+download")
+    verdict, root = run(
+        tmp_path, monkeypatch,
+        {"gdl": {
+            "rc": 0,
+            "files": [],
+            "text": "[fantia][warning] Unable to download 'uncatchable' files "
+                    "from https://fantia.jp/posts/123#post-content-id-1\n",
+        }},
+        rule=rule,
+        url="https://fantia.jp/posts/123",
+    )
+
+    assert verdict == "PENDING|gallery-dl"
+    assert not (root / "lane1.archive").exists()
+
+
+def test_a_paginated_listing_expands_to_one_url_per_post(tmp_path, monkeypatch):
+    rule = parse_rule(
+        r"fantia.jp engine=gdl locked=Unable\s+to\s+download "
+        r"expand=^/fanclubs/(\d+)/?$ "
+        r"pageurl=https://{host}/fanclubs/{id}/posts?page={page} "
+        r"itemlink=/posts/(\d+) posturl=https://{host}/posts/{id}"
+    )
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    known = knowledge(rule)
+    seen: set[str] = set()
+    for post_id in (111, 333):
+        seen.update(known.keys(f"https://fantia.jp/posts/{post_id}"))
+    skip: set[str] = set()
+    for post_id in (333, 444):
+        skip.update(known.keys(f"https://fantia.jp/posts/{post_id}"))
+    paths.skip.write_text(
+        "https://fantia.jp/posts/333\nhttps://fantia.jp/posts/444\n",
+        encoding="utf-8",
+    )
+    pages = {
+        "https://fantia.jp/fanclubs/7/posts?page=1": (
+            '<a class="link-block" href="/posts/111">one</a>'
+            '<a class="link-block" href="/posts/222">two</a>'
+            '<a class="link-block" href="/posts/333">three</a>'
+            '<a class="link-block" href="/posts/444">four</a>'
+        ),
+        "https://fantia.jp/fanclubs/7/posts?page=2": "",
+    }
+    opener = _FakeOpener(pages)
+    monkeypatch.setattr(
+        worker_module.urllib.request, "build_opener", lambda *handlers: opener,
+    )
+    monkeypatch.setattr(worker_module, "_LISTING_DELAY", 0)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(worker_module, "run", lambda *a, **k: calls.append(a) or (1, ""))
+    worker = Worker(
+        paths, settings, Engines(gdl="gallery-dl"), known,
+        seen=seen, skip_always=skip,
+    )
+
+    verdict = worker.download(
+        "https://fantia.jp/fanclubs/7",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|expanded"
+    assert calls == []
+    assert paths.staged_queue.read_text(encoding="utf-8").splitlines() == [
+        "https://fantia.jp/posts/222",
+        "https://fantia.jp/posts/333",
+        "https://fantia.jp/posts/444",
+    ]
+    # 333 is a recorded partial -> skip line stays as its marker; 444 is an
+    # unrecorded parked post -> released from later.txt when queued
+    assert paths.skip.read_text(encoding="utf-8").splitlines() == [
+        "https://fantia.jp/posts/333",
+    ]
+    assert any(key in skip for key in known.keys("https://fantia.jp/posts/333"))
+    assert not any(key in skip for key in known.keys("https://fantia.jp/posts/444"))
+    assert opener.opened == [
+        "https://fantia.jp/fanclubs/7/posts?page=1",
+        "https://fantia.jp/fanclubs/7/posts?page=2",
+    ]
+
+
 def test_a_post_url_is_not_expanded_and_an_api_failure_falls_back(tmp_path, monkeypatch):
-    rule = parse_rule("pawchive.pw playlist=user engine=gdl")
+    rule = parse_rule("pawchive.pw playlist=user engine=gdl api=/api/v1/{service}/user/{user}?o={offset}")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     calls: list[list[str]] = []
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         calls.append(list(args))
         return 1, "Unsupported URL"
 
@@ -2545,7 +2725,7 @@ def test_a_post_url_is_not_expanded_and_an_api_failure_falls_back(tmp_path, monk
 
     # a creator page whose API does not answer is crawled instead
     calls.clear()
-    monkeypatch.setattr(worker, "_get_json", lambda url: None)
+    monkeypatch.setattr(worker, "_get_json", lambda url, **kwargs: None)
     creator = worker.download(
         "https://pawchive.pw/patreon/user/9",
         dest=tmp_path / "dest",
@@ -2569,7 +2749,7 @@ def test_a_429_for_a_missing_file_does_not_park_the_host(tmp_path, monkeypatch):
         "[download][error] Failed to download 20221007.jpg"
     )
 
-    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None):
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
         if sink:
             for line in text.splitlines():
                 sink(line)
@@ -2637,12 +2817,19 @@ def test_an_e_hentai_image_link_means_only_its_own_page():
     """The extractor expands /s/<gid>-106 to the end of the gallery, page first."""
     from dredge.worker import page_from_fragment
 
-    assert page_from_fragment("https://exhentai.org/s/0d7a67fffe/4298993-106") == "1"
-    assert page_from_fragment("https://e-hentai.org/s/0d7a67fffe/4298993-15") == "1"
+    rule = parse_rule("exhentai.org itempage=/s/[0-9a-f]{6,}/\\d+-\\d+")
+    assert page_from_fragment("https://exhentai.org/s/0d7a67fffe/4298993-106", rule) == "1"
+    assert page_from_fragment("https://e-hentai.org/s/0d7a67fffe/4298993-15", rule) == "1"
     # a gallery link keeps meaning "the whole gallery"
-    assert page_from_fragment("https://exhentai.org/g/4298993/0a285f5372/") is None
+    assert page_from_fragment("https://exhentai.org/g/4298993/0a285f5372/", rule) is None
     # another site's /s/ path is not an e-hentai page
-    assert page_from_fragment("https://example.com/s/abcdef/1-2") is None
+    assert page_from_fragment("https://example.com/s/abcdef/1-2", None) is None
+
+
+IWARA_OFFLINE_RULE = parse_rule(
+    r"iwara.tv engine=yt-dlp offline=\[iwara\].*(?:errors\.notfound|"
+    r"video\s+may\s+need\s+login|no\s+video\s+formats\s+found|video\s+is\s+processing)"
+)
 
 
 def test_an_iwara_not_found_is_offline_not_a_login_wall(tmp_path, monkeypatch):
@@ -2652,6 +2839,7 @@ def test_an_iwara_not_found_is_offline_not_a_login_wall(tmp_path, monkeypatch):
         {"yt": {"rc": 1, "text": (
             "ERROR: [iwara] r8gywcr2ekhd1lgr2: Iwara says: errors.notFound"
         )}},
+        rule=IWARA_OFFLINE_RULE,
         url="https://www.iwara.tv/video/r8gywcr2ekhd1lgr2",
     )
 
@@ -2666,6 +2854,7 @@ def test_an_iwara_login_hint_on_a_dead_video_is_offline(tmp_path, monkeypatch):
             "ERROR: [iwara] r8gywcr2ekhd1lgr2: Video may need login to view. "
             "Use --username and --password (iwara) to provide account credentials"
         )}},
+        rule=IWARA_OFFLINE_RULE,
         url="https://www.iwara.tv/video/r8gywcr2ekhd1lgr2",
     )
 
@@ -2679,35 +2868,570 @@ def test_an_iwara_processing_video_is_offline(tmp_path, monkeypatch):
         {"yt": {"rc": 1, "text": (
             "ERROR: [iwara] omxw9eW9BF5tdg: No video formats found!"
         )}},
+        rule=IWARA_OFFLINE_RULE,
         url="https://www.iwara.tv/video/omxw9eW9BF5tdg",
     )
 
     assert verdict == "OFFLINE"
 
 
-def test_a_text_only_post_keeps_its_description_and_is_recorded(tmp_path, monkeypatch):
-    """gallery-dl exits 0 and writes nothing; the post text is the download."""
+def test_a_text_only_post_is_offline_without_a_sidecar(tmp_path, monkeypatch):
+    """gallery-dl exits 0 and writes nothing; no text sidecar is written."""
     url = "https://pawchive.pw/patreon/user/19506050/post/121480171"
-    info = {
-        "id": "121480171",
-        "title": "A text-only update",
-        "content": "<p>Hello <b>world</b>.</p>",
-        "published": "2026-12-01T12:00:00",
-    }
 
     verdict, root = run(
         tmp_path, monkeypatch,
-        {"gdl": {"rc": 0, "text": "", "info": info, "info_dir": "121480171"}},
-        rule=parse_rule("pawchive.pw description"),
+        {"gdl": {"rc": 0, "text": ""}},
+        rule=parse_rule("pawchive.pw engine=gdl"),
         url=url,
     )
 
+    assert verdict == "OFFLINE"
+    assert not list(root.rglob("*.description"))
+    assert not list(root.rglob("info.json"))
+    assert not (root / "lane1.archive").exists()
+
+
+def test_scan_links_reads_an_empty_posts_text_from_engine_json(tmp_path, monkeypatch):
+    """No sidecar is written; --dump-json gives the post body to the scan."""
+    url = "https://pawchive.pw/patreon/user/19506050/post/121480171"
+    dump = json.dumps([[2, {
+        "id": "121480171",
+        "content": "<p>links https://example.com/more and https://example.com/two</p>",
+        "attachments": [{"url": "https://file.pawchive.pw/data/a.jpg"}],
+    }]])
+    calls: list[list[str]] = []
+    fake = make_runner({"gdl": {"rc": 0, "text": "", "dump": dump}})
+
+    def capture(args, **kwargs):
+        calls.append(list(args))
+        return fake(args, **kwargs)
+
+    monkeypatch.setattr(worker_module, "run", capture)
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False, scan_links="on"
+    )
+    worker = Worker(
+        paths, settings, Engines(gdl="gallery-dl"),
+        knowledge(parse_rule("pawchive.pw engine=gdl")),
+    )
+    verdict = worker.download(
+        url,
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OFFLINE"
+    assert any("--dump-json" in call for call in calls)
+    assert not list(tmp_path.rglob("*.description"))
+    assert not list(tmp_path.rglob("info.json"))
+    assert paths.clipboard.read_text(encoding="utf-8").splitlines() == [
+        f"https://example.com/more\t\t{url}",
+        f"https://example.com/two\t\t{url}",
+    ]
+
+def fake_recycle(paths):
+    """A test remover: unlink, so the test never touches the real Recycle Bin."""
+    for path in paths:
+        Path(path).unlink(missing_ok=True)
+    return len(paths), []
+
+
+def test_scan_links_stages_a_sidecar_link_and_recycles_the_sidecar(
+    tmp_path, monkeypatch
+):
+    """The JSON beside a downloaded file is read, then removed."""
+    behaviour = {"gdl": {
+        "rc": 0,
+        "files": ["creator/1/photo.jpg"],
+        "contents": {
+            "creator/1/photo.jpg.json": json.dumps({
+                "content": "<p>https://example.com/more</p>",
+            }),
+        },
+        "text": "[pawchive][info] saved",
+    }}
+    monkeypatch.setattr(worker_module.scan, "recycle", fake_recycle)
+
+    verdict, root = run(
+        tmp_path, monkeypatch, behaviour,
+        url="https://example.com/post/1", scan_links="on",
+    )
+
     assert verdict == "OK|gallery-dl"
-    descriptions = list(root.rglob("*.description"))
-    assert len(descriptions) == 1
-    text = descriptions[0].read_text(encoding="utf-8")
-    assert "A text-only update" in text
-    assert "Hello world." in text
-    archive = (root / "lane1.archive").read_text(encoding="utf-8")
-    assert "pawchive.pw/patreon/user/19506050/post/121480171" in archive
-    assert descriptions[0].name in archive
+    sidecar = root / "dest" / "creator" / "1" / "photo.jpg.json"
+    assert not sidecar.exists()
+    folder = str(Path("creator") / "1")
+    assert (root / "data" / "clipboard.txt").read_text(
+        encoding="utf-8"
+    ).splitlines() == [
+        f"https://example.com/more\t{folder}\thttps://example.com/post/1"
+    ]
+
+
+def test_scan_links_off_leaves_the_sidecar_alone(tmp_path, monkeypatch):
+    behaviour = {"gdl": {
+        "rc": 0,
+        "files": ["creator/1/photo.jpg"],
+        "contents": {
+            "creator/1/photo.jpg.json": json.dumps({
+                "content": "<p>https://example.com/more</p>",
+            }),
+        },
+        "text": "[pawchive][info] saved",
+    }}
+
+    verdict, root = run(
+        tmp_path, monkeypatch, behaviour, url="https://example.com/post/1"
+    )
+
+    assert verdict == "OK|gallery-dl"
+    assert (root / "dest" / "creator" / "1" / "photo.jpg.json").exists()
+    clipboard = root / "data" / "clipboard.txt"
+    assert not clipboard.exists() or clipboard.read_text(encoding="utf-8").strip() == ""
+
+
+def test_a_queued_folder_override_keeps_the_scan_folder(tmp_path, monkeypatch):
+    """A queue-line folder is a write override, not the scan root.
+
+    The download sits at <dest>\\madrush because the queue line named it, but
+    the sidecar's links must be staged as "madrush", not with an empty folder
+    (which would send them to the destination root).
+    """
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False, scan_links="on"
+    )
+    override = tmp_path / "dest" / "madrush"
+    behaviour = {"gdl": {
+        "rc": 0,
+        "files": ["video.mp4"],
+        "contents": {
+            "video.mp4.json": json.dumps({
+                "content": "<p>https://mega.nz/folder/olcgCRCD#x</p>",
+            }),
+        },
+        "text": "[gallery-dl][info] saved",
+    }}
+    monkeypatch.setattr(worker_module, "run", make_runner(behaviour))
+    monkeypatch.setattr(worker_module.scan, "recycle", fake_recycle)
+    worker = Worker(
+        paths, settings, Engines(gdl="gallery-dl"),
+        knowledge(parse_rule("example.com engine=gdl")),
+    )
+
+    verdict = worker.download(
+        "https://example.com/post/1",
+        dest=override,
+        base_dest=tmp_path / "dest",
+        flat=True,
+        dest_tpl=str(override / settings.tpl_flat),
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|gallery-dl"
+    assert paths.clipboard.read_text(encoding="utf-8").splitlines() == [
+        "https://mega.nz/folder/olcgCRCD#x\tmadrush\thttps://example.com/post/1",
+    ]
+
+
+def test_a_nested_queued_folder_keeps_both_segments(tmp_path, monkeypatch):
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False, scan_links="on"
+    )
+    override = tmp_path / "dest" / "madrush" / "post"
+    behaviour = {"gdl": {
+        "rc": 0,
+        "files": ["video.mp4"],
+        "contents": {
+            "video.mp4.json": json.dumps({
+                "content": "<p>https://mega.nz/folder/olcgCRCD#x</p>",
+            }),
+        },
+        "text": "[gallery-dl][info] saved",
+    }}
+    monkeypatch.setattr(worker_module, "run", make_runner(behaviour))
+    monkeypatch.setattr(worker_module.scan, "recycle", fake_recycle)
+    worker = Worker(
+        paths, settings, Engines(gdl="gallery-dl"),
+        knowledge(parse_rule("example.com engine=gdl")),
+    )
+
+    worker.download(
+        "https://example.com/post/1",
+        dest=override,
+        base_dest=tmp_path / "dest",
+        flat=True,
+        dest_tpl=str(override / settings.tpl_flat),
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    folder = str(Path("madrush") / "post")
+    assert paths.clipboard.read_text(encoding="utf-8").splitlines() == [
+        f"https://mega.nz/folder/olcgCRCD#x\t{folder}\thttps://example.com/post/1",
+    ]
+
+
+def test_an_absolute_override_outside_the_destination_scans_its_own_root(
+    tmp_path, monkeypatch,
+):
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False, scan_links="on"
+    )
+    elsewhere = tmp_path / "elsewhere"
+    behaviour = {"gdl": {
+        "rc": 0,
+        "files": ["video.mp4"],
+        "contents": {
+            "video.mp4.json": json.dumps({
+                "content": "<p>https://example.com/more</p>",
+            }),
+        },
+        "text": "[gallery-dl][info] saved",
+    }}
+    monkeypatch.setattr(worker_module, "run", make_runner(behaviour))
+    monkeypatch.setattr(worker_module.scan, "recycle", fake_recycle)
+    worker = Worker(
+        paths, settings, Engines(gdl="gallery-dl"),
+        knowledge(parse_rule("example.com engine=gdl")),
+    )
+
+    worker.download(
+        "https://example.com/post/1",
+        dest=elsewhere,
+        base_dest=tmp_path / "dest",
+        flat=True,
+        dest_tpl=str(elsewhere / settings.tpl_flat),
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert paths.clipboard.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/more\t\thttps://example.com/post/1",
+    ]
+
+
+def test_post_text_scan_uses_the_queued_folder(tmp_path, monkeypatch):
+    """A gdl post with no files stages its links with the override folder."""
+    url = "https://pawchive.pw/patreon/user/19506050/post/121480171"
+    dump = json.dumps([[2, {
+        "id": "121480171",
+        "content": "<p>https://example.com/more</p>",
+    }]])
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", dry_run=False, scan_links="on"
+    )
+    override = tmp_path / "dest" / "madrush"
+    monkeypatch.setattr(
+        worker_module, "run", make_runner({"gdl": {"rc": 0, "text": "", "dump": dump}})
+    )
+    worker = Worker(
+        paths, settings, Engines(gdl="gallery-dl"),
+        knowledge(parse_rule("pawchive.pw engine=gdl")),
+    )
+
+    worker.download(
+        url,
+        dest=override,
+        base_dest=tmp_path / "dest",
+        flat=True,
+        dest_tpl=str(override / settings.tpl_flat),
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert paths.clipboard.read_text(encoding="utf-8").splitlines() == [
+        f"https://example.com/more\tmadrush\t{url}",
+    ]
+
+
+def test_scan_links_consumes_a_normal_posts_description(tmp_path, monkeypatch):
+    """A description beside real media is metadata, not the download."""
+    behaviour = {"gdl": {
+        "rc": 0,
+        "files": ["creator/1/photo.jpg"],
+        "contents": {
+            "creator/1/post.description": "https://example.com/more",
+        },
+        "text": "[pawchive][info] saved",
+    }}
+    monkeypatch.setattr(worker_module.scan, "recycle", fake_recycle)
+
+    verdict, root = run(
+        tmp_path, monkeypatch, behaviour,
+        rule=parse_rule("example.com engine=gdl"),
+        url="https://example.com/post/1", scan_links="on",
+    )
+
+    assert verdict == "OK|gallery-dl"
+    assert not list((root / "dest").rglob("*.description"))
+    folder = str(Path("creator") / "1")
+    assert (root / "data" / "clipboard.txt").read_text(
+        encoding="utf-8"
+    ).splitlines() == [
+        f"https://example.com/more\t{folder}\thttps://example.com/post/1"
+    ]
+
+
+def test_scan_links_does_not_consume_a_downloaded_description_file(
+    tmp_path, monkeypatch
+):
+    """A file the engine actually fetched is the download, not its metadata."""
+    behaviour = {"gdl": {
+        "rc": 0,
+        "files": ["creator/1/notes.description"],
+        "contents": {"creator/1/notes.description": "https://example.com/inside"},
+        "text": "[pawchive][info] saved",
+    }}
+    monkeypatch.setattr(worker_module.scan, "recycle", fake_recycle)
+
+    verdict, root = run(
+        tmp_path, monkeypatch, behaviour,
+        url="https://example.com/post/1", scan_links="on",
+    )
+
+    assert verdict == "OK|gallery-dl"
+    assert (root / "dest" / "creator" / "1" / "notes.description").exists()
+    clipboard = root / "data" / "clipboard.txt"
+    assert not clipboard.exists() or clipboard.read_text(encoding="utf-8").strip() == ""
+
+
+def test_the_scan_sweeps_new_sidecars_and_leaves_mod_data(tmp_path, monkeypatch):
+    """The folder sweep reads every new sidecar, not unrelated JSON or a download."""
+    paths = Paths(tmp_path)
+    paths.ensure()
+    dest = tmp_path / "dest"
+    post = dest / "creator" / "1"
+    post.mkdir(parents=True)
+    media = post / "photo.jpg"
+    media.write_bytes(b"x")
+    sidecar = post / "photo.jpg.json"
+    sidecar.write_text(
+        json.dumps({"content": "<p>https://example.com/a</p>"}), encoding="utf-8"
+    )
+    info = post / "info.json"
+    info.write_text(
+        json.dumps({"content": "<p>https://example.com/b</p>"}), encoding="utf-8"
+    )
+    mod = post / "Marika.upgrades.json"
+    mod.write_text(
+        json.dumps({"content": "<p>https://example.com/mod</p>"}), encoding="utf-8"
+    )
+    playlist = dest / "creator" / "playlist.description"
+    playlist.write_text("https://example.com/c\n", encoding="utf-8")
+    old = dest / "creator" / "old.description"
+    old.write_text("https://example.com/old\n", encoding="utf-8")
+    os.utime(old, (1_600_000_000, 1_600_000_000))
+    downloaded = post / "notes.description"
+    downloaded.write_text("https://example.com/downloaded\n", encoding="utf-8")
+    manifest = tmp_path / "lane.files"
+    manifest.write_text(f"{media}\n{downloaded}\n", encoding="utf-8")
+
+    settings = Settings.load(paths, dest_default=dest, scan_links="on")
+    worker = Worker(paths, settings, Engines(), knowledge())
+    worker._dest_root = dest
+    worker._files_manifest = manifest
+    worker._url = "https://example.com/post/1"
+    worker._started = 1_700_000_000
+    monkeypatch.setattr(worker_module.scan, "recycle", fake_recycle)
+
+    worker._collect_sidecars()
+
+    assert not sidecar.exists()
+    assert not info.exists()
+    assert not playlist.exists()
+    assert mod.exists()
+    assert old.exists()
+    assert downloaded.exists()
+    folder = str(Path("creator") / "1")
+    parent = "creator"
+    referrer = "https://example.com/post/1"
+    assert set(paths.clipboard.read_text(encoding="utf-8").splitlines()) == {
+        f"https://example.com/a\t{folder}\t{referrer}",
+        f"https://example.com/b\t{folder}\t{referrer}",
+        f"https://example.com/c\t{parent}\t{referrer}",
+    }
+
+
+def _args_with_scan(tmp_path, monkeypatch, scan_links):
+    """Run one failed gallery-dl + successful yt-dlp link and return the argv list."""
+    paths = Paths(tmp_path)
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", scan_links=scan_links,
+    )
+    calls: list[list[str]] = []
+    fake = make_runner({
+        "gdl": {"rc": 1, "text": "[gallery-dl] nothing"},
+        "yt": {"rc": 0, "files": ["creator/clip.mp4"], "size": 1000},
+    })
+
+    def capture(args, **kwargs):
+        calls.append(list(args))
+        return fake(args, **kwargs)
+
+    monkeypatch.setattr(worker_module, "run", capture)
+    worker = Worker(
+        paths, settings, Engines(yt="yt-dlp", gdl="gallery-dl"), knowledge()
+    )
+    worker.download(
+        "https://example.com/post/1",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+    return calls
+
+
+def test_scan_links_makes_every_engine_write_its_metadata(tmp_path, monkeypatch):
+    """On, yt-dlp writes a .description and gallery-dl a JSON for every file."""
+    calls = _args_with_scan(tmp_path, monkeypatch, "on")
+
+    gdl = next(call for call in calls if "gallery-dl" in Path(call[0]).stem)
+    yt = next(call for call in calls if "yt-dlp" in Path(call[0]).stem)
+    assert "--write-metadata" in gdl
+    assert "--write-description" in yt
+
+
+def test_scan_links_off_does_not_add_the_engine_metadata_flags(
+    tmp_path, monkeypatch
+):
+    calls = _args_with_scan(tmp_path, monkeypatch, "off")
+
+    assert all("--write-metadata" not in call for call in calls)
+    assert all("--write-description" not in call for call in calls)
+
+
+def test_a_mega_row_keeps_the_passkey(tmp_path):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    worker = Worker(
+        paths, Settings.load(paths), Engines(),
+        knowledge(parse_rule("mega.nz fragment=keep")),
+    )
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    media = dest / "file.bin"
+    media.write_bytes(b"x")
+    manifest = tmp_path / "lane.files"
+    manifest.write_text(str(media), encoding="utf-8")
+    archive = tmp_path / "lane.archive"
+
+    worker._write_rows(
+        archive, "https://mega.nz/file/abc#KEY", "megadl", dest, manifest,
+        None, None, [],
+    )
+
+    text = archive.read_text(encoding="utf-8")
+    assert "mega.nz/file/abc#KEY" in text
+    assert "\tmega.nz/file/abc\t" not in text
+
+
+def test_a_fanclub_page_expands_to_posts_and_keeps_partials_parked(
+    tmp_path, monkeypatch
+):
+    rule = parse_rule(
+        r"fantia.jp engine=gdl serial locked=Unable\s+to\s+download "
+        r"expand=^/fanclubs/(\d+)/?$ "
+        r"pageurl=https://{host}/fanclubs/{id}/posts?page={page} "
+        r"itemlink=/posts/(\d+) posturl=https://{host}/posts/{id}"
+    )
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    known = knowledge(rule)
+    seen = (
+        set(known.keys("https://fantia.jp/posts/111"))
+        | set(known.keys("https://fantia.jp/posts/333"))
+    )
+    skip = (
+        set(known.keys("https://fantia.jp/posts/333"))
+        | set(known.keys("https://fantia.jp/posts/444"))
+    )
+    records.write_lines(paths.skip, [
+        "https://fantia.jp/posts/333",
+        "https://fantia.jp/posts/444",
+    ])
+    worker = Worker(
+        paths, settings, Engines(gdl="gallery-dl"), known,
+        seen=seen, skip_always=skip,
+    )
+    pages = {
+        "https://fantia.jp/fanclubs/9/posts?page=1": (
+            '<a class="link-block" href="/posts/111"></a>'
+            '<a class="link-block" href="/posts/222"></a>'
+            '<a class="link-block" href="/posts/333"></a>'
+            '<a class="link-block" href="/posts/444"></a>'
+        ),
+        "https://fantia.jp/fanclubs/9/posts?page=2": "<html></html>",
+    }
+    opener = _FakeOpener(pages)
+    monkeypatch.setattr(
+        worker_module.urllib.request, "build_opener", lambda *handlers: opener,
+    )
+    monkeypatch.setattr(worker_module, "_LISTING_DELAY", 0)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(worker_module, "run", lambda *a, **k: calls.append(a) or (1, ""))
+
+    verdict = worker.download(
+        "https://fantia.jp/fanclubs/9",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+        queue_spec="SomeFolder",
+    )
+
+    assert verdict == "OK|expanded"
+    assert calls == []
+    staged = paths.staged_queue.read_text(encoding="utf-8").splitlines()
+    assert staged == [
+        "https://fantia.jp/posts/222\tSomeFolder",
+        "https://fantia.jp/posts/333\tSomeFolder",
+        "https://fantia.jp/posts/444\tSomeFolder",
+    ]
+    # recorded partial stays parked until it completes; fully locked is released
+    assert records.read_lines(paths.skip) == ["https://fantia.jp/posts/333"]
+    assert not any(
+        key in skip for key in known.keys("https://fantia.jp/posts/444")
+    )
+
+
+def test_fanclub_listing_failure_is_retried_not_crawled(tmp_path, monkeypatch):
+    rule = parse_rule(
+        r"fantia.jp engine=gdl expand=^/fanclubs/(\d+)/?$ "
+        r"pageurl=https://{host}/fanclubs/{id}/posts?page={page} "
+        r"itemlink=/posts/(\d+) posturl=https://{host}/posts/{id}"
+    )
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    monkeypatch.setattr(
+        worker_module.urllib.request, "build_opener",
+        lambda *handlers: _FakeOpener({}),
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(worker_module, "run", lambda *a, **k: calls.append("run") or (1, ""))
+    worker = Worker(
+        paths, settings, Engines(gdl="gallery-dl"), knowledge(rule),
+    )
+    verdict = worker.download(
+        "https://fantia.jp/fanclubs/9",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+    assert verdict == "FAILED"
+    assert calls == []

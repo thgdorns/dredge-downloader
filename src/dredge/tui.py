@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import menu, paint, records, state
-from .config import Runtime
+from .config import WHEN_DONE_ACTIONS, WHEN_DONE_LABELS, Runtime
 from .plan import split_line
 from .report import write_reports
 from .urls import Knowledge
@@ -21,6 +21,15 @@ from .urls import Knowledge
 
 def _say(message: str, color: str = "") -> None:
     print(f"    {paint.paint(message, color)}")
+
+
+# The checks menu line summarises the choice; the submenu shows the full wording.
+_WHEN_DONE_SHORT = {
+    "off": "OFF",
+    "close": "close Dredge",
+    "sleep": "sleep",
+    "shutdown": "shutdown",
+}
 
 
 # One wording for every "you are paused" moment: the pause key, the moment the
@@ -63,6 +72,50 @@ def toggle_paused(runtime: Runtime, knowledge: Knowledge) -> tuple[bool, str]:
     return True, PAUSED_MESSAGE
 
 
+def _show_when_done_menu(runtime: Runtime) -> None:
+    """Pick what a finished run does; run-only, never saved."""
+    items = [
+        menu.MenuItem(
+            str(number),
+            WHEN_DONE_LABELS[action],
+            color="gray" if runtime.when_done == action else "",
+        )
+        for number, action in enumerate(WHEN_DONE_ACTIONS, 1)
+    ]
+    choice = menu.select("when done", items, close="back")
+    if choice is None:
+        return
+    try:
+        action = WHEN_DONE_ACTIONS[int(choice) - 1]
+    except (ValueError, IndexError):
+        return
+    runtime.when_done = action
+    state.write_runtime_options(runtime)
+    messages = {
+        "off": (
+            "when done OFF - the run keeps waiting when the queue is empty or "
+            "no destination drive has room."
+        ),
+        "close": (
+            "when done: close Dredge and the web interface - once the queue is "
+            "empty or no destination drive has room, both close."
+        ),
+        "sleep": (
+            "when done: put PC to sleep - once the queue is empty or no "
+            "destination drive has room, the PC sleeps once; the run resumes "
+            "when it wakes."
+        ),
+        "shutdown": (
+            "when done: shutdown PC - once the queue is empty or no "
+            "destination drive has room, the PC shuts down."
+        ),
+    }
+    message = messages[action]
+    if action != "off":
+        message += " Not saved: a restart starts with it off."
+    _say(message, "darkgray" if action == "off" else "green")
+
+
 def show_checks_menu(
     runtime: Runtime,
     knowledge: Knowledge,
@@ -73,7 +126,10 @@ def show_checks_menu(
         paused = runtime.paths.paused.exists()
         fail_count = len(records.read_lines(runtime.paths.fail))
         skip_count = len(records.read_lines(runtime.paths.skip))
-        sleep_on = runtime.sleep_when_no_space
+        when_done = runtime.when_done
+        scan_on = runtime.settings.scan_links.strip().lower() not in (
+            "", "off", "no", "false", "0",
+        )
         items = [
             menu.MenuItem(
                 "1",
@@ -85,9 +141,9 @@ def show_checks_menu(
                 "2", f"retry failed    move fail.txt back into the queue ({fail_count} link(s))"
             ),
             menu.MenuItem(
-                "3", f"retry skipped   move skip.txt back into the queue ({skip_count} link(s))"
+                "3", f"retry skipped   move later.txt back into the queue ({skip_count} link(s))"
             ),
-            menu.MenuItem("4", "skip failed     move fail.txt into skip.txt (parked)"),
+            menu.MenuItem("4", "skip failed     move fail.txt into later.txt (parked)"),
             menu.MenuItem("5", "probe files     copy links; queue each picture/attachment URL"),
             menu.MenuItem(
                 "6", f"lanes           [{runtime.max_downloads}]  concurrent downloads "
@@ -102,9 +158,17 @@ def show_checks_menu(
                      "the generic tier only runs on hosts in generic-sites.txt"
             ),
             menu.MenuItem(
-                "9", f"sleep on low disk  [{'ON' if sleep_on else 'OFF'}]  "
-                     "put the PC to sleep once when no destination drive has room (this run only)",
-                color="gray" if sleep_on else "yellow",
+                "9", f"when done       [{_WHEN_DONE_SHORT[when_done]}]  "
+                     "close Dredge, sleep or shut the PC down once the queue is empty "
+                     "or no destination drive has room (this run only)",
+                color="gray" if when_done != "off" else "yellow",
+            ),
+            menu.MenuItem(
+                "S",
+                f"scan downloaded URL for more links  [{'ON' if scan_on else 'OFF'}]  "
+                "read every sidecar a download writes, stage its links in clipboard.txt, "
+                "then remove the sidecar",
+                color="gray" if scan_on else "yellow",
             ),
         ]
         choice = menu.select("checks", items, close="back")
@@ -112,8 +176,9 @@ def show_checks_menu(
             return
         if choice == "1":
             runtime.archive_check = not runtime.archive_check
+            state.write_runtime_options(runtime)
             if runtime.archive_check:
-                _say("records check ON - downloads.tsv, fail.txt, skip.txt and the engine "
+                _say("records check ON - downloads.tsv, fail.txt, later.txt and the engine "
                      "archives are honoured.", "green")
             else:
                 _say("records check OFF - every previous record is ignored: queued links are "
@@ -150,22 +215,28 @@ def show_checks_menu(
             _say(message, "yellow" if paused else "green")
         elif choice == "8":
             runtime.strict_generic = not runtime.strict_generic
+            state.write_runtime_options(runtime)
             if runtime.strict_generic:
                 _say("strict mode ON - a yt-dlp tier that falls back to the generic "
                      "extractor only counts on hosts in generic-sites.txt.")
             else:
                 _say("strict mode OFF - the generic tier may handle any host.")
         elif choice == "9":
-            # Per run, never saved: a restart starts with this off again.
-            runtime.sleep_when_no_space = not sleep_on
-            if sleep_on:
-                _say("sleep on low disk OFF - the run keeps waiting for a drive to free up.",
-                     "darkgray")
+            _show_when_done_menu(runtime)
+        elif choice == "S":
+            # Saved in dredge.conf: this one is meant to survive a restart.
+            if scan_on:
+                runtime.settings.scan_links = "off"
+                state.save_setting(runtime.paths.settings, "scan_links", "off")
+                _say("scan downloaded URL for more links OFF - sidecars stay on disk; "
+                     "menu 3 -> 1 still scans them by hand.", "darkgray")
             else:
-                _say("sleep on low disk ON for this run - when every destination drive is "
-                     f"below {runtime.settings.dest_fallback_below_gb:.0f} GB free the PC is put "
-                     "to sleep once; the run resumes by itself when it wakes. Not saved: a "
-                     "restart starts with it off.", "green")
+                runtime.settings.scan_links = "on"
+                state.save_setting(runtime.paths.settings, "scan_links", "on")
+                _say("scan downloaded URL for more links ON - the engines now write "
+                     "the .description/JSON sidecar for every download; it is read into "
+                     "clipboard.txt (link, folder, referrer) and removed afterwards.",
+                     "green")
 
 
 def latest_run_log(logs: Path) -> Path | None:
@@ -189,7 +260,7 @@ def show_files_menu(runtime: Runtime) -> None:
         menu.MenuItem("2", "queue.txt       links waiting"),
         menu.MenuItem("3", "fail.txt        tried, did not work"),
         menu.MenuItem("4", "offline.txt     the post is gone"),
-        menu.MenuItem("5", "skip.txt        never download these again"),
+        menu.MenuItem("5", "later.txt        never download these again"),
         menu.MenuItem("6", "run log         the current/latest run"),
     ]
     mapping = {
@@ -240,9 +311,9 @@ def show_dredge_menu(
             "c", "clipboard.txt   open it, edit, then add its links to the queue"
         ),
         menu.MenuItem(
-            "1", "checks    records check, retry failed/skipped, skip failed, probe files, lanes, pause, sleep"
+            "1", "checks    records check, retry failed/skipped, skip failed, probe files, lanes, pause, when done"
         ),
-        menu.MenuItem("2", "files     downloads.tsv, queue.txt, fail.txt, offline.txt, skip.txt, run log"),
+        menu.MenuItem("2", "files     downloads.tsv, queue.txt, fail.txt, offline.txt, later.txt, run log"),
         menu.MenuItem("3", "tools     url scan (JSON -> reports/), record report (fail/skip/offline/downloads HTML), duplicate sweep"),
     ]
     while True:
@@ -326,17 +397,15 @@ def run_duplicate_sweep(runtime: Runtime) -> None:
         _say(f"missing: {script}", "yellow")
         return
     _say(
-        "deleting numbered copies and same-name/same-size re-downloads "
+        "deleting numbered copies (.1, .2, .3 ...) of existing files "
         "in the download folders on every drive ...",
         "darkgray",
     )
     command = [
         sys.executable, str(script),
         "--root", str(runtime.paths.root),
-        # Same name and same byte size is enough: the copies found are
-        # re-downloads of the same file (a re-encoded ugoira included), and the
-        # user accepted that as a duplicate. --verify still exists for a run
-        # that wants the bytes compared first.
+        # Numbered copies only, same folder, same byte size; --verify still
+        # exists for a run that wants the bytes compared first.
         "--quiet", "--apply",
     ]
     try:
@@ -349,30 +418,46 @@ def run_duplicate_sweep(runtime: Runtime) -> None:
 
 
 def retry_skipped(runtime: Runtime, knowledge: Knowledge) -> None:
-    """Move every skip.txt URL back into the queue and empty skip.txt."""
+    """Move later.txt URLs into the queue; partial rows stay parked until done.
+
+    A recorded post with files already saved keeps its later.txt line while the
+    retry runs: the line is what marks it as a partial post (retry with
+    skip=true) and it is removed only when the retry completes successfully.
+    """
     paths = runtime.paths
     if not paths.skip.exists():
-        _say("skip.txt is missing.", "yellow")
+        _say("later.txt is missing.", "yellow")
         return
     skipped = records.read_lines(paths.skip)
     if not skipped:
-        _say("skip.txt has nothing to retry.", "darkgray")
+        _say("later.txt has nothing to retry.", "darkgray")
         return
     queued = records.keyed_set(records.read_lines(paths.queue), knowledge)
-    add = [
-        line for line in skipped
-        if not any(key in queued for key in knowledge.keys(split_line(line)[0]))
-    ]
+    add: list[str] = []
+    keep: list[str] = []
+    for line in skipped:
+        url = split_line(line)[0]
+        keys = knowledge.keys(url)
+        ident = knowledge.seen_id(url)
+        recorded = (
+            url in runtime.seen
+            or any(key in runtime.seen for key in keys)
+            or bool(ident and ident in runtime.seen)
+        )
+        if recorded:
+            keep.append(line)
+        if not any(key in queued for key in keys):
+            add.append(line)
     try:
-        # queue first, skip.txt second: if the queue cannot be written nothing is lost
+        # queue first, later.txt second: if the queue cannot be written nothing is lost
         if add:
             records.append_lines(paths.queue, add)
-        records.write_lines(paths.skip, [])
+        records.write_lines(paths.skip, keep)
     except OSError as exc:
         _say(f"could not update the records: {exc}", "red")
         return
     state.update_failed_set(runtime, knowledge)
-    _say(f"{len(add)} link(s) moved from skip.txt into the queue.", "green")
+    _say(f"{len(add)} link(s) moved from later.txt into the queue.", "green")
     if len(skipped) > len(add):
         _say(f"{len(skipped) - len(add)} were already queued.", "darkgray")
 
@@ -407,7 +492,7 @@ def retry_failed(runtime: Runtime, knowledge: Knowledge) -> None:
 
 
 def skip_failed(runtime: Runtime, knowledge: Knowledge) -> None:
-    """Move every fail.txt URL into skip.txt: parked, retried when asked."""
+    """Move every fail.txt URL into later.txt: parked, retried when asked."""
     paths = runtime.paths
     if not paths.fail.exists():
         _say("fail.txt is missing.", "yellow")
@@ -422,7 +507,7 @@ def skip_failed(runtime: Runtime, knowledge: Knowledge) -> None:
         if not any(key in known for key in knowledge.keys(split_line(line)[0]))
     ]
     try:
-        # skip.txt first, fail.txt second: if the write fails nothing is lost
+        # later.txt first, fail.txt second: if the write fails nothing is lost
         if add:
             records.append_lines(paths.skip, add)
         records.write_lines(paths.fail, [])
@@ -430,6 +515,6 @@ def skip_failed(runtime: Runtime, knowledge: Knowledge) -> None:
         _say(f"could not update the records: {exc}", "red")
         return
     state.update_failed_set(runtime, knowledge)
-    _say(f"{len(add)} link(s) moved from fail.txt to skip.txt (parked).", "green")
+    _say(f"{len(add)} link(s) moved from fail.txt to later.txt (parked).", "green")
     if len(failed) > len(add):
-        _say(f"{len(failed) - len(add)} were already in skip.txt.", "darkgray")
+        _say(f"{len(failed) - len(add)} were already in later.txt.", "darkgray")

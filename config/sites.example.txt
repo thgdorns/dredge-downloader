@@ -5,7 +5,8 @@
 #             [probe=HOSTS] [gdl=KEY=VAL,...] [key=PARAM] [playlist=SEG]
 #             [postid=REGEX] [posturl=URL] [itemurl=URL] [tpl=TEMPLATE]
 #             [folder=REGEX] [cookiedrop=NAMES] [engine=NAME] [author=NAME] [dest=NAME]
-#             [oauth=SITE]
+#             [oauth=SITE] [locked=REGEX] [expand=REGEX] [pageurl=URL]
+#             [itemlink=REGEX]
 #             [gdl=OPTIONS] [yt=ARGS]
 #             [rewrite=REGEX=>URL]
 #     *       [strip=REGEX] [dlstrip=REGEX] [keepfrag=REGEX]
@@ -25,6 +26,13 @@
 #   postid=REGEX how a file of a post starts; group 1 is the post id
 #   posturl=URL  the URL a post row is filed under; {host} {service} {user} {id}
 #   itemurl=URL  the URL of one item, for probe mode; adds {slug}
+#   locked=REGEX engine output meaning some content is not available to this
+#                account yet (paid plan/private); visible files are recorded
+#                and the post is parked in later.txt for a later retry
+#   expand=REGEX URL-path regex for a creator/listing page to expand into
+#                per-item URLs; group 1 is the page id
+#   pageurl=URL  paginated HTML listing template: {host} {id} {page}
+#   itemlink=REGEX regex over a listing page; group 1 is the item id
 #   tpl=TEMPLATE yt-dlp output template for this site
 #   folder=REGEX file hosts: the collection folder name is capture group 1
 #   engine=NAME  gdl/megadl/mdrs: the only engine for this host;
@@ -39,12 +47,6 @@
 #                asks for a code) and retries the link. gallery-dl caches it.
 #   rewrite=REGEX=>URL  rewrite the URL before the engines see it (path/alias fix)
 #   cookiedrop=NAMES  cookies a site must never receive (wildcards allowed)
-#   description  keep the post text as one <id>_<title>.description beside the
-#                files: gallery-dl is asked for --write-info-json (one file per
-#                post) and Dredge converts it, so no .json per file. Skipped for
-#                creator pages. Pair with
-#                gdl=extractor.<site>.postprocessors=null on the command line to
-#                turn the per-file metadata postprocessor off.
 #
 # The global line (host "*") holds rules for every site:
 #   strip=       query arguments that never identify an item

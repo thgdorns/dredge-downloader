@@ -38,6 +38,43 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _OSC8 = re.compile(r"\x1b\]8;[^\x1b\x07]*(?:\x1b\\|\x07)")
 _vt: bool | None = None
 
+# Windows console input modes (SetConsoleMode). QuickEdit selects text on a
+# mouse click and stops the console reading/writing while the selection exists;
+# a running Dredge then looks paused. Clear it at startup.
+_ENABLE_QUICK_EDIT = 0x0040
+_ENABLE_EXTENDED_FLAGS = 0x0080
+
+
+def _without_quick_edit(mode: int) -> int:
+    """Console mode with QuickEdit off; the extended-flags bit makes it stick."""
+    return (mode & ~_ENABLE_QUICK_EDIT) | _ENABLE_EXTENDED_FLAGS
+
+
+def disable_quick_edit() -> bool:
+    """Turn off Windows QuickEdit on this console; no-op elsewhere.
+
+    Returns whether a console input mode was changed. Failure is harmless: the
+    process keeps its existing console behaviour.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        if not handle or handle == -1:
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        wanted = _without_quick_edit(mode.value)
+        if wanted == mode.value:
+            return False
+        return bool(kernel32.SetConsoleMode(handle, wanted))
+    except (AttributeError, OSError, ValueError):
+        return False
+
 
 def _windows_vt() -> bool:
     """Turn on ANSI escape handling for this console, once per process."""

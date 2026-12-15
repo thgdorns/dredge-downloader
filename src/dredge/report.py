@@ -1,6 +1,6 @@
 """Render the record lists as HTML.
 
-``fail.txt``, ``skip.txt`` and ``offline.txt`` become one page each, grouped by
+``fail.txt``, ``later.txt`` and ``offline.txt`` become one page each, grouped by
 domain and rewritten every run. ``downloads.tsv`` becomes a sortable, filterable
 table: its shell is rewritten (a few KB), while the rows live in an append-only
 ``downloads-data.js`` beside it, so a 160k-row archive only pays for the rows

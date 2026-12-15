@@ -63,6 +63,16 @@ progress_every_seconds = 15
 fold_batch_rows = 25
 fold_batch_seconds = 60
 
+# The automatic sidecar scan (menu 1 -> S). on = every download reads its
+# .description/JSON sidecars for links, stages them in data/clipboard.txt as
+# URL<TAB>folder<TAB>referrer and recycles the sidecar afterwards. The engines
+# are told to write the sidecar for every download (yt-dlp:
+# --write-description, gallery-dl: --write-metadata). The folder is the
+# relative path from the destination root; the
+# referrer is the queue URL that produced the download (it stays on the panel's
+# Clipboard tab and is dropped when the line is queued). Off by default.
+scan_links = off
+
 # --- e-hentai / ex-hentai ---------------------------------------------------
 # e-hentai charges GP (or the Full Image Quota it buys) for an original image
 # unless the account is a donator, the gallery is newer than 3 months, or it is

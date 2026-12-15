@@ -102,6 +102,27 @@ def test_retry_skipped_moves_the_lines(tmp_path):
     assert paths.queue.read_text(encoding="utf-8").strip() == "https://example.com/s1"
 
 
+def test_retry_skipped_keeps_a_recorded_partial_in_skip_txt(tmp_path):
+    paths = root(tmp_path)
+    paths.archive.write_text(
+        "2026-01-01 00:00:00\texample.com/s1\tone.jpg\t10\n",
+        encoding="utf-8",
+    )
+    paths.skip.write_text(
+        "https://example.com/s1\nhttps://example.com/s2\n", encoding="utf-8"
+    )
+
+    assert actions.retry_skipped(paths) == 2
+
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/s1",
+        "https://example.com/s2",
+    ]
+    assert paths.skip.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/s1",
+    ]
+
+
 def test_retry_with_nothing_to_move_changes_nothing(tmp_path):
     paths = root(tmp_path)
 
@@ -198,6 +219,37 @@ def test_queue_clipboard_refuses_a_line_already_in_the_queue(tmp_path):
     assert paths.queue.read_text(encoding="utf-8").splitlines() == [
         "https://example.com/a"
     ]
+
+
+def test_queue_clipboard_drops_the_referrer(tmp_path):
+    paths = root(tmp_path)
+    line = (
+        "https://example.com/a\tauthor\\post\thttps://example.com/post/1"
+    )
+    paths.clipboard.write_text(line + "\n", encoding="utf-8")
+
+    assert actions.queue_clipboard(paths, line) == "queued"
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/a\tauthor\\post"
+    ]
+    assert paths.clipboard.read_text(encoding="utf-8").strip() == ""
+
+
+def test_queue_all_clipboard_collapses_lines_that_differ_only_by_referrer(tmp_path):
+    paths = root(tmp_path)
+    paths.clipboard.write_text(
+        "https://example.com/a\tauthor\thttps://example.com/post/1\n"
+        "https://example.com/a\tauthor\thttps://example.com/post/2\n"
+        "https://example.com/b\tauthor\thttps://example.com/post/1\n",
+        encoding="utf-8",
+    )
+
+    assert actions.queue_all_clipboard(paths) == (2, 1)
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/a\tauthor",
+        "https://example.com/b\tauthor",
+    ]
+    assert paths.clipboard.read_text(encoding="utf-8").strip() == ""
 
 
 def test_delete_clipboard_drops_it_without_queueing(tmp_path):

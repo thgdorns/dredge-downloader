@@ -101,6 +101,10 @@ def _safe_console() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _safe_console()
+    # A mouse click in a QuickEdit console selects text and freezes output, so
+    # Dredge looks paused until the selection is cleared. Turn QuickEdit off for
+    # this window; it is the console's behaviour, not Dredge's.
+    paint.disable_quick_edit()
     args = build_parser().parse_args(argv)
     paths = Paths.from_root(args.root)
     if args.edit_clipboard:
@@ -154,12 +158,22 @@ def _run_instance(
         )
         print(f"{_ts()} {paint.yellow(note)}")
 
+    runtime = Runtime(paths, settings)
+    # Publish the run-only switches before prepare: the panel sees the lock as
+    # soon as this instance starts, and a toggle made during the engine update
+    # or cookie refresh must not be overwritten by the initial values later.
+    live = not settings.dry_run and not (
+        args.refresh or args.probe or args.probe_files
+    )
+    if live:
+        state.init_live_options(runtime)
+
     try:
         prepare(paths, settings, knowledge, engines, args)
     except SystemExit as exc:
+        if live:
+            state.clear_live_options(paths)
         return int(exc.code or 0)
-
-    runtime = Runtime(paths, settings)
 
     if args.refresh:
         return run_refresh(runtime, knowledge, engines, args.refresh)
@@ -173,6 +187,7 @@ def _run_instance(
             probe_files=lambda: run_probe(runtime, knowledge, engines, files=True),
         )
         if not (settings.once or settings.dry_run):
+            state.clear_live_options(paths)
             return 0
 
     try:
@@ -194,6 +209,9 @@ def _run_instance(
         if crash:
             print(f"traceback written to {crash}")
         return 1
+    finally:
+        if live:
+            state.clear_live_options(paths)
 
 
 def prepare(
@@ -321,7 +339,14 @@ def sort_records(paths: Paths) -> None:
         ]
         if not urls:
             continue
-        ordered = sorted(urls, key=str.casefold)
+        def _sort_key(line: str) -> tuple[str, int, str]:
+            url, _, spec = line.partition("\t")
+            # The same URL can be queued plain and with an author folder; the
+            # line with the folder must sort first or the plan drops it as a
+            # duplicate and the download lands under the site's default name.
+            return (url.casefold(), 0 if spec else 1, line.casefold())
+
+        ordered = sorted(urls, key=_sort_key)
         comments = [line for line in raw if line.strip().startswith("#")]
         if ordered == urls and not comments:
             continue
@@ -485,6 +510,40 @@ def _space_available(settings: Settings) -> bool:
     return any(free_gb(root) >= settings.dest_fallback_below_gb for root in roots)
 
 
+def _finish_when_done(runtime: Runtime, reason: str) -> bool:
+    """Do the run-only "when done" choice; ``True`` when the run must end.
+
+    Fires when the queue is empty or no destination drive has room. ``off``
+    returns ``False`` so the caller keeps waiting, exactly as before the choice
+    existed. A sleep is one per run: the choice turns itself off before the
+    machine suspends, so a wake that still finds the queue empty goes back to
+    waiting instead of sleeping again.
+    """
+    action = runtime.when_done
+    if action == "off":
+        return False
+    if action == "close":
+        print(f"{_ts()} {paint.yellow(f'{reason} - closing Dredge and the web interface.')}")
+        state.request_panel_stop(runtime.paths)
+        return True
+    if action == "sleep":
+        runtime.when_done = "off"
+        state.write_runtime_options(runtime)
+        print(f"{_ts()} {paint.yellow(f'{reason} - putting the computer to sleep.')}")
+        if power.sleep_now():
+            print(f"{_ts()} {paint.darkgray('awake again.')}")
+        else:
+            print(f"{_ts()} {paint.red('could not suspend this machine.')}")
+        return False
+    if action == "shutdown":
+        print(f"{_ts()} {paint.yellow(f'{reason} - shutting the computer down.')}")
+        if power.shutdown_now():
+            return True
+        print(f"{_ts()} {paint.red('could not shut this machine down.')}")
+        return False
+    return False
+
+
 def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
     """The pass loop: one pass, then wait for the next queue line."""
     paths = runtime.paths
@@ -519,6 +578,10 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
 
     def pause(seconds: float) -> None:
         menu.wait(seconds, open_menu, on_pause=toggle)
+        # The panel writes its switches while the engine may be idle or
+        # paused; pick them up on every tick, not only when the next pass
+        # happens to start.
+        state.refresh_live_options(runtime)
 
     def wait_for_space() -> None:
         """Pause the run until a drive has room again - no exit, no new pass."""
@@ -541,8 +604,12 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
 
     state.migrate_clipboard(paths)
     capture = _start_capture(runtime)
+    # "Close Dredge and the web interface" (and a successful shutdown) must end
+    # the process, not leave the console sitting at the prompt below.
+    closed = False
 
     while True:
+        state.refresh_live_options(runtime)
         if paths.paused.exists():
             if not runtime.pause_shown:
                 print(f"{_ts()} {paint.yellow(PAUSED_MESSAGE)}")
@@ -561,6 +628,9 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
             if settings.once or settings.dry_run:
                 print(paint.darkgray("Queue is empty."))
                 break
+            if _finish_when_done(runtime, "the queue is empty"):
+                closed = True
+                break
             print(f"{_ts()} {paint.darkgray('queue is empty - waiting for new links (queue.txt).')}")
             state.wait_for_change(
                 paths.queue, None, max(1, settings.idle_seconds), sleep=pause
@@ -572,25 +642,21 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
             # No drive has room. Hold the queue here instead of ending the run
             # or starting a pass that cannot write anything: the check repeats
             # until a drive has room again, and Dredge resumes by itself.
-            # Read the switch from ``runtime`` and not from the ``settings``
-            # captured above: the menu can turn it on while the run is going,
-            # and ``_fallback`` may have replaced the object since.
-            if runtime.sleep_when_no_space:
-                # One sleep per run. The switch turns itself off here, so a wake
-                # that still finds every drive full keeps waiting instead of
-                # suspending the machine again; the menu shows it OFF again.
-                runtime.sleep_when_no_space = False
-                message = "no drive has room - putting the computer to sleep."
-                print(f"{_ts()} {paint.yellow(message)}")
-                if power.sleep_now():
-                    print(f"{_ts()} {paint.darkgray('awake again - checking the drives.')}")
-                else:
-                    print(f"{_ts()} {paint.red('could not suspend this machine.')}")
+            # Read the choice from ``runtime`` and not from the ``settings``
+            # captured above: the menu and the panel can change it while the
+            # run is going, and ``_fallback`` may have replaced the object
+            # since.
+            state.refresh_live_options(runtime)
+            if _finish_when_done(runtime, "no drive has room"):
+                closed = True
+                break
             wait_for_space()
 
     if capture:
         capture.stop()
 
+    if closed:
+        return 0
     if not settings.no_prompt and sys.stdin is not None and sys.stdin.isatty():
         try:
             input("Press Enter to close")

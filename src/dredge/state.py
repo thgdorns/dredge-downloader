@@ -8,6 +8,7 @@ The legacy script kept these as script-scope hashtables (``$seen``, ``$failed``,
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from pathlib import Path
 
 from . import records
 from .archive import load_sets
-from .config import Paths, Runtime, save_setting
+from .config import WHEN_DONE_ACTIONS, Paths, Runtime, save_setting
 from .urls import Knowledge
 
 
@@ -42,13 +43,177 @@ def update_archive_sets(runtime: Runtime, knowledge: Knowledge) -> None:
 
 
 def update_failed_set(runtime: Runtime, knowledge: Knowledge) -> None:
-    """Rebuild the known-bad sets from skip.txt, offline.txt and fail.txt."""
+    """Rebuild the known-bad sets from later.txt, offline.txt and fail.txt."""
     paths = runtime.paths
     runtime.skip_always = records.keyed_set(records.read_lines(paths.skip), knowledge)
     failed: set[str] = set()
+    specs: dict[str, str] = {}
+    # fail last: a retry's current folder wins over an older offline line
     for path in (paths.offline, paths.fail):
-        failed |= records.keyed_set(records.read_lines(path), knowledge)
+        lines = records.read_lines(path)
+        failed |= records.keyed_set(lines, knowledge)
+        for line in lines:
+            url, spec, _ = records.split_fields(line)
+            if not url or not spec:
+                continue
+            for key in records.line_keys(url, knowledge):
+                specs[key] = spec
     runtime.failed = failed
+    runtime.failed_specs = specs
+
+
+# The run-only switches the console menu and the web panel share. The engine
+# writes them at start, so a restart resets them; scan_links is persistent and
+# lives in config/dredge.conf instead. Values are bool or one of
+# WHEN_DONE_ACTIONS.
+_LIVE_DEFAULTS: dict[str, bool | str] = {
+    "records_check": True,
+    "strict_mode": False,
+    "when_done": "off",
+}
+
+
+def _live_value(value: object, default: bool | str) -> bool | str:
+    """One stored value, coerced to its default's type; unknown -> default."""
+    if isinstance(default, bool):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() not in (
+                "", "off", "no", "false", "0",
+            )
+        return default
+    if isinstance(value, str) and value.strip().lower() in WHEN_DONE_ACTIONS:
+        return value.strip().lower()
+    return default
+
+
+def read_live_options(
+    paths: Paths, defaults: dict[str, bool | str] | None = None
+) -> dict[str, bool | str]:
+    """The run-only switches, with ``defaults`` for a missing or broken file."""
+    values: dict[str, bool | str] = dict(_LIVE_DEFAULTS)
+    for key, value in (defaults or {}).items():
+        if key in values:
+            values[key] = _live_value(value, _LIVE_DEFAULTS[key])
+    try:
+        data = json.loads(paths.live_options.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return values
+    if not isinstance(data, dict):
+        return values
+    for key, current in values.items():
+        value = data.get(key)
+        if isinstance(value, (bool, str)):
+            values[key] = _live_value(value, current)
+    return values
+
+
+def write_live_options(paths: Paths, values: dict[str, bool | str]) -> None:
+    """Publish the run-only switches for the panel, atomically when possible."""
+    target = paths.live_options
+    tmp = target.with_name(target.name + ".tmp")
+    body = json.dumps(
+        {
+            key: values.get(key, default)
+            for key, default in _LIVE_DEFAULTS.items()
+        },
+        indent=2,
+    ) + "\n"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(body, encoding="utf-8", newline="")
+        os.replace(tmp, target)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        # The panel may be reading; a plain write is better than no file.
+        with contextlib.suppress(OSError):
+            target.write_text(body, encoding="utf-8", newline="")
+
+
+def write_runtime_options(runtime: Runtime) -> None:
+    """Mirror the console menu's run-only switches for the panel."""
+    if runtime.settings.dry_run:
+        return
+    write_live_options(runtime.paths, {
+        "records_check": runtime.archive_check,
+        "strict_mode": runtime.strict_generic,
+        "when_done": runtime.when_done,
+    })
+
+
+def set_live_option(paths: Paths, key: str, value: bool | str) -> None:
+    """Change one run-only switch (the panel's checkbox or dropdown handler)."""
+    if key not in _LIVE_DEFAULTS:
+        raise KeyError(key)
+    values = read_live_options(paths)
+    values[key] = _live_value(value, _LIVE_DEFAULTS[key])
+    write_live_options(paths, values)
+
+
+def config_value(paths: Paths, key: str, fallback: str = "") -> str:
+    """One top-level ``key = value`` from dredge.conf, without loading it all."""
+    try:
+        text = paths.settings.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return fallback
+    found = fallback
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        name, separator, value = stripped.partition("=")
+        if not separator:
+            continue
+        if name.strip().lower().replace("-", "_") == key:
+            # _read_conf lets the last duplicate win; mirror that here.
+            found = value.strip().strip('"').strip("'").strip()
+    return found
+
+
+def scan_links_on(paths: Paths, fallback: str = "off") -> bool:
+    value = config_value(paths, "scan_links", fallback).strip().lower()
+    return value not in ("", "off", "no", "false", "0")
+
+
+def init_live_options(runtime: Runtime) -> None:
+    """Start a run from its effective switches, not the previous run's file."""
+    if runtime.settings.dry_run:
+        return
+    runtime.archive_check = True
+    runtime.strict_generic = runtime.settings.strict_generic
+    runtime.when_done = "off"
+    write_runtime_options(runtime)
+
+
+def refresh_live_options(runtime: Runtime) -> None:
+    """Read the panel's switches and the saved scan setting into the run."""
+    if runtime.settings.dry_run:
+        return
+    values = read_live_options(runtime.paths, defaults={
+        "records_check": runtime.archive_check,
+        "strict_mode": runtime.strict_generic,
+        "when_done": runtime.when_done,
+    })
+    runtime.archive_check = bool(values["records_check"])
+    runtime.strict_generic = bool(values["strict_mode"])
+    runtime.when_done = str(values["when_done"])
+    runtime.settings.scan_links = config_value(
+        runtime.paths, "scan_links", runtime.settings.scan_links
+    )
+
+
+def clear_live_options(paths: Paths) -> None:
+    with contextlib.suppress(OSError):
+        paths.live_options.unlink()
+
+
+def request_panel_stop(paths: Paths) -> None:
+    """Ask a running web panel to shut down; it polls ``state/panel-stop``."""
+    with contextlib.suppress(OSError):
+        paths.state.mkdir(parents=True, exist_ok=True)
+        paths.panel_stop.touch()
 
 
 def add_queue_lines(path: str | Path, urls: list[str]) -> int:
@@ -107,7 +272,10 @@ def edit_clipboard(
 
     Copied links are staged, not queued: editing the file is how a URL gets its
     subfolder (``URL<TAB>folder``), and answering "y" at the prompt is the only
-    thing that moves the lines into ``queue.txt``. Returns how many moved.
+    thing that moves the lines into ``queue.txt``. A scanned line's third
+    column (the referrer) is dropped on the way, exactly as the panel does it.
+    Returns how many queue lines were added (two lines that differ only by
+    referrer are one queue line).
     """
     migrate_clipboard(paths)
     paths.clipboard.parent.mkdir(parents=True, exist_ok=True)
@@ -124,10 +292,13 @@ def edit_clipboard(
     if answer.strip().lower() not in ("y", "yes"):
         out("left in clipboard.txt.")
         return 0
-    records.append_lines(paths.queue, lines)
+    queued = list(dict.fromkeys(
+        records.clipboard_queue_line(line) for line in lines
+    ))
+    records.append_lines(paths.queue, queued)
     records.write_lines(paths.clipboard, [])
-    out(f"{len(lines)} link(s) moved to queue.txt.")
-    return len(lines)
+    out(f"{len(queued)} link(s) moved to queue.txt.")
+    return len(queued)
 
 
 def write_clipboard_notice(paths: Paths, text: str) -> None:

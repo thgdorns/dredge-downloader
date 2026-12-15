@@ -48,8 +48,13 @@ def select(title: str, items: Sequence[MenuItem], close: str = "close") -> str |
         from prompt_toolkit.layout.controls import FormattedTextControl
     except ImportError:
         print(render(title, items, close))
-        choice = prompt_line("choice: ").strip().lower()
-        return None if choice in ("", "esc", "q") else choice
+        choice = prompt_line("choice: ").strip()
+        if choice.lower() in ("", "esc", "q"):
+            return None
+        for item in items:
+            if item.key.lower() == choice.lower():
+                return item.key
+        return choice.lower()
 
     bindings = KeyBindings()
 
@@ -59,9 +64,14 @@ def select(title: str, items: Sequence[MenuItem], close: str = "close") -> str |
 
     for item in items:
 
-        @bindings.add(item.key)
         def _choose(event, key=item.key):
             event.app.exit(result=key)
+
+        # A capital key such as the checks menu's S is shown as typed; accept
+        # the lower-case press as well so Caps Lock cannot hide the item.
+        bindings.add(item.key)(_choose)
+        if item.key.lower() != item.key:
+            bindings.add(item.key.lower())(_choose)
 
     control = FormattedTextControl(lambda: ANSI(render(title, items, close)))
     app = Application(

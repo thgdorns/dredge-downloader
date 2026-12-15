@@ -20,7 +20,7 @@ _LISTS = ("also", "probe", "cookiedrop")
 _SCALARS = (
     "id", "tpl", "folder", "engine", "author", "postid", "posturl", "itemurl", "playlist",
     "strip", "dlstrip", "keepfrag", "list", "key", "dest", "rewrite", "oauth",
-    "page",
+    "page", "offline", "locked", "expand", "pageurl", "itemlink",
 )
 
 
@@ -52,8 +52,12 @@ class SiteRule:
     oauth: str = ""               # gallery-dl site needing a token ("pixiv")
     page: str = ""                # a link without a page means this one ("1")
     rewrite: str = ""             # REGEX=>URL applied to the URL before the engines
+    offline: str = ""             # engine output matching this is a dead item
+    locked: str = ""              # engine output matching this is content locked for now
+    expand: str = ""              # regex: URL path expanded into per-item pages
+    pageurl: str = ""             # paginated HTML listing template; {host} {id} {page}
+    itemlink: str = ""            # regex over a listing page; group 1 is the item id
     cookiedrop: tuple[str, ...] = ()
-    description: bool = False     # keep one <id>_<title>.description per post
     strip: str = ""
     dlstrip: str = ""
     keepfrag: str = ""
@@ -103,10 +107,9 @@ def parse_rule(line: str) -> SiteRule | None:
             rule.lanes = max(1, _size_or_int(token.partition("=")[2]))
             continue
         if token == "description":
-            # Keep the post text as one <id>_<title>.description beside the
-            # files (gallery-dl's info.json is the source and is removed again),
-            # instead of a .json sidecar per file.
-            rule.description = True
+            # The description rule was abandoned: gallery-dl writes its default
+            # per-file JSON, and the sidecar scan reads it for links. Ignore the
+            # old token so an older sites.txt does not silently fail to parse.
             continue
         if token == "native":
             rule.native = True

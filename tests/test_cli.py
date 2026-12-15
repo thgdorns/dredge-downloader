@@ -77,6 +77,21 @@ def test_startup_sorts_the_record_lists(tmp_path):
     assert paths.skip.read_bytes().startswith(b"# keep this\r\n")
 
 
+def test_startup_sort_puts_a_destination_before_its_plain_duplicate(tmp_path):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    records.write_lines(
+        paths.queue, ["https://x/a", "https://x/a\tHurry-Workshop"]
+    )
+
+    sort_records(paths)
+
+    assert records.read_lines(paths.queue) == [
+        "https://x/a\tHurry-Workshop",
+        "https://x/a",
+    ]
+
+
 def test_an_engine_update_opens_its_changelog(tmp_path, monkeypatch):
     paths = Paths(tmp_path)
     paths.ensure()

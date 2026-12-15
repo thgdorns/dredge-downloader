@@ -29,7 +29,7 @@ from .engines import Engines, lane_status, lane_status_tail
 from .lanes import LaneBoard
 from .plan import build_plan, order_by_destination, read_queue, split_line
 from .tui import PAUSED_MESSAGE
-from .urls import Knowledge, quota_host
+from .urls import Knowledge
 from .worker import Worker
 
 SPACE_STOP_GB = 10
@@ -173,7 +173,7 @@ def run_pass(
     if not urls:
         return None
 
-    # The panel moves a link out of fail.txt/offline.txt/skip.txt and into the
+    # The panel moves a link out of fail.txt/offline.txt/later.txt and into the
     # queue from a second process. Those sets were built at startup, so a pass
     # that trusts them plans the just-requeued link as "failed before" and drops
     # it silently. Read the queue first, then re-read the sets: a line already
@@ -201,6 +201,7 @@ def run_pass(
         knowledge=knowledge,
         archive_check=runtime.archive_check,
         retry_failed=settings.retry_failed,
+        failed_specs=runtime.failed_specs,
     )
     if plan.unusable:
         out(_line(
@@ -275,6 +276,9 @@ def run_pass(
     progress_at = time.monotonic()
     progress_last: dict[int, tuple[str, bool]] = {}
     queued_canon = {key for u in ordered for key in knowledge.keys(split_line(u)[0])}
+    # Last (mtime_ns, size) seen by _catch_up_queue. An unchanged queue costs a
+    # stat, not a full read on every pass-loop tick.
+    queue_sig: list[tuple[int, int] | None] = [None]
     # Set when a pause is seen: the queue is written once more, then the four
     # text files are left alone for the rest of the pass (see the loop below).
     records_frozen = False
@@ -306,7 +310,7 @@ def run_pass(
             if paused and not records_frozen:
                 # A pause settles the four text files once and then leaves them
                 # alone: everything still pending goes to queue.txt, then no
-                # write of ours can land in queue.txt, fail.txt, skip.txt or
+                # write of ours can land in queue.txt, fail.txt, later.txt or
                 # offline.txt until the pass ends, so they can be opened and
                 # edited without anything overwriting the edits.
                 if not settings.dry_run:
@@ -324,10 +328,12 @@ def run_pass(
                 # Every drive is below the configured minimum: the pass ends as
                 # soon as the lanes that were already running have finished.
                 break
+            expired_hosts: set[str] = set()
             if quota_until:
                 now_quota = time.time()
                 for name in [h for h, until in quota_until.items() if until <= now_quota]:
                     del quota_until[name]
+                    expired_hosts.add(name)
                     message = f"{name}: wait window over - trying its links again."
                     out(_line(stamp, message, "green"))
                     _log_line(stats.log, f"[{stamp()}] {message}")
@@ -339,8 +345,14 @@ def run_pass(
                         del deferred[line]
                     # One line per host, not one per expired link: a batch of
                     # them closing the same window used to print the same
-                    # (hardcoded "e-hentai") line once per link.
-                    for name in sorted({quota_host(split_line(line)[0]) for line in expired}):
+                    # (hardcoded "e-hentai") line once per link. A DEFER with a
+                    # host sets both maps, so skip the host already announced
+                    # above instead of printing its window twice.
+                    for name in sorted({
+                        knowledge.quota_host(split_line(line)[0]) for line in expired
+                    }):
+                        if name in expired_hosts:
+                            continue
                         message = f"{name}: its waiting links are free to download again."
                         out(_line(stamp, message, "green"))
                         _log_line(stats.log, f"[{stamp()}] {message}")
@@ -392,6 +404,9 @@ def run_pass(
             ):
                 if paths.paused.exists():
                     break       # let running lanes finish, start nothing new
+                # The panel can change scanning or strict mode while this pass
+                # is running; apply it to the next link this pass starts.
+                state.refresh_live_options(runtime)
                 index = _take_next(
                     pending, ordered, active, knowledge, quota_until, deferred
                 )
@@ -463,6 +478,7 @@ def run_pass(
                           not runtime.archive_check, lane_log, lane_result, lane_archive, slot),
                     kwargs={
                         "spec": spec,
+                        "base_dest": target.path,
                         "retry_partial": (
                             _partial_retry(runtime, knowledge, url)
                             or bool(partial_urls.intersection(knowledge.keys(url)))
@@ -491,7 +507,8 @@ def run_pass(
             _sleep(0.5, runtime, knowledge, board)
             picked = [] if records_frozen else _catch_up_queue(
                 paths, knowledge, ordered, pending, remaining, queued_canon,
-                settings, runtime.seen,
+                settings, runtime.seen, queue_sig=queue_sig,
+                skip_always=runtime.skip_always,
             )
             if picked:
                 out(_line(stamp, f"queue: +{len(picked)} URL(s) picked up.", "cyan"))
@@ -720,16 +737,18 @@ def run_pass(
                         records.append_lines(paths.offline, [record_line])
                     stats.offline += 1
                     _mark_failed(runtime, knowledge, lane.url)
-                elif verdict.startswith(("PREVIEW|", "PRIVATE|", "PENDING|", "INVALID|", "EMPTY|")):
-                    # Nothing can be fetched now: the archive kept only
-                    # thumbnails (PREVIEW), the video is private (PRIVATE), the
-                    # archive has not imported the files yet (PENDING - the post
-                    # text is saved with the link), the link itself is incomplete
-                    # (INVALID), or the post has no files at all and only its
-                    # text was kept (EMPTY). Park them in skip.txt: fail.txt is
-                    # for errors a retry can still fix.
+                elif verdict.startswith((
+                    "PARTIAL|", "PREVIEW|", "PRIVATE|", "PENDING|", "INVALID|", "EMPTY|"
+                )):
+                    # Not complete yet: some files were saved with the rest
+                    # still owed (PARTIAL), the archive kept only previews
+                    # (PREVIEW), the video is private (PRIVATE), the archive has
+                    # not imported the files yet (PENDING), the link itself is
+                    # incomplete (INVALID), or an older run parked an empty post
+                    # as EMPTY. Park them in later.txt: later.txt is the list of
+                    # links to return to when conditions are met.
                     if not records_frozen:
-                        records.append_lines(paths.skip, [record_line])
+                        records.append_unique_lines(paths.skip, [record_line])
                     stats.parked += 1
                     _mark_skip(runtime, knowledge, lane.url)
                 elif not verdict.startswith("OK|"):
@@ -837,11 +856,13 @@ def _run_worker(
     slot: int,
     *,
     spec: str = "",
+    base_dest: Path | None = None,
     retry_partial: bool = False,
 ) -> None:
     try:
         worker.download(
-            url, dest=dest, flat=flat, dest_tpl=dest_tpl, ignore_records=ignore,
+            url, dest=dest, base_dest=base_dest, flat=flat, dest_tpl=dest_tpl,
+            ignore_records=ignore,
             lane_log=lane_log, result=result, archive=archive, slot=slot,
             queue_spec=spec, retry_partial=retry_partial,
         )
@@ -955,6 +976,38 @@ def _warn_pages(rows: list[str], out, stamp, settings: Settings) -> None:
                 ))
 
 
+def _clear_skip(runtime: Runtime, knowledge: Knowledge, line: str) -> None:
+    """Remove a completed URL from later.txt and the in-memory parked set."""
+    url = split_line(line)[0]
+    keys = knowledge.keys(url)
+    if not keys:
+        return
+    ident = knowledge.seen_id(url)
+    wanted = set(keys)
+    if ident:
+        wanted.add(ident)
+    if not any(key in runtime.skip_always for key in wanted):
+        return
+    runtime.skip_always.difference_update(keys)
+    if ident:
+        runtime.skip_always.discard(ident)
+    try:
+        lines = records.read_lines(runtime.paths.skip)
+    except OSError:
+        return
+    doomed: list[str] = []
+    for parked in lines:
+        parked_url = split_line(parked)[0]
+        parked_keys = set(knowledge.keys(parked_url))
+        parked_ident = knowledge.seen_id(parked_url)
+        if parked_ident:
+            parked_keys.add(parked_ident)
+        if parked_keys & wanted:
+            doomed.append(parked)
+    if doomed:
+        records.remove_lines(runtime.paths.skip, doomed)
+
+
 def _settle(
     queued: set[str],
     runtime: Runtime,
@@ -973,7 +1026,11 @@ def _settle(
     url = split_line(line)[0]
     keys = knowledge.keys(url)
     queued.difference_update(keys)
-    if not verdict.startswith(("OK|", "PARTIAL|")) or not rows:
+    if verdict.startswith("OK|"):
+        # A retried pending/locked post that finally completed is no longer
+        # parked; drop it from later.txt exactly when the row is recorded.
+        _clear_skip(runtime, knowledge, line)
+    if not verdict.startswith(("OK|", "PARTIAL|", "PENDING|")) or not rows:
         return
     runtime.seen.update(keys)
     ident = knowledge.seen_id(url)
@@ -992,18 +1049,23 @@ def _mark_failed(runtime: Runtime, knowledge: Knowledge, url: str) -> None:
 
 
 def _partial_retry(runtime: Runtime, knowledge: Knowledge, url: str) -> bool:
-    """A post that is both recorded (some files saved) and failed (fail.txt)."""
+    """A post recorded with some files saved whose rest is still owed.
+
+    The remaining files sit in fail.txt (a failed attempt) or later.txt (locked/
+    pending content). Either way the retry must use skip=true so already saved
+    files are not downloaded again.
+    """
     keys = knowledge.keys(url)
     ident = knowledge.seen_id(keys[0]) if keys else ""
 
     def known(bag: set[str]) -> bool:
         return url in bag or any(key in bag for key in keys) or bool(ident and ident in bag)
 
-    return known(runtime.failed) and known(runtime.seen)
+    return (known(runtime.failed) or known(runtime.skip_always)) and known(runtime.seen)
 
 
 def _mark_skip(runtime: Runtime, knowledge: Knowledge, url: str) -> None:
-    """Count a link as skip.txt for the rest of the pass, without a re-read."""
+    """Count a link as later.txt for the rest of the pass, without a re-read."""
     keys = knowledge.keys(url)
     if not keys:
         return
@@ -1089,6 +1151,8 @@ def _catch_up_queue(
     queued_canon: set[str],
     settings,
     seen: set[str] | None = None,
+    queue_sig: list[tuple[int, int] | None] | None = None,
+    skip_always: set[str] | None = None,
 ) -> list[str]:
     """Pick up URLs written to queue.txt while this pass is running.
 
@@ -1111,8 +1175,13 @@ def _catch_up_queue(
         batch: set[str] = set()
         for url in read_queue(paths.staged_queue):
             keys = knowledge.keys(split_line(url)[0])
-            if not keys or any(
-                key in queued_canon or key in seen or key in batch for key in keys
+            if not keys or any(key in queued_canon or key in batch for key in keys):
+                continue
+            # A recorded post normally means already downloaded. The exception
+            # is a parked partial/locked post (recorded + later.txt): retrying it
+            # with skip=true fetches only the files still owed.
+            if any(key in seen for key in keys) and not (
+                skip_always and any(key in skip_always for key in keys)
             ):
                 continue
             batch.update(keys)
@@ -1123,10 +1192,23 @@ def _catch_up_queue(
             paths.staged_queue.unlink()
         except OSError:
             pass
+    if queue_sig is not None:
+        try:
+            stat = paths.queue.stat()
+            sig = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            sig = None
+        if sig == queue_sig[0]:
+            return []
+        queue_sig[0] = sig
     added: list[str] = []
     for url in records.read_lines(paths.queue):
         keys = knowledge.keys(split_line(url)[0])
-        if not keys or any(key in queued_canon or key in seen for key in keys):
+        if not keys or any(key in queued_canon for key in keys):
+            continue
+        if any(key in seen for key in keys) and not (
+            skip_always and any(key in skip_always for key in keys)
+        ):
             continue
         queued_canon.update(keys)
         ordered.append(url)
@@ -1163,13 +1245,13 @@ def _take_next(
     running: dict[str, int] = {}
     for lane in active.values():
         if _lane_cap(lane.url, knowledge):
-            name = quota_host(lane.url)
+            name = knowledge.quota_host(lane.url)
             running[name] = running.get(name, 0) + 1
     now = time.time()
     for pos, index in enumerate(pending):
         line = urls[index]
         url = split_line(line)[0]
-        name = quota_host(url)
+        name = knowledge.quota_host(url)
         cap = _lane_cap(url, knowledge)
         if cap and running.get(name, 0) >= cap:
             continue

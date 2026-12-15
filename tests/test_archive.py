@@ -16,3 +16,21 @@ def test_append_and_read(tmp_path):
     append_row(path, Row("2026-01-01 00:00:00", "example.com/a", ("A.mp4",), (10,)))
     rows = list(read_rows(path))
     assert rows[0].names == ("A.mp4",)
+
+
+def test_a_stored_mega_key_still_matches_its_keyless_seen_key(tmp_path):
+    from dredge.archive import load_sets
+    from dredge.sites import MirrorTable, SiteRule
+    from dredge.urls import Knowledge
+
+    path = tmp_path / "downloads.tsv"
+    append_row(
+        path,
+        Row("2026-01-01 00:00:00", "mega.nz/file/abc#KEY", ("a.mp4",), (10,)),
+    )
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+
+    seen, _ = load_sets(path, knowledge)
+
+    assert "mega.nz/file/abc#KEY" in seen      # the stored row as-is
+    assert "mega.nz/file/abc" in seen           # the duplicate key

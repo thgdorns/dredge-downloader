@@ -57,18 +57,6 @@ def host(url: str) -> str:
     return name.lower().removeprefix("www.")
 
 
-# Sites that share one account, and with it one quota: a "you are out of GP"
-# answer from e-hentai has to park the exhentai links too, and the other way
-# round, because the balance is the same one.
-_SAME_ACCOUNT = {"e-hentai.org": "exhentai.org"}
-
-
-def quota_host(url: str) -> str:
-    """``host()``, with sites that share one account folded into one name."""
-    name = host(url)
-    return _SAME_ACCOUNT.get(name, name)
-
-
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -430,6 +418,42 @@ class Knowledge:
             key_param=rule.key if rule else "",
             mirrors=self.mirrors,
         )
+
+    def archive_url(self, url: str) -> str:
+        """The URL stored in ``downloads.tsv``.
+
+        ``canon`` is the duplicate key and drops fragments, but a link's
+        fragment can be part of the download itself (MEGA's decryption passkey).
+        A rule with ``fragment=keep`` says so, and the stored row then keeps it
+        so the row can still be opened or retried later. The keyless canon is
+        still what :meth:`keys` and ``load_sets`` use for duplicate checks.
+        """
+        value = self.canon(url)
+        if not url or "#" in value:
+            return value
+        rule = self.rule(url)
+        if not rule or rule.extra.get("fragment", "").lower() != "keep":
+            return value
+        candidate = url.strip()
+        if not _SCHEME.match(candidate):
+            candidate = "http://" + candidate
+        try:
+            fragment = urlsplit(candidate).fragment
+        except ValueError:
+            return value
+        if not fragment:
+            return value
+        return f"{value}#{fragment}"
+
+    def quota_host(self, url: str) -> str:
+        """``host()``, with every domain of one site rule folded into one name.
+
+        ``also=`` means "this same site", so its domains share one lane cap and
+        one quota window too: a 429 on e-hentai.org parks the exhentai.org links
+        as well, because the account and the ban are the same.
+        """
+        rule = self.rule(url)
+        return rule.host if rule and rule.host else host(url)
 
     def seen_id(self, url: str) -> str:
         """Auxiliary archive key (``id:<host>:<id>``) or ``""``.

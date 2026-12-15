@@ -297,3 +297,17 @@ def test_archive_rows_add_the_mirror_key(tmp_path):
     assert k.canon(KEM) in seen
     assert k.canon(PAW) in seen
     assert k.canon(PAW) in archived
+
+
+def test_load_sets_returns_one_shared_set(tmp_path):
+    """seen and archived had identical contents; one set halves the memory."""
+    k = knowledge()
+    archive = tmp_path / "downloads.tsv"
+    archive.write_text(
+        "2026-01-01 00:00:00\t" + k.canon(KEM) + "\tA.jpg\t1\r\n",
+        encoding="utf-8",
+    )
+
+    seen, archived = load_sets(archive, k)
+
+    assert seen is archived

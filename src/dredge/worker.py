@@ -7,14 +7,13 @@ or produced nothing. A host never picks an engine; the only skip is
 ``engine=gdl`` in ``sites.txt`` and "gallery-dl knows this creator page".
 
 Verdicts: ``OK|<engine>``, ``OK|expanded`` (a flat listing staged its item URLs
-for the next pass), ``EMPTY|<engine>`` (the post has no files and no text could
-be kept either, so there is nothing to record), ``FAILED``, ``OFFLINE`` (a dead
-post, including one whose files the archive kept only as previews).
+for the next pass), ``FAILED``, ``OFFLINE`` (a dead post, including one with no
+files at all or one whose files the archive kept only as previews).
 """
 
 from __future__ import annotations
 
-import html as html_lib
+import contextlib
 import http.cookiejar
 import json
 import os
@@ -30,13 +29,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from .archive import append_row, format_row
+from . import records, scan
+from .archive import format_row
 from .config import AV_EXT, MEDIA_EXT, OFFLINE_RE, RATE_RE, Paths, Settings
 from .destinations import destination_for, filehost_folder
 from .engines import Engines, dir_signature, probe_down, produced, run
-from .mega import folder_name as mega_folder_name
 from .sites import SiteRule
-from .urls import Knowledge, Playlist, quota_host, resolve_short_url
+from .urls import Knowledge, Playlist, resolve_short_url
 
 _PATH_CHARS = r'[^\r\n"<>|]+'
 # The engines that fetch one file (or one folder) from a file host. What they
@@ -62,14 +61,6 @@ _PREVIEW_LINE = re.compile(r"\('preview only'\)")
 # yt-dlp's own wording when the account may not watch a video ("Private video.
 # Login if you have permissions to watch."). Retrying cannot change it.
 _PRIVATE_LINE = re.compile(r"(?i)\bprivate video\b")
-# iwara says a video is gone in several ways: logged in, its API answers
-# "Iwara says: errors.notFound"; logged out, yt-dlp falls back to its generic
-# "Video may need login to view" hint; and a video stuck in "processing" (a site
-# bug) leaves yt-dlp with "No video formats found". None is a login gate.
-_IWARA_OFFLINE_LINE = re.compile(
-    r"(?i)\[iwara\].*(?:errors\.notfound|video may need login to view|"
-    r"no video formats found|video is processing)"
-)
 # The kemono family's warning for a post it knows but has not imported yet:
 # the status is 'pending' (nothing imported) or 'scraped' (only previews
 # scraped, the full files missing - e.g. they exceed the archive size limit).
@@ -79,6 +70,8 @@ _PENDING_LINE = re.compile(r"(?i)incomplete/missing file import")
 # hard timeout fired: the host stopped answering, which is throttling by another
 # name. The link waits with the host instead of being marked failed.
 _STALL_LINE = re.compile(r"\[dredge\] engine (?:stopped: no output|timed out)")
+# Pause between listing-page requests during expansion; gentle on the site.
+_LISTING_DELAY = 1.0
 # gallery-dl names the URL that got a status: '429 Too Many Requests' for 'URL'.
 # The kemono family answers a missing file with 429 and then 404 for that same
 # URL (upstream #9904), so a 429 that is followed by its 404 is a dead file, not
@@ -102,29 +95,6 @@ _QUOTA_STOP = (
 # ("Falling back to non-original downloads"). The GP balance belongs to the
 # account, so one answer condemns every gallery link, on either domain.
 _GP_STOP = re.compile(r"(?i)not enough GP|falling back to non-original")
-
-# A Drive folder's own name, for the output folder instead of its id. The
-# public folder page carries the name in its <title> ("加长HMV - Google Drive");
-# one request per folder is cheap next to the download. A failed lookup returns
-# "" so the caller falls back to the id, which is where gdown would put it.
-_DRIVE_TITLE = re.compile(r"<title>(.*?)</title>", re.DOTALL | re.IGNORECASE)
-_BAD_FOLDER_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-
-
-def drive_folder_name(folder_id: str, timeout: float = 15.0) -> str:
-    url = f"https://drive.google.com/drive/folders/{folder_id}"
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
-            page = response.read().decode("utf-8", "replace")
-    except Exception:  # noqa: BLE001 - a name is optional, never fatal
-        return ""
-    match = _DRIVE_TITLE.search(page)
-    if not match:
-        return ""
-    name = html_lib.unescape(match.group(1)).strip()
-    name = re.sub(r"\s*-\s*Google Drive$", "", name, flags=re.IGNORECASE)
-    name = _BAD_FOLDER_CHARS.sub("_", name).strip().rstrip(".")
-    return name[:120]
 
 
 def drive_file_gone(url: str, timeout: float = 15.0) -> bool:
@@ -161,12 +131,15 @@ _BAN_NOTICE = re.compile(
 )
 
 
-def site_banned(url: str, timeout: float = 15.0) -> bool:
-    """True when the host answers this URL with its rate-limit notice."""
-    # exhentai.org refuses an anonymous request outright (302 loop, no cookies),
-    # but the ban is per IP and e-hentai.org serves the same notice to anyone, so
-    # either domain is probed through e-hentai.org's front page.
-    probe = "https://e-hentai.org/" if quota_host(url) == "exhentai.org" else url
+def site_banned(url: str, rule: SiteRule | None = None, timeout: float = 15.0) -> bool:
+    """True when the host answers this URL with its rate-limit notice.
+
+    A host whose notice cannot be read from the link itself names the page that
+    serves it with ``banprobe=`` in sites.txt (exhentai.org refuses an anonymous
+    request with a redirect loop, while its twin shows the same per-IP notice to
+    anyone), so the probe is configuration, not a hardcoded host.
+    """
+    probe = (rule.extra.get("banprobe", "") if rule else "") or url
     request = urllib.request.Request(probe, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     })
@@ -192,12 +165,75 @@ def _stall_seconds(rule: SiteRule | None, default: float) -> float:
     return value if value > 0 else default
 
 
-def page_from_fragment(url: str) -> str | None:
-    """The page or page list the URL fragment selects.
+def _has_option(args: list[str] | tuple[str, ...], flag: str) -> bool:
+    """True when an engine argument list already names ``flag``."""
+    return any(item == flag or item.startswith(flag + "=") for item in args)
+
+
+def _offline_pattern(rule: SiteRule | None) -> re.Pattern[str] | None:
+    """A rule's ``offline=`` regex, or ``None`` when it has none or it is broken.
+
+    The wording a site uses for a deleted or unprocessable item is site
+    knowledge, so it lives in ``sites.txt`` instead of a hardcoded host branch.
+    """
+    raw = rule.offline if rule else ""
+    if not raw:
+        return None
+    try:
+        return re.compile(raw, re.IGNORECASE)
+    except re.error:
+        return None
+
+
+def _locked_pattern(rule: SiteRule | None) -> re.Pattern[str] | None:
+    """A rule's ``locked=`` regex: content not available to this account yet.
+
+    The post may have some free/preview files plus paid/plan-locked content.
+    It is parked in ``later.txt`` so a later retry can fetch only the missing
+    files, without treating the post as dead or complete.
+    """
+    raw = rule.locked if rule else ""
+    if not raw:
+        return None
+    try:
+        return re.compile(raw, re.IGNORECASE)
+    except re.error:
+        return None
+
+
+@contextlib.contextmanager
+def _force_ipv4(enabled: bool):
+    """Run the block with AAAA answers filtered out when ``enabled``.
+
+    A host whose IPv6 addresses black-hole (pawchive) otherwise waits out the
+    full timeout on each address before IPv4; ``socket.getaddrinfo`` is the only
+    place to drop them for urllib, and this keeps the swap in one place.
+    """
+    if not enabled:
+        yield
+        return
+    import socket
+
+    original = socket.getaddrinfo
+
+    def force_ipv4(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        v4 = [row for row in rows if row[0] == socket.AF_INET]
+        return v4 or rows
+
+    socket.getaddrinfo = force_ipv4
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = original
+
+
+def page_from_fragment(url: str, rule: SiteRule | None = None) -> str | None:
+    """The page or page list the URL selects, or ``None`` for the whole item.
 
     ``…#ppixiv?page=5`` is what the ppixiv userscript records for pixiv: the
     fifth picture. The fragment is the only part of a URL that nothing else
-    uses, so the same slot carries e-hentai's page too — ``#?page=12,34-36``
+    uses, so the same slot carries a gallery's page too — ``#?page=12,34-36``
     selects those gallery pages, which are the ``-12`` suffix of the image page
     URL. The value goes to gallery-dl's 1-based ``--range`` as-is: it accepts a
     list, so one line per gallery can fetch just the queued pages instead of
@@ -205,14 +241,15 @@ def page_from_fragment(url: str) -> str | None:
     """
     fragment = url.partition("#")[2]
     if not fragment:
-        # An e-hentai image page carries its page in the path (.../s/<hash>/<gid>-106)
-        # and the extractor expands it from there to the end of the gallery, with the
-        # linked page as item 1 - so --range 1 is exactly that picture. Without this
-        # the whole tail came down (106-390 on one link).
-        if quota_host(url) == "exhentai.org" and re.search(
-            r"/s/[0-9a-f]{6,}/\d+-\d+", url, re.IGNORECASE
-        ):
-            return "1"
+        # A rule with itempage=REGEX says a link whose path matches is one item
+        # of a larger gallery (an image page), so only that item is downloaded.
+        pattern = rule.extra.get("itempage", "") if rule else ""
+        if pattern:
+            try:
+                if re.search(pattern, url, re.IGNORECASE):
+                    return "1"
+            except re.error:
+                pass
         return None
     match = re.search(r"[?&]page=([0-9][0-9,-]*)", fragment)
     return match.group(1) if match else None
@@ -432,11 +469,9 @@ class GalleryResult:
     preview: bool = False
     pending: bool = False
     # Nothing was downloaded and nothing is on disk: the post has no files at
-    # all (an announcement, a text-only update). Its text is the whole download.
+    # all (an announcement, a text-only update). There is nothing to record,
+    # so the link is dead for Dredge (OFFLINE).
     text_only: bool = False
-    # The .description written for a text-only post; when set, the post is
-    # recorded in downloads.tsv like any other finished link.
-    text_file: Path | None = None
     # The engine skipped everything it was asked for, so nothing was written and
     # nothing is recorded. Not a failure, and not a download either.
     noop: bool = False
@@ -444,40 +479,15 @@ class GalleryResult:
     # the link is fine, the IP is not welcome right now, so it waits.
     rate_limited: bool = False
     # Some attachments were saved and some failed: the saved ones are recorded,
-    # the post is kept in fail.txt so a retry fetches only what is missing.
+    # the post is parked in later.txt so a retry fetches only what is missing.
     partial: bool = False
+    # Some content is locked for the current account/plan: files already saved
+    # are recorded, but the post is parked in later.txt, not treated as complete.
+    locked: bool = False
 
 
 def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def _post_id(url: str) -> str:
-    """The last path segment of a post URL - what the folder is named after."""
-    path = url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
-    return path.rsplit("/", 1)[-1]
-
-
-def _safe_name(name: str) -> str:
-    """A filename fragment that every filesystem accepts."""
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", name)
-    return re.sub(r"\s+", " ", cleaned).strip()[:120].strip()
-
-
-def _description_text(data: dict, url: str) -> str:
-    """A plain-text ``.description`` from gallery-dl's post metadata."""
-    title = str(data.get("title") or "").strip()
-    content = str(data.get("content") or "")
-    content = re.sub(r"(?i)<br\s*/?>", "\n", content)
-    content = re.sub(r"(?i)</p\s*>", "\n\n", content)
-    content = re.sub(r"<[^>]+>", "", content)
-    content = html_lib.unescape(content)
-    content = re.sub(r"[ \t]+\n", "\n", content)
-    content = re.sub(r"\n{3,}", "\n\n", content).strip()
-    head = "\n".join(
-        part for part in (title, url, str(data.get("published") or "")) if part
-    )
-    return f"{head}\n\n{content}\n" if content else f"{head}\n"
 
 
 def _clock() -> str:
@@ -606,6 +616,7 @@ class Worker:
         self._log_path: Path | None = None
         self._lock = threading.Lock()
         self._url = ""
+        self._dl_url = ""
         # The rule of the URL this worker is running: ``_engine_run`` reads its
         # ``stall=`` so a slow host is not killed by the global watchdog.
         self._site_rule: SiteRule | None = None
@@ -621,12 +632,20 @@ class Worker:
         # records which page each saved file came from (gallery-dl's own num).
         self._page_urls: dict[int, str] = {}
         self._page_manifest: Path | None = None
-        self._drive_names: dict[str, str] = {}
         self._quota_host = ""
         self._gone = False
         self._invalid = False
         self._extractor = ""
         self._dates: dict[str, str] | None = None
+        self._files_manifest: Path | None = None
+        self._dest_root: Path = Path()
+        # The named destination root a queue-line override sits under; sidecar
+        # folders are relative to this, not to the override itself.
+        self._scan_root: Path | None = None
+        self._sidecars_collected = False
+        # Sidecars older than this predate the download and are left alone by
+        # the folder sweep; exact pairs next to a written file are still read.
+        self._started = 0.0
 
     # -- logging ---------------------------------------------------------
     def _engine_run(self, args, **kwargs):
@@ -673,12 +692,27 @@ class Worker:
     def text(self) -> str:
         return "\n".join(self._buffer)
 
+    def _yt_media(self) -> bool:
+        """The yt-dlp verdict: its manifest (or stdout) names a media file.
+
+        A page asset (``.js``/``.css``) or a preview image is not a download, so
+        only audio/video extensions count. The manifest is the engine's own
+        report of what it finished, so no directory scan is needed.
+        """
+        return bool(
+            file_records(
+                self.text, self._dest_root, self._files_manifest,
+                extensions=AV_EXT,
+            )
+        )
+
     # -- entry point -----------------------------------------------------
     def download(
         self,
         url: str,
         *,
         dest: str | Path | None = None,
+        base_dest: str | Path | None = None,
         flat: bool = False,
         dest_tpl: str = "",
         ignore_records: bool = False,
@@ -692,6 +726,13 @@ class Worker:
     ) -> str:
         self._buffer = []
         self._url = url
+        self._dl_url = ""
+        self._files_manifest = None
+        self._dest_root = Path()
+        self._scan_root = None
+        self._sidecars_collected = False
+        # A couple of seconds of slack for filesystem timestamp granularity.
+        self._started = time.time() - 2.0
         self.paths.ensure()
         self._log_path = Path(lane_log) if lane_log else self.paths.lane_log(slot)
         try:
@@ -713,15 +754,29 @@ class Worker:
             dest_tpl = target.tpl
         else:
             dest_root = Path(dest)
+        self._dest_root = dest_root
+        # A queue-line folder is an override the worker writes into directly;
+        # the staged links stay relative to the destination it overrides, so a
+        # video under <dest>\madrush stages its description links as "madrush".
+        scan_root = dest_root
+        if base_dest is not None:
+            base = Path(base_dest)
+            try:
+                dest_root.relative_to(base)
+            except ValueError:
+                pass                 # an absolute override outside the destination
+            else:
+                scan_root = base
+        self._scan_root = scan_root
         folder = filehost_folder(
             resolved, self.knowledge, self.filehosts,
-            mega_name=mega_folder_name(resolved),
         )
         final_dest = dest_root / folder if folder else dest_root
         if folder:
             self._lane(f"[filehost] writing into {folder}\\")
 
         dl = self.knowledge.dl_url(resolved)
+        self._dl_url = dl
         if dl != resolved:
             from .urls import host as url_host
 
@@ -759,7 +814,20 @@ class Worker:
         rule = self.knowledge.rule(resolved)
         dl_rule = self.knowledge.rule(dl) or rule
         self._site_rule = dl_rule
+        offline_re = _offline_pattern(dl_rule)
         site_yt = list((dl_rule or rule).yt) if (dl_rule or rule) else []
+        if dl_rule or rule:
+            # keep=/min= are Dredge's names for what yt-dlp can pre-filter:
+            # a playlist entry limit and a size floor. The post-download check
+            # below still runs, so a format the engine cannot size is caught.
+            active = dl_rule or rule
+            if active.min_size > 0 and not _has_option(site_yt, "--min-filesize"):
+                site_yt += ["--min-filesize", str(active.min_size)]
+            if active.keep > 0 and not _has_option(site_yt, "--playlist-items"):
+                site_yt += ["--playlist-items", f"1-{active.keep}"]
+        # With the automatic scan on, every yt-dlp download writes its post
+        # text, not only the sites whose rule names --write-description.
+        scan_yt = ["--write-description"] if scan.enabled(self.settings) else []
 
         if not dry and probe_down(dl_rule, self.paths):
             self._lane(
@@ -786,6 +854,20 @@ class Worker:
             if verdict:
                 return self._finish(verdict, result)
 
+        if dl_rule and dl_rule.expand and not dry:
+            # A creator page whose items live on paginated HTML pages (Fantia
+            # fanclubs): expand to per-item URLs so every post gets its own row
+            # and a later update only revisits new or parked posts.
+            path = _url_path(dl)
+            try:
+                match = re.search(dl_rule.expand, path) if path else None
+            except re.error:
+                match = None
+            if match:
+                verdict = self._expand_listing(dl, dl_rule, queue_spec, match)
+                if verdict:
+                    return self._finish(verdict, result)
+
         playlist = self.knowledge.playlist(resolved)
         page_ids: list[str] = []
         gdl_handled = False
@@ -797,6 +879,7 @@ class Worker:
             if self._log_path
             else self.paths.lane_files(slot)
         )
+        self._files_manifest = files_manifest
         try:
             files_manifest.unlink()
         except OSError:
@@ -826,6 +909,7 @@ class Worker:
         pin_filehost = bool(pinned) and not pin_yt and not pin_gdl
 
         # --- tier 1: gallery-dl -----------------------------------------
+        gallery_locked = False
         if self.engines.gdl and (not pinned or pin_gdl):
             gallery = self._gallery_tier(
                 resolved, dl, final_dest, flat, folder, dl_rule, playlist,
@@ -834,8 +918,9 @@ class Worker:
             )
             engine = gallery.engine
             gdl_partial = gallery.partial
-            page_ids = gallery.page_ids
             gdl_handled = gallery.handled
+            gallery_locked = gallery.locked
+            page_ids = gallery.page_ids
             if gallery.rate_limited:
                 self._lane(
                     "[gallery-dl] the site answered 429 Too Many Requests - this "
@@ -850,7 +935,7 @@ class Worker:
                         playlist, page_ids,
                     )
                 return self._finish(
-                    f"DEFER|{int(time.time()) + 900}|{quota_host(dl)}", result
+                    f"DEFER|{int(time.time()) + 900}|{self.knowledge.quota_host(dl)}", result
                 )
             if gallery.auth:
                 return self._finish(f"AUTH|{gallery.auth}", result)
@@ -858,17 +943,17 @@ class Worker:
                 # All files were preview-only and the archive called the post
                 # complete: its full files are gone for good, so this is a dead
                 # post, the same outcome as a kemono post whose file URLs 404.
+                self._scan_post_content(dl, dl_rule, self._scan_folder(final_dest))
                 return self._finish("OFFLINE", result)
             if gallery.pending:
+                self._scan_post_content(dl, dl_rule, self._scan_folder(final_dest))
                 return self._finish("PENDING|gallery-dl", result)
             if gallery.text_only:
-                # A description made the text-only post a real artifact: record
-                # it in downloads.tsv like any finished link. Without one the
-                # post has nothing to keep, so it stays parked as EMPTY.
-                return self._finish(
-                    "OK|gallery-dl" if gallery.text_file else "EMPTY|gallery-dl",
-                    result,
-                )
+                # A post with no files (an announcement) has nothing to record,
+                # so it is offline and never retried. No .description is kept;
+                # its text is only read for links when the scan is on.
+                self._scan_post_content(dl, dl_rule, self._scan_folder(final_dest))
+                return self._finish("OFFLINE", result)
             if gallery.noop:
                 return self._finish("OK|gallery-dl", result)
             if self._quota_host:
@@ -878,7 +963,9 @@ class Worker:
 
         # --- tier 1f: file-host engines ---------------------------------
         if not engine and not dry and pin_filehost:
-            engine = self._filehost_engine(dl, final_dest, dl_rule, files_manifest)
+            engine = self._filehost_engine(
+                dl, final_dest, dl_rule, files_manifest, collection=bool(folder)
+            )
             if engine is None and self._quota_host:
                 # Host-wide: the quota is per IP, so one answer condemns them all.
                 return self._finish(f"QUOTA|{self._quota_host}", result)
@@ -930,13 +1017,14 @@ class Worker:
             mark = len(self._buffer)
             rc, _ = self._engine_run(
                 [self.engines.yt, "--ignore-config", "--config-locations",
-                 str(self.paths.ytdlp_conf), *yt_args, *site_yt, *ignore_args,
-                 *refresh_args, *common, *manifest_args, *target_args, *progress_args,
+                 str(self.paths.ytdlp_conf), *yt_args, *site_yt, *scan_yt,
+                 *ignore_args, *refresh_args, *common, *manifest_args, *target_args,
+                 *progress_args,
                  *extractor_args, *sim, dl],
                 cwd=self.paths.root, sink=self._sink,
             )
             if rc == 0 and (
-                produced(final_dest, sig0, self.text, dry)
+                dry or self._yt_media()
                 or _ALREADY_LINE.search(self.text)
             ):
                 engine = "yt-dlp"
@@ -953,16 +1041,16 @@ class Worker:
             and self.engines.yt
         ):
             self._lane(f"[yt-dlp-native] {resolved} (retry without aria2c)")
-            sig1 = dir_signature(final_dest)
             rc, _ = self._engine_run(
                 [self.engines.yt, "--ignore-config", "--config-locations",
                  str(self.paths.ytdlp_conf), "--downloader", "native", *site_yt,
-                 *ignore_args, *refresh_args, *common, *manifest_args, *target_args,
+                 *scan_yt, *ignore_args, *refresh_args, *common, *manifest_args,
+                 *target_args,
                  *progress_args, *extractor_args, dl],
                 cwd=self.paths.root, sink=self._sink,
             )
             if rc == 0 and (
-                produced(final_dest, sig1, self.text, False)
+                self._yt_media()
                 or _ALREADY_LINE.search(self.text)
             ):
                 engine = "yt-dlp-native"
@@ -993,12 +1081,12 @@ class Worker:
             rc, _ = self._engine_run(
                 [self.engines.yt, "--ignore-config", "--config-locations",
                  str(self.paths.ytdlp_generic_conf), *ignore_args, *refresh_args,
-                 *site_yt, *common3, *manifest_args, *target_args, *progress_args,
-                 *extractor_args, *sim, dl],
+                 *site_yt, *scan_yt, *common3, *manifest_args, *target_args,
+                 *progress_args, *extractor_args, *sim, dl],
                 cwd=self.paths.root, sink=self._sink,
             )
             if rc == 0 and (
-                produced(final_dest, sig0, self.text, dry)
+                dry or self._yt_media()
                 or _ALREADY_LINE.search(self.text)
             ):
                 engine = "yt-dlp-generic"
@@ -1023,24 +1111,24 @@ class Worker:
                 rc, _ = self._engine_run(
                     [self.engines.yt, "--ignore-config", "--config-locations",
                      str(self.paths.ytdlp_generic_conf), *ignore_args, *refresh_args,
-                     *site_yt, *common3, *manifest_args, *target_args,
+                     *site_yt, *scan_yt, *common3, *manifest_args, *target_args,
                      *progress_args, *extractor_args, "--ies", f"all,-{broken}",
                      *sim, dl],
                     cwd=self.paths.root, sink=self._sink,
                 )
                 if rc == 0 and (
-                    produced(final_dest, sig0, self.text, dry)
+                    dry or self._yt_media()
                     or _ALREADY_LINE.search(self.text)
                 ):
                     engine = "yt-dlp-generic"
                     self._extractor = self._read_extractor(extractor_file)
 
-        # A yt-dlp tier counts only if a media file is actually on disk: a
-        # manifest can list page assets (.js, .css) or preview images, which
-        # are not downloads. Small videos are fine - size is not a signal.
+        # A yt-dlp tier counts only if its after_move manifest (or stdout) names
+        # a media file: a page asset (.js, .css) or a preview image is not a
+        # download. Small videos are fine - size is not a signal.
         if (
             engine and str(engine).startswith("yt-dlp") and not dry
-            and not file_records(self.text, final_dest, files_manifest, extensions=AV_EXT)
+            and not self._yt_media()
         ):
             engine = None
             self._lane(
@@ -1048,11 +1136,13 @@ class Worker:
                 "(a page asset or an image is not a download)"
             )
 
-        if engine:
+        if gallery_locked:
+            verdict = "PENDING|gallery-dl"
+        elif engine:
             verdict = f"{'PARTIAL' if gdl_partial else 'OK'}|{engine}"
         elif RATE_RE.search(self.text):
             verdict = "FAILED"          # throttled: retry on a later run
-        elif _IWARA_OFFLINE_LINE.search(self.text):
+        elif offline_re and offline_re.search(self.text):
             verdict = "OFFLINE"
         elif _PRIVATE_LINE.search(self.text):
             # yt-dlp says "Private video. Login if you have permissions to
@@ -1061,7 +1151,7 @@ class Worker:
             verdict = "PRIVATE|yt-dlp"
         elif self._invalid:
             # The link itself is unusable (a MEGA folder without its #key), so
-            # there is nothing to retry; the pass parks it in skip.txt.
+            # there is nothing to retry; the pass parks it in later.txt.
             verdict = "INVALID|megadl"
         elif self._gone or OFFLINE_RE.search(self.text):
             verdict = "OFFLINE"
@@ -1069,7 +1159,9 @@ class Worker:
             not dry and not self._redirected
             and re.search(r"Unsupported URL|is not a valid URL", self.text)
         ):
-            target = self._redirect_target(dl)
+            target = self._redirect_target(
+                dl, ipv4=bool(self._site_rule and self._site_rule.ipv4)
+            )
             if target:
                 self._redirected = True
                 verdict = self.download(
@@ -1097,7 +1189,7 @@ class Worker:
                     playlist, page_ids,
                 )
             return self._finish(
-                f"DEFER|{int(time.time()) + minutes * 60}|{quota_host(dl)}", result
+                f"DEFER|{int(time.time()) + minutes * 60}|{self.knowledge.quota_host(dl)}", result
             )
         else:
             verdict = "FAILED"
@@ -1112,6 +1204,10 @@ class Worker:
 
     # -- helpers ---------------------------------------------------------
     def _finish(self, verdict: str, result: str | Path | None) -> str:
+        # Before the verdict line: the lane model treats "verdict:" in the last
+        # line as "finished", so a [scan] line after it would make a finished
+        # lane look active.
+        self._collect_sidecars()
         self._lane(f"verdict: {verdict}")
         for temp in self._temps:
             try:
@@ -1126,6 +1222,181 @@ class Worker:
                 pass
         return verdict
 
+    def _manifest_files(self) -> list[Path]:
+        """Files this download's engine reported writing, under the destination."""
+        if self._files_manifest is None:
+            return []
+        try:
+            text = Path(self._files_manifest).read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            return []
+        files: list[Path] = []
+        for line in text.splitlines():
+            name = line.strip()
+            if not name:
+                continue
+            path = Path(name)
+            try:
+                path.relative_to(self._dest_root)
+            except ValueError:
+                continue
+            files.append(path)
+        return files
+
+    def _scan_folder(self, path: Path) -> str:
+        """``path`` relative to the scan root, ``""`` at the root itself."""
+        root = self._scan_root or self._dest_root
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            return ""
+        text = str(relative)
+        return "" if text in ("", ".") else text
+
+    def _scan_folders(self, files: list[Path]) -> list[Path]:
+        """The folders this download touched, plus their ancestors to the root."""
+        root = self._scan_root or self._dest_root
+        folders: set[Path] = {root}
+        for path in files:
+            folder = path.parent
+            while True:
+                folders.add(folder)
+                if folder == root:
+                    break
+                try:
+                    folder.relative_to(root)
+                except ValueError:
+                    break
+                parent = folder.parent
+                if parent == folder:
+                    break
+                folder = parent
+        return list(folders)
+
+    def _collect_sidecars(self) -> None:
+        """Scan the sidecars this download wrote; recycle all but the kept ones.
+
+        The manifest names the media the engine wrote; the sidecars sit next to
+        it. A sidecar written during the download is also picked up from the
+        folders it touched, which catches a playlist-level ``.description``
+        that has no media of its own. A sidecar fault is reported in the lane
+        but never changes the verdict: the files are still downloaded.
+        """
+        if self._sidecars_collected:
+            return
+        self._sidecars_collected = True
+        if self.settings.dry_run or not scan.enabled(self.settings):
+            return
+
+        files = self._manifest_files()
+        if not files:
+            # A deferred, offline or listing-only run wrote nothing of its
+            # own; sweeping the destination would only steal another lane's
+            # sidecars.
+            return
+        downloaded = set(files)
+        # One directory listing per folder, not five stat calls per file: a
+        # creator page can write thousands of files.
+        exact: dict[Path, set[str]] = {}
+        for path in files:
+            exact.setdefault(path.parent, set()).update(
+                sidecar.name for sidecar in scan.sidecar_candidates([path])
+            )
+        candidates: dict[Path, bool] = {}
+        for folder in self._scan_folders(files):
+            try:
+                # Lower-cased because Windows treats "Photo.JPG" and
+                # "photo.jpg" as the same name; the manifest may use either.
+                entries = {entry.name.lower(): entry for entry in folder.iterdir()}
+            except OSError:
+                continue
+            present = set(entries)
+            for name in exact.get(folder, ()):
+                entry = entries.get(name.lower())
+                if entry is not None and entry.is_file() and entry not in downloaded:
+                    candidates.setdefault(entry, False)
+            for entry in entries.values():
+                # A file the engine downloaded is the download, even when its
+                # name looks like a sidecar (.description, data.json).
+                if entry in downloaded or not scan.is_sidecar(entry, present):
+                    continue
+                try:
+                    if entry.stat().st_mtime < self._started:
+                        continue
+                except OSError:
+                    continue
+                if entry.is_file():
+                    candidates.setdefault(entry, False)
+        sidecars = [
+            (path, keep) for path, keep in candidates.items() if path.is_file()
+        ]
+        if not sidecars:
+            return
+        try:
+            result = scan.consume(
+                self.paths, sidecars,
+                dest_root=self._scan_root or self._dest_root,
+                referrer=self._url,
+                exclude=(self._dl_url,),
+            )
+        except Exception as exc:  # noqa: BLE001 - a scan fault must not fail the download
+            self._lane(f"[scan] could not scan the sidecars: {exc}")
+            return
+        message = (
+            f"[scan] {result.links} link(s) from {result.scanned} sidecar(s) "
+            "-> clipboard.txt"
+        )
+        if result.kept:
+            message += f"; kept {result.kept}"
+        if result.failed:
+            message += f"; {result.failed} could not be read or removed"
+        self._lane(message)
+
+    def _scan_post_content(
+        self, url: str, rule: SiteRule | None, folder: str = "",
+    ) -> None:
+        """Stage links from a post body the engine did not write as a sidecar.
+
+        A post with no downloaded files leaves no sidecar beside a file, so
+        ``--write-metadata`` has nothing to attach to. gallery-dl can print the
+        post metadata as JSON without saving a .description or info.json; the
+        content in that dump goes to clipboard.txt exactly like a sidecar.
+        ``folder`` is the post's folder relative to the scan root.
+        """
+        if (
+            self.settings.dry_run or not scan.enabled(self.settings)
+            or not self.engines.gdl
+        ):
+            return
+        args = self._gdl_base_args(rule)
+        if rule and rule.gdl:
+            for option in rule.gdl:
+                args += ["-o", option]
+        args += ["--simulate", "--dump-json", url]
+        try:
+            rc, out = self._engine_run([self.engines.gdl, *args], cwd=self.paths.root)
+        except Exception as exc:  # noqa: BLE001 - a scan fault must not change the verdict
+            self._lane(f"[scan] could not read the post text: {exc}")
+            return
+        bodies = scan.json_dump_bodies(out)
+        if rc != 0 or not bodies:
+            self._lane("[scan] the engine gave no post text to scan")
+            return
+        try:
+            result = scan.consume_bodies(
+                self.paths, bodies, folder=folder, referrer=self._url,
+                exclude=(self._dl_url,),
+            )
+        except Exception as exc:  # noqa: BLE001 - a scan fault must not change the verdict
+            self._lane(f"[scan] could not scan the post text: {exc}")
+            return
+        self._lane(
+            f"[scan] {result.links} link(s) from the post text "
+            "-> clipboard.txt"
+        )
+
     def _gp_peak_wait(self, url: str) -> float:
         """Epoch a gallery's original stops costing GP, or ``0`` to run now."""
         if self.settings.dry_run:
@@ -1134,7 +1405,8 @@ class Worker:
             return 0.0
         if not _high_quality(self.settings.exhentai_quality):
             return 0.0             # the resized copy never costs GP
-        if quota_host(url) != "exhentai.org":
+        rule = self.knowledge.rule(url)
+        if not rule or rule.extra.get("gp", "").lower() != "peak":
             return 0.0             # no other host charges by the clock
         if gallery_key(url) is None:
             return 0.0             # an image page names no gallery to look up
@@ -1163,8 +1435,13 @@ class Worker:
         return posted
 
     def _listing_links(self, dl: str, selection: str) -> list[str]:
-        """Image-page links for an e-hentai page list, or ``[]`` to use the range."""
-        if quota_host(dl) != "exhentai.org":
+        """Image-page links for a page list, or ``[]`` to use the range.
+
+        Only a rule with ``itempage=`` (a gallery site) has this shape; other
+        hosts use gallery-dl's own range.
+        """
+        rule = self.knowledge.rule(dl)
+        if not rule or not rule.extra.get("itempage"):
             return []
         pages = expand_pages(selection)
         if pages is None:
@@ -1190,12 +1467,17 @@ class Worker:
     def _pixiv_ugoira_quality(self) -> list[str]:
         """The quality choice for pixiv ugoira, from ``dredge.conf``.
 
-        ``high`` → keep original quality (``-o ugoira=copy`` or similar).
-        ``low``  → re‑encode to a smaller webm/mp4.
+        ``--ugoira`` is gallery-dl's own switch: a config-level postprocessor
+        list is overridden by ``--Print-to-file``, so the converter has to be
+        activated on the command line. ``vp9-lossless`` keeps the original
+        frames bit-exact in a webm; ``vp9`` re-encodes them smaller.
         """
+        args = ["-o", "extractor.pixiv.postprocessors=null"]
+        # The deployed config may still carry the old entry for the engine that
+        # is running; disabling it keeps the converter from running twice.
         if _high_quality(self.settings.ugoira_quality):
-            return ["-o", "ugoira=copy"]
-        return ["-o", "ugoira=webm"]
+            return [*args, "--ugoira", "vp9-lossless"]
+        return [*args, "--ugoira", "vp9"]
 
     def _generic_sites(self) -> tuple[str, ...]:
         from .destinations import load_domains
@@ -1231,7 +1513,7 @@ class Worker:
             # The attachments saved last time are on disk under their names:
             # skip exactly those and fetch only what failed.
             args = ["-o", "skip=true", *args]
-        page = page_from_fragment(url)
+        page = page_from_fragment(url, dl_rule)
         if page is None and dl_rule and dl_rule.page.isdigit():
             # The rule decides what a link without a page means (pixiv: page 1,
             # the first picture, instead of the whole post).
@@ -1262,6 +1544,11 @@ class Worker:
             else:
                 self._lane(f"[gallery-dl] page {page} only")
                 args = ["--range", page, *args]
+        if page is None and not playlist and dl_rule and dl_rule.keep > 0:
+            # keep= is "of the files one URL produced, keep the first N": the
+            # same 1-based file range gallery-dl already uses for pages. The
+            # post-download check still trims anything the range let through.
+            args = ["--range", f"1-{dl_rule.keep}", *args]
         if playlist and archive:
             result.pages_manifest = Path(str(archive) + ".pages")
             try:
@@ -1278,7 +1565,7 @@ class Worker:
             # gallery-dl.conf sets gp = "stop", so the run ends here instead of
             # saving the 1280px copies. The pass parks the whole host: a retry
             # cannot conjure GP, and every other gallery link would say the same.
-            self._quota_host = quota_host(dl)
+            self._quota_host = self.knowledge.quota_host(dl)
             self._lane(
                 "[gallery-dl] the account is out of GP for originals - every "
                 "gallery link waits for the balance to refill"
@@ -1318,13 +1605,13 @@ class Worker:
             playlist and n_file_err and not page_err and n_404 >= n_file_err and not throttled
         )
         gdl_err = (file_err or page_err) and not unsupported and not dead_only
-        if page_err and not self._quota_host and site_banned(dl):
+        if page_err and not self._quota_host and site_banned(dl, self._site_rule):
             # gallery-dl only says "Failed to extract gallery token" when the
             # site answers its rate-limit notice instead of the page, so one probe
             # tells a ban from a dead gallery. While the ban lasts every link on
             # the host gets the same notice: parking the host is what stops the
             # rest of the queue from failing one by one.
-            self._quota_host = quota_host(dl)
+            self._quota_host = self.knowledge.quota_host(dl)
             self._lane(
                 "[gallery-dl] the site is rate-limiting this IP - every gallery "
                 "link waits for the ban to lift"
@@ -1334,18 +1621,11 @@ class Worker:
         media = file_records(out, final_dest, files_manifest)
         made = produced(final_dest, sig, out, dry)
         skipped = bool(_SKIP_LINE.search(out))
-        # A metadata file is not a download: with the description rule on,
-        # --write-info-json would otherwise turn an empty post into a success.
-        metadata_only = bool(
-            made and dl_rule and dl_rule.description and not playlist and not dry
-        )
         # Only what this run actually wrote counts as a download. A file the
         # engine skipped - because of its archive or because the name is already
         # taken - is not one: "already downloaded" is decided by downloads.tsv,
         # never by what happens to sit on a disk.
-        content = bool(
-            result.page_ids or media or (made and not skipped and not metadata_only)
-        )
+        content = bool(result.page_ids or media or (made and not skipped))
         partial = bool(media) and gdl_err and not playlist and not dry
         # A non-zero exit is not proof that nothing was written: the pixiv ugoira
         # postprocessor converts the fetched zip to a .webm after the download
@@ -1355,12 +1635,28 @@ class Worker:
         if ((exit_ok or media) and not gdl_err and content) or partial:
             result.engine = "gallery-dl"
             result.partial = partial
-            if dl_rule and dl_rule.description and not playlist:
-                self._write_description(final_dest, dl)
         if not result.engine and playlist and not unsupported:
             result.handled = True
         if dl_rule and dl_rule.engine == "gdl":
             result.handled = True
+
+        locked_re = _locked_pattern(dl_rule)
+        if locked_re and locked_re.search(out):
+            # Some content is locked for this account (paid plan or similar).
+            # Keep whatever visible files were written, but park the post in
+            # later.txt: it is not finished and can be retried when conditions
+            # change (subscription, plan, cookies).
+            result.locked = True
+            result.engine = "gallery-dl"
+            result.handled = True
+            result.pending = False
+            result.preview = False
+            result.text_only = False
+            self._lane(
+                "[gallery-dl] some content is locked for this account - "
+                "parking the post in later.txt until it is available"
+            )
+            return result
 
         if _PENDING_LINE.search(out) and not media and not playlist:
             # "Incomplete/Missing file import ('pending')" or "('scraped')":
@@ -1372,8 +1668,6 @@ class Worker:
                 "[gallery-dl] the archive has not imported every file yet - "
                 "parking the link"
             )
-            if self._save_parked_text():
-                self._save_description(final_dest, dl, args)
             result.pending = True
             result.handled = True
         elif (
@@ -1389,8 +1683,6 @@ class Worker:
                 "[gallery-dl] the archive kept only previews and calls the post "
                 "complete - its full files are gone, marking it offline"
             )
-            if self._save_parked_text():
-                self._save_description(final_dest, dl, args)
             result.preview = True
             result.handled = True
         elif (
@@ -1400,36 +1692,13 @@ class Worker:
             and not _PREVIEW_LINE.search(out)
         ):
             # The post has no files at all (an announcement, a text-only
-            # update): gallery-dl writes nothing and exits 0. The text is the
-            # whole download, so write the description and park the link
-            # instead of calling it a success with an empty file list.
+            # update): gallery-dl writes nothing and exits 0. With no text
+            # sidecar there is nothing to record, so the link is offline.
             self._lane(
-                "[gallery-dl] this post has no files - keeping its text and "
-                "recording it"
+                "[gallery-dl] this post has no files - marking it offline"
             )
-            text_file = None
-            if dl_rule and dl_rule.description and not self.settings.dry_run:
-                text_file = self._write_description(final_dest, dl)
             result.text_only = True
-            result.text_file = text_file
             result.handled = True
-            if text_file and archive:
-                try:
-                    record = FileRecord(
-                        name=text_file.name,
-                        path=text_file,
-                        size=text_file.stat().st_size,
-                    )
-                except OSError:
-                    record = None
-                if record:
-                    try:
-                        append_row(
-                            archive,
-                            _row(self.knowledge.canon(url), [record], final_dest),
-                        )
-                    except OSError:
-                        pass
         elif exit_ok and not gdl_err and not media and skipped and not result.engine:
             # gallery-dl skipped what it found on disk (its archive is off, so
             # this is a name that already exists). Nothing was fetched, so
@@ -1438,62 +1707,6 @@ class Worker:
             result.noop = True
             result.handled = True
         return result
-
-    def _save_parked_text(self) -> bool:
-        """Whether a parked post (preview-only or pending) keeps its text."""
-        return self.settings.preview_description.strip().lower() not in (
-            "off", "no", "false", "0", "",
-        )
-
-    def _save_description(self, dest: Path, url: str, args: list[str]) -> None:
-        """Fetch the post metadata for a parked post, then save its text.
-
-        ``--write-info-json`` writes the post metadata even when every file is
-        skipped, into the same folder the files would have gone to; the
-        ``.description`` beside it is the same plain-text sidecar yt-dlp writes
-        for a video, so a preview-only post still leaves a record of what it is.
-        """
-        if self.settings.dry_run:
-            return
-        self._engine_run(
-            [self.engines.gdl, "--write-info-json", *args],
-            cwd=self.paths.root, sink=self._sink,
-        )
-        # No exit-code check: a pending import fails the same 404s again but
-        # still writes info.json, which is the only thing wanted here.
-        self._write_description(dest, url)
-
-    def _write_description(self, dest: Path, url: str) -> Path | None:
-        """Turn the info.json gallery-dl wrote into <id>_<title>.description."""
-        info = self._find_info(dest, _post_id(url))
-        if info is None:
-            self._lane("[gallery-dl] no info.json was written - no post text to keep")
-            return None
-        try:
-            data = json.loads(info.read_text(encoding="utf-8", errors="replace"))
-            stem = _safe_name(f"{data.get('id') or info.parent.name}_{data.get('title') or ''}")
-            target = info.parent / f"{stem or 'post'}.description"
-            target.write_text(_description_text(data, url), encoding="utf-8")
-        except (OSError, ValueError):
-            return None
-        try:
-            # The description is the record; info.json was only its source.
-            info.unlink()
-        except OSError:
-            pass
-        return target
-
-    @staticmethod
-    def _find_info(dest: Path, post_id: str) -> Path | None:
-        """The info.json gallery-dl wrote for this post, if it is findable."""
-        if not post_id:
-            return None
-        for pattern in (f"{post_id}/info.json", f"*/{post_id}/info.json",
-                        f"*/*/{post_id}/info.json"):
-            for path in dest.glob(pattern):
-                if path.is_file():
-                    return path
-        return None
 
     def _ytdlp_author(self, url: str) -> str:
         """The uploader's display name from yt-dlp (gallery-dl often has the handle)."""
@@ -1511,18 +1724,8 @@ class Worker:
                 return name
         return ""
 
-    def _gdl_args(
-        self,
-        dl: str,
-        dest: Path,
-        flat: bool,
-        rule: SiteRule | None,
-        playlist: Playlist | None,
-        files_manifest: Path,
-        sim: list[str],
-        ignore: bool,
-        target_file: Path | None = None,
-    ) -> list[str]:
+    def _gdl_base_args(self, rule: SiteRule | None) -> list[str]:
+        """Config and archive flags every gallery-dl call shares."""
         args = ["--config-ignore", "-c", str(self.paths.gallery_conf)]
         if rule and rule.ipv4:
             # gallery-dl tries every AAAA address before IPv4, each with the
@@ -1536,19 +1739,38 @@ class Worker:
         # engine's own archive must not decide anything: it would skip a page the
         # record does not know (or fetch one the record already has).
         args += ["-o", "archive=null"]
-        if quota_host(dl) == "exhentai.org":
+        return args
+
+    def _gdl_args(
+        self,
+        dl: str,
+        dest: Path,
+        flat: bool,
+        rule: SiteRule | None,
+        playlist: Playlist | None,
+        files_manifest: Path,
+        sim: list[str],
+        ignore: bool,
+        target_file: Path | None = None,
+    ) -> list[str]:
+        args = self._gdl_base_args(rule)
+        if rule and rule.min_size > 0:
+            # min= is Dredge's name for gallery-dl's own size floor; the
+            # post-download check still runs for files it cannot size.
+            args += ["--filesize-min", str(rule.min_size)]
+        quality = (rule.extra.get("quality", "") if rule else "").lower()
+        if quality == "exhentai":
             args += self._exhentai_quality()
-        if quota_host(dl).startswith("pixiv"):
+        elif quality == "ugoira":
             args += self._pixiv_ugoira_quality()
         args += ["-D" if flat else "-d", str(dest)]
         if rule and rule.gdl:
             for option in rule.gdl:
                 args += ["-o", option]
-        if rule and rule.description and not playlist:
-            # One info.json for the whole post, which _write_description turns
-            # into <id>_<title>.description and deletes. Only for post URLs: a
-            # creator page would leave one info.json per post behind.
-            args.append("--write-info-json")
+        if scan.enabled(self.settings):
+            # The automatic scan needs metadata beside every downloaded file,
+            # not only the sites whose rule opts into descriptions.
+            args.append("--write-metadata")
         if rule and rule.author == "yt-dlp":
             author = self._ytdlp_author(dl)
             if author:
@@ -1656,8 +1878,148 @@ class Worker:
 
     _CREATOR = re.compile(r"(?i)^/([^/]+)/user/([^/?#]+)/?$")
 
+    def _expand_listing(
+        self, dl: str, rule: SiteRule, spec: str, match: re.Match,
+    ) -> str | None:
+        """List paginated HTML item pages into per-item URLs.
+
+        Config keys on the site rule:
+          expand=REGEX    path regex; group 1 is the page id
+          pageurl=URL     template with {host}, {id}, {page}
+          itemlink=REGEX  regex over the page; group 1 is the item id
+          posturl=URL     template for an item URL ({host}, {id})
+        Pagination stops at the first page with no links (the same rule
+        gallery-dl uses for these extractors). Only complete posts already
+        in downloads.tsv are skipped; new posts and posts parked in later.txt
+        are staged. A fully locked (unrecorded) parked post has its skip line
+        removed when staged so the planner runs it; a recorded partial post
+        keeps its skip line as the incomplete marker so the retry uses
+        ``skip=true`` and only fetches the missing files.
+        """
+        if not (rule.pageurl and rule.itemlink and rule.posturl):
+            self._lane(
+                "[expand] listing rule lacks pageurl=/itemlink=/posturl= - "
+                "crawling the page instead"
+            )
+            return None
+        host = urllib.parse.urlsplit(dl).netloc.lower()
+        ident = urllib.parse.unquote(match.group(1)) if match.groups() else ""
+        if not ident:
+            return None
+        try:
+            link_re = re.compile(rule.itemlink, re.IGNORECASE)
+        except re.error:
+            self._lane("[expand] invalid itemlink= regex - crawling the page instead")
+            return None
+        cookies = self.paths.cookies
+        jar = http.cookiejar.MozillaCookieJar(
+            str(cookies) if cookies and cookies.exists() else None
+        )
+        if cookies and cookies.exists():
+            try:
+                jar.load(ignore_discard=True, ignore_expires=True)
+            except (OSError, http.cookiejar.LoadError):
+                pass
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        item_ids: list[str] = []
+        seen_ids: set[str] = set()
+        page = 1
+        while page <= 10000:
+            if page > 1:
+                time.sleep(_LISTING_DELAY)
+            url = (
+                rule.pageurl.replace("{host}", host)
+                .replace("{id}", urllib.parse.quote(ident, safe=""))
+                .replace("{page}", str(page))
+            )
+            request = urllib.request.Request(url, headers=headers)
+            try:
+                with opener.open(request, timeout=30) as response:
+                    html = response.read().decode("utf-8", "replace")
+            except Exception as exc:  # noqa: BLE001 - a failed listing is retryable
+                self._lane(
+                    f"[expand] listing page {page} failed ({exc}) - "
+                    "leaving the link for a later retry"
+                )
+                return "FAILED"
+            csrf = re.search(r'name="csrf-token" content="([^"]+)"', html)
+            if csrf:
+                headers["X-CSRF-Token"] = csrf.group(1)
+            found = list(link_re.finditer(html))
+            if not found:
+                break
+            fresh = 0
+            for item in found:
+                value = item.group(1) if item.groups() else item.group(0)
+                value = urllib.parse.unquote(str(value)).strip()
+                if value and value not in seen_ids:
+                    seen_ids.add(value)
+                    item_ids.append(value)
+                    fresh += 1
+            if not fresh or "{page}" not in rule.pageurl:
+                break
+            page += 1
+        self._lane(f"[expand] {len(item_ids)} post(s) listed from {host}/{ident}")
+        items: list[str] = []
+        unmark: set[str] = set()
+        for item_id in item_ids:
+            item = (
+                rule.posturl.replace("{host}", host)
+                .replace("{service}", "")
+                .replace("{user}", "")
+                .replace("{id}", urllib.parse.quote(item_id, safe=""))
+            )
+            keys = records.line_keys(item, self.knowledge)
+            recorded = any(key in self.seen for key in keys)
+            parked = any(key in self.skip_always for key in keys)
+            if recorded and not parked:
+                continue        # complete post already recorded
+            if parked and not recorded:
+                # fully locked/unrecorded pending post: remove its skip line
+                # before queueing, or the planner would treat it as parked and
+                # drop it; it is re-added to later.txt if the retry stays locked
+                unmark.update(keys)
+            items.append(item)
+        if not items:
+            self._lane(f"[expand] {len(item_ids)} post(s) listed - nothing new")
+            return "OK|expanded"
+        staged = self.paths.staged_queue
+        payload = "".join(
+            (f"{item}\t{spec}" if spec else item) + "\r\n" for item in items
+        )
+        for _ in range(5):
+            try:
+                with staged.open("a", encoding="utf-8", newline="") as fh:
+                    fh.write(payload)
+                break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            self._lane("[expand] could not write queue-requeue.txt - crawling the page instead")
+            return None
+        if unmark:
+            skip_lines = records.read_lines(self.paths.skip)
+            doomed = [
+                line for line in skip_lines
+                if records.line_keys(line.partition("\t")[0].strip(), self.knowledge)
+                & unmark
+            ]
+            if doomed:
+                records.remove_lines(self.paths.skip, doomed)
+            self.skip_always.difference_update(unmark)
+        self._lane(
+            f"[expand] {len(items)} post URL(s) of {len(item_ids)} staged "
+            "for the next pass"
+        )
+        return "OK|expanded"
+
     def _expand_kemono(self, dl: str, spec: str = "") -> str | None:
-        """List a kemono-family creator through the API instead of crawling it.
+        """List a creator page through its rule's ``api=`` instead of crawling it.
 
         The creator page is one gallery-dl playlist run with ``archive=null``, so
         every file already on disk is fetched again as a ``.1``/``.2`` copy and
@@ -1669,9 +2031,16 @@ class Worker:
         if not match:
             return None
         service, user = match.groups()
+        rule = self._site_rule
+        template = rule.extra.get("api", "") if rule else ""
+        if not template:
+            self._lane("[expand] the rule has no api= - crawling the page instead")
+            return None
         base = f"{parts.scheme}://{parts.netloc}"
         self._lane(f"[expand] listing {base}/{service}/user/{user} through the API")
-        posts = self._api_posts(base, service, user)
+        posts = self._api_posts(
+            base, service, user, template, ipv4=bool(rule and rule.ipv4)
+        )
         if posts is None:
             self._lane("[expand] the API did not answer - crawling the page instead")
             return None
@@ -1710,12 +2079,19 @@ class Worker:
         self._lane("[expand] could not write queue-requeue.txt - crawling the page instead")
         return None
 
-    def _api_posts(self, base: str, service: str, user: str) -> list[dict] | None:
+    def _api_posts(
+        self, base: str, service: str, user: str, template: str, *, ipv4: bool = False,
+    ) -> list[dict] | None:
         """Every post of a creator, 50 per API page; ``None`` on a failed call."""
         posts: list[dict] = []
         offset = 0
         while True:
-            page = self._get_json(f"{base}/api/v1/{service}/user/{user}?o={offset}")
+            path = (
+                template.replace("{service}", service)
+                .replace("{user}", user)
+                .replace("{offset}", str(offset))
+            )
+            page = self._get_json(f"{base}{path}", ipv4=ipv4)
             if page is None:
                 return None
             if not page:
@@ -1726,58 +2102,38 @@ class Worker:
                 break
         return posts
 
-    def _redirect_target(self, url: str) -> str | None:
+    def _redirect_target(self, url: str, *, ipv4: bool = False) -> str | None:
         """The URL a redirect lands on, or ``None`` when it does not move.
 
         Used when the engines answer "Unsupported URL": the sites keep short
         shapes that redirect to the canonical page (pawchive's
         ``/patreon/post/<id>`` does), and gallery-dl matches the URL it was given
-        rather than the redirect.
+        rather than the redirect. ``ipv4`` follows the site rule: an AAAA answer
+        that black-holes would only cost the full timeout.
         """
-        import socket
-
-        original = socket.getaddrinfo
-
-        def ipv4(*args, **kwargs):
-            rows = original(*args, **kwargs)
-            v4 = [row for row in rows if row[0] == socket.AF_INET]
-            return v4 or rows
-
-        socket.getaddrinfo = ipv4
-        try:
-            request = urllib.request.Request(url, headers={"User-Agent": "dredge"})
-            with urllib.request.urlopen(request, timeout=20) as response:
-                final = response.geturl()
-        except (OSError, ValueError):
-            return None
-        finally:
-            socket.getaddrinfo = original
+        with _force_ipv4(ipv4):
+            try:
+                request = urllib.request.Request(url, headers={"User-Agent": "dredge"})
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    final = response.geturl()
+            except (OSError, ValueError):
+                return None
         return final if final and final != url else None
 
-    def _get_json(self, url: str) -> list | None:
-        """GET a JSON list over IPv4: pawchive's AAAA records black-hole."""
+    def _get_json(self, url: str, *, ipv4: bool = False) -> list | None:
+        """GET a JSON list; ``ipv4`` skips AAAA answers that black-hole."""
         import json
-        import socket
 
-        original = socket.getaddrinfo
-
-        def ipv4(*args, **kwargs):
-            rows = original(*args, **kwargs)
-            v4 = [row for row in rows if row[0] == socket.AF_INET]
-            return v4 or rows
-
-        socket.getaddrinfo = ipv4
-        try:
-            request = urllib.request.Request(
-                url, headers={"User-Agent": "dredge", "Accept": "application/json"}
-            )
-            with urllib.request.urlopen(request, timeout=30) as response:
-                data = json.loads(response.read().decode("utf-8", "replace"))
-            return data if isinstance(data, list) else None
-        except (OSError, ValueError):
-            return None
-        finally:
-            socket.getaddrinfo = original
+        with _force_ipv4(ipv4):
+            try:
+                request = urllib.request.Request(
+                    url, headers={"User-Agent": "dredge", "Accept": "application/json"}
+                )
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    data = json.loads(response.read().decode("utf-8", "replace"))
+                return data if isinstance(data, list) else None
+            except (OSError, ValueError):
+                return None
 
     def _filehost_engine(
         self,
@@ -1785,6 +2141,8 @@ class Worker:
         dest: Path,
         rule: SiteRule,
         files_manifest: Path,
+        *,
+        collection: bool = False,
     ) -> str | None:
         name = rule.engine
         exe = self.engines.for_rule(name)
@@ -1798,11 +2156,28 @@ class Worker:
         #
         # What appeared is read from the folder this engine writes into, never
         # from the destination root: the other lanes are filling that root at
-        # the same moment, and their files are not this link's download. A Drive
-        # folder link gets a folder of its own, so everything inside it is.
+        # the same moment, and their files are not this link's download. A
+        # collection link gets a folder of its own, so everything inside it is.
+        #
+        # gdown names that folder itself when -O ends with a separator (the name
+        # lives inside Drive, not in the link): the first "To:" line names the
+        # folder before the first byte is written, so the snapshot taken there
+        # still only holds what an earlier run left for resume.
         folder_link = "/folders/" in dl or "folderview" in dl
-        watch = Path(self._gdown_output(dl, dest)) if name == "gdown" else dest
-        before = _file_snapshot(watch)
+        watch = dest
+        before: set[str] | None = None
+        if not (name == "gdown" and folder_link):
+            before = _file_snapshot(watch)
+
+        def sink(line: str) -> None:
+            nonlocal watch, before
+            if before is None and line.startswith("To: "):
+                top = _gdown_watch(line[4:], dest)
+                if top is not None:
+                    watch = top
+                    before = _file_snapshot(watch)
+            self._sink(line)
+
         if name == "megadl":
             args = [exe, "dl", "--path", str(dest), "--no-ask-password",
                     "--ignore-config-file", dl]
@@ -1813,11 +2188,45 @@ class Worker:
             args = self._gdown_args(exe, dl, dest, cookies=False)
         else:
             args = [exe, "-o", str(dest), "-m", "4", "-t", "2", dl]
-        rc, out = self._engine_run(args, cwd=self.paths.root, sink=self._sink, stop_on=_QUOTA_STOP)
-        moved = sorted(_file_snapshot(watch) - before)
-        if name == "gdown" and not folder_link:
-            # A file link lands straight in the destination root, next to the
-            # creator folders: only a file written there itself is this link's.
+
+        access_watch = None
+        if name == "gdown":
+            # gdown keeps walking a folder after a file is refused and can spend
+            # minutes printing one "Cannot retrieve the public link" block per
+            # file. The Drive rule in sites.txt opts into stopping after a run
+            # of refusals; the cookie retry below then starts promptly.
+            try:
+                refusal_limit = int(rule.extra.get("refusals", "0"))
+            except (TypeError, ValueError):
+                refusal_limit = 0
+            if refusal_limit > 0:
+                refused = [0]
+
+                def access_watch(line: str) -> bool:
+                    if (
+                        "Failed to download " in line
+                        and "Failed to retrieve file url" in line
+                    ):
+                        refused[0] += 1
+                        return refused[0] >= refusal_limit
+                    if "100%|" in line:
+                        refused[0] = 0
+                    return False
+
+        engine_kwargs = {
+            "cwd": self.paths.root,
+            "sink": sink,
+            "stop_on": _QUOTA_STOP,
+        }
+        if access_watch is not None:
+            engine_kwargs["watch"] = access_watch
+        rc, out = self._engine_run(args, **engine_kwargs)
+        moved = sorted(_file_snapshot(watch) - before) if before is not None else []
+        if not collection and not folder_link:
+            # A single-file link lands straight in the destination root, next to
+            # the creator folders: only a file written there itself is this
+            # link's. The other lanes are writing the same root at the same
+            # moment, so their files must not end up in this row.
             moved = [p for p in moved if Path(p).parent == watch]
         if name == "gdown" and "--no-cookies" in args and (
             rc != 0 or ("/folders/" in dl and not moved)
@@ -1827,12 +2236,14 @@ class Worker:
             self._lane(
                 "[gdown] anonymous access did not work - retrying with the cookie jar"
             )
+            if access_watch is not None:
+                refused[0] = 0
             rc, out = self._engine_run(
                 self._gdown_args(exe, dl, dest, cookies=True),
-                cwd=self.paths.root, sink=self._sink, stop_on=_QUOTA_STOP,
+                **engine_kwargs,
             )
-            moved = sorted(_file_snapshot(watch) - before)
-            if not folder_link:
+            moved = sorted(_file_snapshot(watch) - before) if before is not None else []
+            if not collection and not folder_link:
                 moved = [p for p in moved if Path(p).parent == watch]
         if moved:
             try:
@@ -1884,7 +2295,7 @@ class Worker:
             if re.search(_QUOTA_STOP, out):
                 # The quota is per IP, so this answer applies to every link on
                 # the host, not just this one: the pass parks the rest.
-                self._quota_host = quota_host(dl)
+                self._quota_host = self.knowledge.quota_host(dl)
             if name == "megadl" and re.search(r"(?i)server returned error ENOENT", out):
                 # ENOENT from MEGA's 'g' call means the node is not there at
                 # all: deleted, or the link is wrong. No retry can fix it.
@@ -1918,33 +2329,14 @@ class Worker:
         """The gdown command line, with or without the browser cookie jar.
 
         ``-c`` resumes a partial file and skips a finished one; ``--retries``
-        covers the transient 403s Drive answers under load.
+        covers the transient 403s Drive answers under load. gdown 6.5.1 detects
+        a folder from a ``/drive/folders/<id>`` URL itself, so the sites.txt
+        rewrite is the only folder handling needed.
         """
-        args = [exe, "-c", "--retries", "3", "-O", self._gdown_output(url, dest)]
-        if "/folders/" in url:
-            # gdown only treats a URL as a folder when told to: without this a
-            # /drive/u/0/folders/<id>?resourcekey=... link is taken for a file
-            # and the page itself is downloaded.
-            args.append("--folder")
+        args = [exe, "-c", "--retries", "3", "-O", str(dest) + os.sep]
         args += self._gdown_cookies() if cookies else ["--no-cookies"]
         args.append(url)
         return args
-
-    def _gdown_output(self, url: str, dest: Path) -> str:
-        """Where gdown writes: a folder link gets a folder with the folder's name.
-
-        gdown would name it after the raw id, which says nothing; the folder's
-        own name is what a person recognises.
-        """
-        match = re.search(r"/folders/([A-Za-z0-9_-]+)", url)
-        if not match and "folderview" in url:
-            match = re.search(r"[?&]id=([A-Za-z0-9_-]+)", url)
-        if match:
-            folder_id = match.group(1)
-            if folder_id not in self._drive_names:
-                self._drive_names[folder_id] = drive_folder_name(folder_id)
-            return str(dest / (self._drive_names[folder_id] or folder_id))
-        return str(dest) + os.sep      # trailing separator: keep the file's name
 
     def _gdown_cookies(self) -> list[str]:
         """A throwaway copy of config/cookies.txt; gdown rewrites the file it reads."""
@@ -1998,11 +2390,11 @@ class Worker:
                 page = playlist.rule.posturl
                 page = page.replace("{host}", playlist.host).replace("{service}", playlist.service)
                 page = page.replace("{user}", playlist.user).replace("{id}", post_id)
-                lines.append(format_row(_row(self.knowledge.canon(page), hit, dest)))
+                lines.append(format_row(_row(self.knowledge.archive_url(page), hit, dest)))
         elif records and self._page_urls and engine == "gallery-dl":
             lines.extend(self._page_rows(records, url, dest))
         elif records:
-            lines.append(format_row(_row(self.knowledge.canon(url), records, dest)))
+            lines.append(format_row(_row(self.knowledge.archive_url(url), records, dest)))
         if lines:
             try:
                 Path(archive).write_text(
@@ -2036,11 +2428,11 @@ class Worker:
             else:
                 rest.append(record)
         lines = [
-            format_row(_row(self.knowledge.canon(self._page_urls[number]), by_page[number], dest))
+            format_row(_row(self.knowledge.archive_url(self._page_urls[number]), by_page[number], dest))
             for number in sorted(by_page)
         ]
         if rest:
-            lines.append(format_row(_row(self.knowledge.canon(url), rest, dest)))
+            lines.append(format_row(_row(self.knowledge.archive_url(url), rest, dest)))
         return lines
 
     def _apply_site_rules(self, rule: SiteRule, records: list[FileRecord]) -> list[FileRecord]:
@@ -2104,3 +2496,25 @@ def _file_snapshot(folder: Path) -> set[str]:
         if item.is_file() and not item.name.startswith(".megatmp."):
             found.add(str(item))
     return found
+
+
+def _gdown_watch(text: str, dest: Path) -> Path | None:
+    """The top folder gdown writes into under ``dest``, from a ``To:`` line.
+
+    A folder link creates ``<dest>\\<folder name>``; the first ``To:`` line is
+    either ``<dest>\\<name>\\<file>`` (nested) or ``<dest>\\<name>\\`` (a Google
+    native export). A single-file link lands directly in ``dest``.
+    """
+    raw = text.strip().removeprefix("To: ").strip().strip('"')
+    if not raw:
+        return None
+    try:
+        target = Path(raw)
+        rel = target.relative_to(dest)
+    except (OSError, ValueError):
+        return None
+    if not rel.parts:
+        return dest
+    if len(rel.parts) > 1 or raw.endswith(("\\", "/")):
+        return dest / rel.parts[0]
+    return dest

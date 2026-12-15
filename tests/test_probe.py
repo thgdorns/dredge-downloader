@@ -71,7 +71,7 @@ def test_classify_marks_every_reason():
     )
 
     assert [item.why for item in out] == [
-        "queued", "skip.txt", "failed/offline", "downloaded", ""
+        "queued", "later.txt", "failed/offline", "downloaded", ""
     ]
     assert counts == {
         "new": 1, "queued": 1, "skip": 1, "failed": 1,

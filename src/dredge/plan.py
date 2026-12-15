@@ -41,7 +41,7 @@ class Plan:
         if self.downloaded:
             parts.append(f"{self.downloaded} already downloaded")
         if self.marked_skip:
-            parts.append(f"{self.marked_skip} in skip.txt (parked)")
+            parts.append(f"{self.marked_skip} in later.txt (parked)")
         if self.failed_skip:
             parts.append(f"{self.failed_skip} known-failed (-RetryFailed retries them)")
         if self.duplicates:
@@ -76,6 +76,7 @@ def build_plan(
     knowledge: Knowledge,
     archive_check: bool = True,
     retry_failed: bool = False,
+    failed_specs: dict[str, str] | None = None,
 ) -> Plan:
     """Drop unusable, downloaded, skipped, known-failed and duplicate lines.
 
@@ -93,6 +94,29 @@ def build_plan(
     # below runs on these, not on the raw queue, so a parked or recorded post
     # never hides a page that is queued on its own.
     kept: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
+    kept_by_key: dict[str, int] = {}
+    kept_by_ident: dict[str, int] = {}
+
+    def keep_spec(keys: tuple[str, ...], spec: str, ident: str = "") -> None:
+        """A destination on a duplicate upgrades the plain line already kept.
+
+        The same URL can sit in the queue twice: a plain copy (a copied link)
+        and a copy with its author folder. Whichever arrives first used to
+        decide the download; now a later destination wins over an empty one,
+        so the download cannot silently lose the folder.
+        """
+        if not spec:
+            return
+        index = next((kept_by_key[key] for key in keys if key in kept_by_key), None)
+        if index is None and ident:
+            index = kept_by_ident.get(ident)
+        if index is None:
+            return
+        line, old_keys, bases = kept[index]
+        old_url, old_spec = split_line(line)
+        if not old_spec:
+            kept[index] = (with_spec(old_url, spec), old_keys, bases)
+
     for raw in urls:
         url, spec = split_line(raw)
         if not url or url.startswith("#"):
@@ -122,33 +146,60 @@ def build_plan(
             or any(key in seen for key in keys)
             or bool(ident and ident in seen)
         )
-        # A post recorded AND failed is incomplete: some attachments were saved
-        # (the row) and the rest sits in fail.txt. Retrying it with skip=true
-        # fetches only the missing files, so it must not be dropped as downloaded.
-        partial = failed_match and recorded
-        if archive_check and not partial and recorded:
-            plan.downloaded += 1
-            continue
-        if archive_check and (
+        skipped_match = (
             url in skip_always
             or any(key in skip_always for key in keys)
-            or (ident and ident in skip_always)
-        ):
+            or bool(ident and ident in skip_always)
+        )
+        rule = knowledge.rule(url)
+        expandable = False
+        if rule and rule.expand:
+            try:
+                expandable = bool(re.search(rule.expand, urllib.parse.urlsplit(url).path))
+            except re.error:
+                expandable = False
+        # A post recorded AND failed/parked is incomplete: some attachments were
+        # saved (the row) and the rest is waiting in fail.txt / later.txt.
+        # Retrying it with skip=true fetches only the missing files, so it must
+        # not be dropped as downloaded.
+        partial = recorded and (failed_match or skipped_match)
+        if failed_match and not spec and failed_specs:
+            # A copied URL retries the failed post with no destination; the
+            # fail line still knows the author folder, so keep it. An explicit
+            # destination on the queue line always wins.
+            for key in (url, *keys, ident):
+                if key and key in failed_specs:
+                    spec = failed_specs[key]
+                    break
+        # An expandable creator/listing URL is always re-listed: it stages new
+        # and parked posts and skips the complete post rows itself. An old
+        # aggregate row for the creator URL must not stop that update.
+        if archive_check and not partial and not expandable and recorded:
+            plan.downloaded += 1
+            continue
+        if archive_check and skipped_match and not partial:
             plan.marked_skip += 1
             continue
         if archive_check and not retry_failed and not partial and failed_match:
             plan.failed_skip += 1
             continue
         if any(key in unique for key in keys):
+            keep_spec(keys, spec, ident)
             plan.duplicates += 1
             continue
         if ident and ident in idents:
+            keep_spec(keys, spec, ident)
             plan.duplicates += 1
             continue
         unique.update(keys)
         if ident:
             idents.add(ident)
+        index = len(kept)
         kept.append((with_spec(url, spec), keys, knowledge.whole_post_keys(url)))
+        for key in keys:
+            kept_by_key.setdefault(key, index)
+        if ident:
+            kept_by_ident.setdefault(ident, index)
 
     # A whole post queued in this same plan fetches every attachment, so a page
     # link of that post is the same download. A recorded whole-post row is not

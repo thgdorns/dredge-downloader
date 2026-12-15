@@ -48,3 +48,30 @@ def test_the_ipv4_token_asks_gallery_dl_to_skip_ipv6():
     other = parse_rule("pawchive.pw serial")
     assert other is not None
     assert other.ipv4 is False
+
+
+def test_an_offline_regex_is_kept_verbatim():
+    rule = parse_rule(
+        r"iwara.tv engine=yt-dlp offline=\[iwara\].*(?:errors\.notfound|"
+        r"video\s+may\s+need\s+login)"
+    )
+    assert rule is not None
+    assert rule.offline == (
+        r"\[iwara\].*(?:errors\.notfound|video\s+may\s+need\s+login)"
+    )
+
+
+def test_locked_and_paginated_listing_keys_are_parsed():
+    rule = parse_rule(
+        r"fantia.jp serial gdl=skip=true locked=Unable\s+to\s+download "
+        r"expand=^/fanclubs/(\d+)/?$ "
+        r"pageurl=https://{host}/fanclubs/{id}/posts?page={page} "
+        r"itemlink=/posts/(\d+) posturl=https://{host}/posts/{id}"
+    )
+    assert rule is not None
+    assert rule.serial is True
+    assert rule.locked == r"Unable\s+to\s+download"
+    assert rule.expand == r"^/fanclubs/(\d+)/?$"
+    assert rule.pageurl == "https://{host}/fanclubs/{id}/posts?page={page}"
+    assert rule.itemlink == r"/posts/(\d+)"
+    assert rule.posturl == "https://{host}/posts/{id}"

@@ -28,7 +28,7 @@ engines see it).
   description, preview) and gallery-dl warns
   `Incomplete/Missing file import ('pending')`; the file URL answers 404 until
   the mirror imports it. The worker answers `PENDING|gallery-dl` and the pass
-  parks the link in `skip.txt` - retry skipped once the mirror catches up - and
+  parks the link in `later.txt` - retry skipped once the mirror catches up - and
   never in `offline.txt`: the post itself is alive.
 - **A post can also carry only previews, in two different states.** The API marks
   each file `preview_only: true` when the mirror kept the thumbnail but not the
@@ -36,25 +36,22 @@ engines see it).
   `Skipping … ('preview only')` and exits 0 having fetched nothing.
   - With `Incomplete/Missing file import ('scraped')`, the full files are simply
     not imported yet (they may exceed the archive size limit; the site says
-    favoriting the creator can raise it), so the post is parked in `skip.txt`
+    favoriting the creator can raise it), so the post is parked in `later.txt`
     like a pending import.
   - With **no** such warning the archive considers the post complete while
     holding only previews: the originals are gone (a time-limited post, or a
     mirror purge), no engine can ever fetch them, so the worker answers
     `OFFLINE` and the pass files the link in `offline.txt` - the same outcome as
     a kemono post whose file URLs answer 404.
-- **One `.description` per post, not a `.json` per file.** The kemono sections of
-  `gallery-dl.conf` still carry the `metadata` postprocessor, but both rules turn
-  it off on the command line (`gdl=extractor.<site>.postprocessors=null`) and ask
-  for `--write-info-json` instead: gallery-dl then writes a single `info.json` for
-  the post, which Dredge converts into `<id>_<title>.description` and deletes.
-  The `description` token on the rule is what enables it (and it is skipped for
-  creator pages, which would leave one info.json per post behind).
-- `preview_description = on` in `dredge.conf` (off by default: a preference)
-  saves the post text as `<id>_<title>.description` for preview-only posts and
-  for parked imports, read from the `info.json` gallery-dl writes in the folder
-  the media would have used. It works even when the run itself failed, because a
-  pending import still writes that file.
+- **No post-level text sidecar; the sidecar scan handles metadata.** The custom
+  `metadata@init` postprocessor was abandoned, so gallery-dl keeps its default
+  behavior: nothing is written unless Dredge passes `--write-metadata` (which it
+  does when `scan_links = on`). The per-file `.json` sidecars are then read for
+  links into `clipboard.txt` and recycled. A text-only post has no files, so it
+  leaves no sidecar; when `scan_links = on` its content is read from
+  `gallery-dl --simulate --dump-json` and staged without writing a
+  `.description`. A text-only post is otherwise `OFFLINE` (nothing to record),
+  and a pending or preview-only post is parked/offline with no text.
 - **The archive key is the file, not the post**: `patreon_<user>_<post>_<n>`.
   Post-level rows come from `postid=`/`posturl=` splitting a crawl into one row
   per post, which is what makes a re-queue of a creator page add only new posts.
@@ -68,19 +65,22 @@ engines see it).
   `# <path>` for every file it skips as already archived; when none of those
   paths exists any more the record is stale, so the worker repeats the run once
   with `-o archive=null` instead of writing an "archived as downloaded" row.
-- **A post with no files is recorded, not parked.** Some posts carry only text
-  (an announcement, a link drop). gallery-dl tells the two cases apart by itself:
-  a post that is only text is HTTP 200 with no media and no warning, and its
-  `.description` is appended to `downloads.tsv` as `OK|gallery-dl`; a post the
-  mirror has not imported yet prints
-  `Incomplete/Missing file import ('pending')` (or `('scraped')`) and shows only
-  preview placeholders, so it stays parked in skip.txt. When no `.description`
-  can be written the text-only post answers `EMPTY|gallery-dl` and is parked as
-  well.
+- **A post with no files is offline.** Some posts carry only text (an
+  announcement, a link drop). gallery-dl tells the two cases apart by itself:
+  a post that is only text is HTTP 200 with no media and no warning, so it
+  answers `OFFLINE` and goes to `offline.txt` (no `.description` is kept); when
+  `scan_links = on` its text is still read for links through
+  `gallery-dl --simulate --dump-json`. A post the mirror has not imported yet
+  prints `Incomplete/Missing file import ('pending')` (or `('scraped')`) and
+  shows only preview placeholders, so it stays parked in later.txt; preview-only
+  posts with no pending warning are offline too.
 - **kemono.cr answers 403** to a plain HTTP client (Cloudflare); gallery-dl with
   the exported cookies and its impersonation gets through.
 - Creator pages expand into per-post URLs and are crawled one at a time
   (`serial`), because the mirror rate-limits parallel crawls.
+- `workarounds.json` carries what should expire from this section: `gdl-flat`
+  (the API listing instead of a crawl), `pawchive-redirect` (short post URLs),
+  `pawchive-ipv4` and `pawchive-429-404`.
 
 ## e-hentai / ex-hentai - e-hentai.org / exhentai.org
 
@@ -178,6 +178,9 @@ engines see it).
 - **Archive rows are `exhentai<gid>_<page>`** in `data\state\gallery-dl.sqlite3`.
   They block a re-fetch of the same page, so replacing a downloaded 1280px webp
   with the original needs those rows deleted first.
+- `workarounds.json` → `exhentai-gp-silent` (the silent 1280px fallback),
+  `exhentai-ban-probe` (the notice gallery-dl cannot report) and
+  `exhentai-page-list` (absolute page selection from the listing pages).
 
 ## iwara.tv
 
@@ -198,12 +201,15 @@ engines see it).
 - Profile and playlist pages are `list=`-expanded (seconds) instead of crawled.
 - **A private video is not offline.** yt-dlp says `Private video. Login if you
   have permissions to watch`; the worker answers `PRIVATE|yt-dlp` and the pass
-  parks the link in `skip.txt` (`retry skipped` when the account changes), not
+  parks the link in `later.txt` (`retry skipped` when the account changes), not
   in `offline.txt`. The pinned engine means one `FAILED` instead of three more
   engines answering the same 403. On 2026-11-06, 43 `ecchi.iwara.tv` links in
   `offline.txt` were re-checked: 43 were private/login-gated and moved to
-  `skip.txt`; `wy2rbfkoycrmr803` was a real 404
+  `later.txt`; `wy2rbfkoycrmr803` was a real 404
   and stayed offline.
+- `workarounds.json` → `iwara-native` watches the CDN's parallel-load behaviour;
+  `iwara-offline-lines` is the rule's `offline=` regex, which moved out of the
+  worker on 2026-12-13.
 
 ## iwara.ai
 
@@ -231,14 +237,17 @@ engines see it).
 - `rewrite=` turns it into `iwara.tv/video/<id>` so yt-dlp's extractor handles
   it, and *no* `engine=` pin is set on purpose - the rewrite is a URL fix, not an
   engine choice.
+- `workarounds.json` → `gdl-ecchi-iwara` tracks the rewrite; it can go when
+  gallery-dl extracts `/videos/<id>` as that one video.
 
 ## MEGA - mega.nz / mega.io
 
 - `engine=megadl` (megatools). Public links need no login.
 - A `/file/<id>#<key>` link is one file and stays flat in the destination.
-  A `/folder/<id>#<key>` link names nothing in the URL, so the folder's own name
-  is decrypted from the link's key (the id is the fallback) and used as the
-  destination folder.
+  A `/folder/<id>#<key>` link keeps megatools' default: the contents go directly
+  into the destination. To give it an author, put a destination on the queue
+  line (`URL<TAB>Author`), so the files land in `<dest>\<Author>\`. Without one
+  they go into the destination root.
 - **Transfer quota is per IP and resets**: megatools sleeps for minutes per
   chunk after a 509, which would hold a lane. The worker stops the process and
   records `FAILED`, so a later run retries.
@@ -252,8 +261,8 @@ engines see it).
 
   | message | meaning | verdict |
   |---|---|---|
-  | `invalid Mega download link` | no key, or a key that is not 22 chars - never reaches MEGA | `INVALID` → skip.txt |
-  | `Skipping FS node … malformed attributes` | the folder answered, the **key is wrong** | `INVALID` → skip.txt |
+  | `invalid Mega download link` | no key, or a key that is not 22 chars - never reaches MEGA | `INVALID` → later.txt |
+  | `Skipping FS node … malformed attributes` | the folder answered, the **key is wrong** | `INVALID` → later.txt |
   | `API call 'f'/'g' failed: ENOENT` | the node is **gone** | `OFFLINE` → offline.txt |
 
   So a wrong key is never mistaken for a dead folder. A public sample can be
@@ -280,14 +289,16 @@ engines see it).
 
 - `engine=gdown`. `/file/d/<id>`, `/open?id=<id>` and `?id=<id>` all work;
   `-c` resumes a partial file and skips a finished one.
-- **A folder link must reach gdown in a shape it parses.** gdown reads the last
-  path segment as the id and only treats a URL as a folder when told to, so
-  `/drive/u/0/folders/<id>?resourcekey=…` was taken for a *file* and the page
-  itself was downloaded; `folderview?id=<id>` was read as a folder called
-  "folderview" (404). `drive_engine_url` rewrites `folderview` to
-  `/drive/folders/<id>`, and `--folder` is passed for any `/folders/` URL. The
-  folder's own name is still what the destination folder is called
-  (`drive_folder_name`, which fetches the page title).
+- **A folder link must reach gdown as `/drive/folders/<id>`.** gdown only
+  auto-detects that shape: `folderview?id=<id>` and `/drive/u/<n>/folders/<id>`
+  are taken for files. The `rewrite=` regex in `sites.txt` normalizes both
+  before the engine sees them, so no `--folder` flag is needed (gdown 6.5.1
+  says the flag is deprecated). The archive key follows the rewrite, so
+  `folderview`, `/drive/u/<n>/folders/` and `/drive/folders/` share one row.
+  The folder's own name is what the destination
+  folder is called: `-O` ends with a separator, so gdown creates
+  `<dest>\<folder name>`, and the first `To:` line tells Dredge the folder it
+  created.
 - **Short links are resolved before the rule lookup.** `config/shorteners.txt`
   lists goo.gl, bit.ly, ...; `resolve_short_url` follows the HTTP redirect first.
   `goo.gl/jkGHi0` becomes `drive.google.com/drive/folders/...`, so the drive rule
@@ -311,7 +322,12 @@ engines see it).
   and the pass records a bare `FAILED` with no reason (2026-11-07: 34 folders in
   one pass, one of them 1.16 GB). So the anonymous run is the default; the jar is
   used only when that fails (an error, or a folder listing with no files), which
-  is the one case it helps with, a private link.
+  is the one case it helps with, a private link. On 2026-12-13 the fallback was
+  doing real work: two `Hurry-Workshop` folders had files refused anonymously
+  and the cookie pass fetched them (60 and 82 files on disk), so the jar stays.
+- `workarounds.json` → `drive-folderview`, `drive-gone-probe` and
+  `drive-cookie-copy` watch those three gdown behaviours; each can go when gdown
+  handles the case itself.
 
 ## YouTube - youtube.com / youtu.be
 
@@ -324,6 +340,8 @@ engines see it).
   (`cookiedrop=`).
 - JS challenges need node (or deno); without one, some formats are missing.
 - `--write-description` (`yt=`) stores the description next to the video.
+- `workarounds.json` → `yt-native-youtube` and `yt-st-cookies` track the two
+  downloader/cookie workarounds.
 
 ## Nicovideo - nicovideo.jp / nico.ms
 
@@ -367,6 +385,8 @@ engines see it).
   get temporary blocks or throttling. Serial drops the ceiling to the four
   fragments of the single active video. If that ever proves too much, a
   per-host `yt=-N,2` is the next step; aria2c is not involved either way.
+- `workarounds.json` → `gdl-nicovideo-pin` watches for a gallery-dl niconico
+  video extractor.
 
 ## n.sfw.video
 
@@ -394,12 +414,16 @@ engines see it).
   the existing videos into those folders, inside each drive; never move files
   between drives to do it. `workarounds.json` → `nsfw-video-generic` watches
   for that extractor.
+- `workarounds.json` → `yt-generic-quality` watches the quality labelling that
+  makes `-S res` necessary.
 
 ## SpankBang
 
 - The extractor reports the video id as the title (`41aiv`), so files were named
   after the id. `parse-metadata` in `ytdlp.conf` copies the real title out of the
   URL slug (and turns `+` back into spaces).
+- `workarounds.json` → `spankbang-title` watches for the extractor reporting the
+  real title.
 
 ## Pixiv - pixiv.net
 
@@ -434,19 +458,20 @@ engines see it).
   id rule matched the user id). `rewrite=` turns it into
   `/artworks/<art>#ppixiv?page=3` before anything else, and `canon`/`seen_id`
   apply the same rewrite so the identity is the artwork, not the profile.
-- **Ugoira downloads become a video, not a zip.** `extractor.pixiv.postprocessors`
-  in `config/gallery-dl.conf` holds `{"name": "ugoira", "extension": "webm"}`.
-  It must live *under the extractor*: a top-level `postprocessors` list is
-  ignored whenever `--Print-to-file` is used, and that is how Dredge asks
-  gallery-dl which files it wrote (`Active postprocessor modules` showed only
-  `MetadataPP` until the entry moved). ffmpeg converts the frames and deletes
-  them; the result is one file, so the filename has no page suffix.
+- **Ugoira downloads become a video, not a zip.** gallery-dl's own `--ugoira`
+  flag activates the converter (`--ugoira vp9` for the smaller webm, `--ugoira
+  copy` for the original frames). It is on the command line because a
+  config-level `postprocessors` list is overridden whenever `--Print-to-file`
+  is used, and that is how Dredge asks gallery-dl which files it wrote. ffmpeg
+  converts the frames and deletes them; the result is one file, so the filename
+  has no page suffix.
 - **WebM/VP9, not MP4, and why.** Measured on a 134-frame ugoira (329×420):
   `mp4` → 3.35 MB h264 at CRF 23 **and 328 px wide**, because the postprocessor
-  crops odd dimensions for x264; `webm` → 5.83 MB VP9, no crop; `vp9-lossless` →
-  14.22 MB, bit-exact; `copy` → 31.11 MB of MJPEG in an mkv (bit-exact, largest,
-  and mkvmerge is not installed so the accurate-timecode mode is unavailable).
-  WebM is the best quality-per-byte and keeps the original size.
+  crops odd dimensions for x264; `vp9` → 5.83 MB VP9, no crop (the default low
+  output); `vp9-lossless` → 14.22 MB, bit-exact (`ugoira_quality = high`);
+  `copy` → 31.11 MB of MJPEG in an mkv (bit-exact, largest, and mkvmerge is not
+  installed so the accurate-timecode mode is unavailable). WebM is the best
+  quality-per-byte and keeps the original size.
 - **`#ppixiv?page=N` is one page, and a link without one means page 1.** The
   number is what the viewer shows, so it goes to gallery-dl's 1-based `--range`
   unchanged (`page=5` → the fifth image, `p4`). `page=1` in the pixiv rule makes
@@ -465,6 +490,30 @@ engines see it).
   `#<key>` is the decryption key.
 - Bookmark listings (`bookmark_new_illust.php?...`) are pages, not posts; they
   only work with the token too and expand into many artworks.
+- `workarounds.json` → `yt-pixiv-pin` (yt-dlp has no pixiv extractor).
+
+## Fantia - fantia.jp
+
+- **Fanclub pages are expanded, not downloaded as one crawl.** `expand=` matches
+  `/fanclubs/<id>`, `pageurl=` lists `/fanclubs/<id>/posts?page=N`, and
+  `itemlink=` extracts `/posts/<post_id>`. Every post then downloads as its own
+  URL and gets its own `downloads.tsv` row (`fantia.jp/posts/<id>`), so an
+  interrupted crawl cannot lose the whole fanclub's record and an update only
+  stages new or parked posts.
+- **Paid/plan-locked content is parked, not failed.** gallery-dl warns
+  `Unable to download 'catchable'/'uncatchable' files from ...` when content is
+  not visible to the current account. The rule `locked=` matches that warning:
+  visible files are recorded, the post URL goes to `later.txt` (like a pawchive
+  pending post), and `skip=true` keeps existing files from becoming `.1`/`.2`
+  copies. Retrying a recorded partial keeps its skip line as the marker until a
+  complete retry clears it, and the archive fold grows the same post row with
+  the newly unlocked files.
+- **Do not add gallery-dl's own archive for this flow.** `downloads.tsv` is the
+  file record; a retry of a locked/partial post uses the existing row and the
+  files present on disk, while a discarded complete post stays skipped by URL.
+- Locked/partial state is URL-level pending state in `later.txt`, not a per-file
+  archive. The console/panel retry-skipped action keeps recorded partial rows in
+  `later.txt` while queueing them so the planner retries them with `skip=true`.
 
 ## The generic tier (last yt-dlp pass)
 
@@ -472,6 +521,9 @@ engines see it).
   (`strict`), because a generic pass happily saves the page itself.
 - `-f b/bv*+ba`: prefer a pre-merged file, merge best video+audio as fallback
   (some pages have no pre-merged format at all).
+- `workarounds.json` → `yt-generic-playlist` (related-video grids),
+  `yt-generic-quality` (LQ marked `quality=1`) and `yt-generic-hls` (segments
+  saved separately).
 
 ## Where this knowledge can be shared
 

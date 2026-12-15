@@ -3,14 +3,21 @@
   "entries": [
     {
       "id": "gdl-flat",
-      "title": "Creator pages are expanded with yt-dlp --flat-playlist instead of a gallery-dl crawl",
+      "title": "Creator pages are listed flat (yt-dlp --flat-playlist on iwara, the site's own JSON API on the kemono family) instead of crawled by gallery-dl",
       "engine": "gallery-dl",
       "added": "2026-11-04",
       "where": [
         "src/dredge/worker.py:_expand_flat",
-        "src/dredge/sites.py:list"
+        "src/dredge/worker.py:_expand_kemono",
+        "src/dredge/worker.py:_api_posts",
+        "src/dredge/sites.py:list",
+        "src/dredge/sites.py:api",
+        "config/sites.txt:iwara.tv",
+        "config/sites.txt:kemono.cr",
+        "config/sites.txt:pawchive.pw",
+        "config/sites.txt:coomer.st"
       ],
-      "retire_when": "gallery-dl can print one item URL per post without resolving download URLs",
+      "retire_when": "gallery-dl can print one item URL per post without resolving download URLs (a flat/list mode); the yt-dlp and api= expansions can then go",
       "issue": "https://github.com/mikf/gallery-dl/issues/9859",
       "checks": [
         {
@@ -125,10 +132,11 @@
     },
     {
       "id": "yt-final-file",
-      "title": "A yt-dlp verdict needs a final file on disk (a zero exit is not a download)",
+      "title": "A yt-dlp verdict needs a media file in its after_move manifest (a zero exit is not a download)",
       "engine": "yt-dlp",
       "added": "2026-10-26",
       "where": [
+        "src/dredge/worker.py:_yt_media",
         "src/dredge/worker.py:download"
       ],
       "retire_when": "yt-dlp exits non-zero, or verifies its own merge, when only fragments remain",
@@ -158,6 +166,335 @@
           "engine": "yt-dlp",
           "url": "https://n.sfw.video/video/1487/happy-halloween-2026/",
           "expect_not": "generic"
+        }
+      ]
+    },
+    {
+      "id": "pawchive-ipv4",
+      "title": "pawchive.pw requests force IPv4: the site publishes AAAA records that black-hole, and gallery-dl has no per-host force-IPv4 config key",
+      "engine": "gallery-dl",
+      "added": "2026-12-08",
+      "where": [
+        "config/sites.txt:pawchive.pw",
+        "src/dredge/worker.py:_gdl_args",
+        "src/dredge/worker.py:_force_ipv4",
+        "src/dredge/worker.py:_get_json",
+        "src/dredge/worker.py:_redirect_target"
+      ],
+      "retire_when": "pawchive.pw stops publishing AAAA records that black-hole from this network, or gallery-dl gains a per-host force-IPv4 config key; the ipv4 rule can then go",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 90,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "pawchive-429-404",
+      "title": "A missing pawchive file answers 429 and then 404; Dredge does not treat that 429 as a rate limit and the rule lowers gallery-dl's 429 sleep",
+      "engine": "gallery-dl",
+      "added": "2026-12-08",
+      "where": [
+        "src/dredge/worker.py:_gallery_tier",
+        "config/sites.txt:pawchive.pw"
+      ],
+      "retire_when": "the kemono family answers 404 directly for a missing file (no 429 first), so the 429 that is really a dead file no longer appears",
+      "issue": "https://github.com/mikf/gallery-dl/issues/9904",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 180,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "pawchive-redirect",
+      "title": "pawchive's short /<service>/post/<id> URL is followed once when every engine answers Unsupported URL, because gallery-dl matches the URL it is given rather than the 302 target",
+      "engine": "gallery-dl",
+      "added": "2026-12-08",
+      "where": [
+        "src/dredge/worker.py:_redirect_target",
+        "src/dredge/worker.py:download"
+      ],
+      "retire_when": "gallery-dl follows the 302 from /<service>/post/<id> to the canonical post URL, or pawchive stops using the short shape",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 180,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "iwara-native",
+      "title": "iwara.tv files use yt-dlp's native downloader: the CDN drops connections under 4 lanes x 16 aria2c connections",
+      "engine": "yt-dlp",
+      "added": "2026-10-31",
+      "where": [
+        "config/sites.txt:iwara.tv",
+        "src/dredge/worker.py:download"
+      ],
+      "retire_when": "iwara's CDN tolerates 4 lanes x 16 aria2c connections without dropping them (re-measure a profile batch, then native can go)",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 180,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "iwara-offline-lines",
+      "title": "Deleted and processing iwara videos are classified as offline by the iwara rule's offline= regex ('errors.notFound', 'may need login', 'No video formats found')",
+      "engine": "yt-dlp",
+      "added": "2026-12-11",
+      "where": [
+        "config/sites.txt:iwara.tv",
+        "src/dredge/worker.py:_offline_pattern"
+      ],
+      "retire_when": "yt-dlp reports a deleted or processing iwara video as a distinct unavailable/404 result instead of 'may need login' or 'No video formats found'",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 180,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "exhentai-gp-silent",
+      "title": "ex-hentai asks for gp=stop: gallery-dl otherwise falls back to the 1280px copy without an error when the account cannot pay for the original",
+      "engine": "gallery-dl",
+      "added": "2026-11-14",
+      "where": [
+        "config/sites.txt:exhentai.org",
+        "config/gallery-dl.conf:exhentai.gp",
+        "src/dredge/worker.py:_exhentai_quality"
+      ],
+      "retire_when": "gallery-dl fails loudly when it cannot fetch the original instead of falling back to the 1280px copy (or ex-hentai stops charging GP for originals)",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "exhentai-ban-probe",
+      "title": "The e-hentai rate-limit notice is read from a separate page, because gallery-dl only reports 'Failed to extract gallery token' and exhentai.org 302-loops anonymously",
+      "engine": "gallery-dl",
+      "added": "2026-11-09",
+      "where": [
+        "src/dredge/worker.py:site_banned",
+        "src/dredge/worker.py:download",
+        "config/sites.txt:exhentai.org"
+      ],
+      "retire_when": "gallery-dl surfaces the e-hentai rate-limit notice (or handles the IP ban itself) instead of only 'Failed to extract gallery token'",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "exhentai-page-list",
+      "title": "A gallery page selection is mapped to its /s/ image page from the listing pages, because gallery-dl's --range is positional from the crawl start, not the gallery's page number",
+      "engine": "gallery-dl",
+      "added": "2026-11-09",
+      "where": [
+        "src/dredge/worker.py:listing_page_links",
+        "src/dredge/worker.py:_listing_links",
+        "config/sites.txt:exhentai.org"
+      ],
+      "retire_when": "gallery-dl can select a page by its gallery page number without crawling from the start (an absolute --range or item number), so the listing scrape is unnecessary",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "drive-folderview",
+      "title": "Drive folder links are normalized to /drive/folders/<id> in sites.txt; gdown only auto-detects that one shape",
+      "engine": "gdown",
+      "added": "2026-11-07",
+      "where": [
+        "config/sites.txt:drive.google.com"
+      ],
+      "retire_when": "gdown parses folderview?id= and /drive/u/<n>/folders/ as folders itself, so the rewrite can go",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "drive-gone-probe",
+      "title": "A deleted Drive file is told from a throttled one with a one-byte range request, because gdown words both 'Cannot retrieve the public link'",
+      "engine": "gdown",
+      "added": "2026-11-07",
+      "where": [
+        "src/dredge/worker.py:drive_file_gone",
+        "src/dredge/worker.py:_filehost_engine"
+      ],
+      "retire_when": "gdown tells 'deleted' apart from 'quota/access limit spent' in its own output, so a one-byte range probe is unnecessary",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "drive-cookie-copy",
+      "title": "gdown gets a throwaway copy of config/cookies.txt because it rewrites the jar it is given",
+      "engine": "gdown",
+      "added": "2026-11-07",
+      "where": [
+        "src/dredge/worker.py:_gdown_cookies"
+      ],
+      "retire_when": "gdown stops rewriting the cookie file it is given, so config/cookies.txt can be passed directly",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "yt-generic-playlist",
+      "title": "Pages whose related-video grid reads as a playlist keep only the first entry (keep=1 / --playlist-items 1) instead of fetching every clip in the grid",
+      "engine": "yt-dlp",
+      "added": "2026-12-09",
+      "where": [
+        "config/sites.txt:pornheal.com",
+        "config/sites.txt:vidzx.org",
+        "config/sites.txt:faplane.com",
+        "src/dredge/worker.py:download"
+      ],
+      "retire_when": "yt-dlp's generic extractor returns only the page's own video, not the related-videos grid as playlist entries",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "yt-generic-quality",
+      "title": "n.sfw.video sorts by resolution (-S res) because the generic extractor marks the low-quality rendition quality=1 and the default format picks it",
+      "engine": "yt-dlp",
+      "added": "2026-11-06",
+      "where": [
+        "config/sites.txt:n.sfw.video",
+        "src/dredge/worker.py:download"
+      ],
+      "retire_when": "yt-dlp's generic extractor stops marking the low-quality rendition quality=1, so the default format picks the best resolution",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "yt-generic-hls",
+      "title": "A generic HLS trailer is saved as its segments, so the rule keeps files of at least 1 MB to drop the 5-second pieces",
+      "engine": "yt-dlp",
+      "added": "2026-12-09",
+      "where": [
+        "config/sites.txt:tour1.analvids.com",
+        "src/dredge/worker.py:download"
+      ],
+      "retire_when": "yt-dlp's generic extractor merges an HLS stream into one file instead of saving every segment",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "spankbang-title",
+      "title": "SpankBang's title is rebuilt from the URL slug with --parse-metadata because the extractor reports the video id as the title",
+      "engine": "yt-dlp",
+      "added": "2026-10-23",
+      "where": [
+        "config/ytdlp.conf:--parse-metadata",
+        "config/ytdlp.conf:--replace-in-metadata"
+      ],
+      "retire_when": "yt-dlp's SpankBang extractor reports the real title instead of the video id",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "yt-pixiv-pin",
+      "title": "pixiv.net is pinned to gallery-dl because yt-dlp has no pixiv extractor and the generic tier only answers Unsupported URL",
+      "engine": "yt-dlp",
+      "added": "2026-11-06",
+      "where": [
+        "config/sites.txt:pixiv.net",
+        "src/dredge/sites.py:engine"
+      ],
+      "retire_when": "yt-dlp gains a pixiv extractor (artwork pages), so the gallery-dl pin can go",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "id": "gdl-nicovideo-pin",
+      "title": "nicovideo.jp is pinned to yt-dlp because gallery-dl has no niconico video extractor, only seiga.nicovideo.jp images",
+      "engine": "gallery-dl",
+      "added": "2026-11-06",
+      "where": [
+        "config/sites.txt:nicovideo.jp",
+        "src/dredge/sites.py:engine"
+      ],
+      "retire_when": "gallery-dl gains a niconico video extractor (not only seiga images), so the yt-dlp pin can go",
+      "issue": "",
+      "checks": [
+        {
+          "kind": "manual",
+          "recheck_after_days": 365,
+          "last_verified": "2026-12-13"
         }
       ]
     }

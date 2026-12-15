@@ -31,6 +31,17 @@ def test_seen_id_is_scoped_to_the_host():
     assert knowledge.seen_id("https://example.com/about") == ""
 
 
+def test_also_domains_share_one_quota_name_and_lane_cap():
+    """also= means "same site", so one 429 parks every domain of the rule."""
+    knowledge = build({"exhentai.org": parse_rule(
+        "exhentai.org also=e-hentai.org serial=2"
+    )})
+    assert knowledge.quota_host("https://e-hentai.org/g/1/x/") == "exhentai.org"
+    assert knowledge.quota_host("https://exhentai.org/g/1/x/") == "exhentai.org"
+    # a host with no rule keeps its own name
+    assert knowledge.quota_host("https://example.com/a") == "example.com"
+
+
 def test_global_keepfrag_rule_is_used():
     knowledge = build(global_rule=parse_rule("* keepfrag=^(file|item)=|/file/|^!"))
     assert knowledge.canon("https://example.com/x#file=1") == "example.com/x#file=1"

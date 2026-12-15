@@ -1,6 +1,6 @@
 # Watching the engines
 
-Every workaround in this project exists for a reason that can expire. Two of
+Every workaround in this project exists for a reason that can expire. Some of
 them are already upstream:
 
 - creator pages are expanded with `yt-dlp --flat-playlist` because gallery-dl
@@ -9,8 +9,11 @@ them are already upstream:
   extractors do not match `br.`/`it.`/`es.` prefixes
   ([yt-dlp/yt-dlp#17995](https://github.com/yt-dlp/yt-dlp/issues/17995)).
 
-If either lands, the workaround should be deleted - not kept forever because
-nobody remembered it was temporary.
+If one lands, the workaround should be deleted - not kept forever because
+nobody remembered it was temporary. The registry also carries the quirks that
+make an engine misread a site (pawchive's IPv6 and 429 answers, gdown's folder
+parsing, gallery-dl's silent 1280px fallback), with the same rule: the entry
+says what would let it go.
 
 `dredge-watch` checks the registry in
 [`src/dredge/workarounds.json`](../src/dredge/workarounds.json) and answers one
@@ -37,6 +40,7 @@ python -m dredge.watch --offline    # skip network checks
 | --- | --- |
 | `help_flag` | runs `<engine> --help` and looks for a flag (e.g. `--list`). Found -> `RETIRE`. |
 | `extractor` | runs `yt-dlp --simulate --print "%(extractor)s" <url>`; a different extractor than `expect_not` -> `RETIRE`. |
+| `unsupported` | runs the same probe; `Unsupported URL` -> `KEEP`, an extractor that now handles it -> `RETIRE`. Used for hosts an engine does not cover. |
 | `issue` | reads the GitHub issue state; closed -> `RETIRE`. |
 | `manual` | `DUE` once `recheck_after_days` have passed since `last_verified`. |
 
@@ -70,6 +74,10 @@ Rules of thumb:
 - prefer an automatic check; use `manual` only when there is nothing to probe;
 - when an entry retires, delete the workaround **and** its `where` references,
   then update the docs that mention it.
+
+A dated pass over every entry, with the config-first verdict and the open
+questions, is kept in
+[`workaround-audit-2026-12-13.md`](workaround-audit-2026-12-13.md).
 
 ## Upstream reports
 

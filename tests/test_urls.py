@@ -22,6 +22,34 @@ def test_canon_keeps_path_case():
     assert canon("https://example.com/Video/AbC") == "example.com/Video/AbC"
 
 
+def test_archive_url_keeps_a_mega_passkey():
+    from dredge.sites import MirrorTable, SiteRule, parse_rule
+    from dredge.urls import Knowledge
+
+    knowledge = Knowledge(
+        {
+            "mega.nz": parse_rule("mega.nz fragment=keep"),
+            "mega.io": parse_rule("mega.io fragment=keep"),
+        },
+        SiteRule(host="*"),
+        MirrorTable(),
+    )
+
+    assert knowledge.archive_url(
+        "https://mega.nz/file/abc#KEY"
+    ) == "mega.nz/file/abc#KEY"
+    assert knowledge.archive_url(
+        "https://mega.nz/folder/abc#KEY"
+    ) == "mega.nz/folder/abc#KEY"
+    assert knowledge.archive_url("https://mega.nz/#!OLDKEY") == "mega.nz#!OLDKEY"
+    assert knowledge.archive_url(
+        "https://mega.io/file/abc#KEY"
+    ) == "mega.io/file/abc#KEY"
+    assert knowledge.archive_url("https://example.com/a#section") == "example.com/a"
+    # The passkey must not become part of the duplicate key.
+    assert "mega.nz/file/abc" in knowledge.keys("https://mega.nz/file/abc#KEY")
+
+
 def test_a_rewritten_url_also_decides_identity():
     """A profile link carrying illust_id= is that artwork, not the user page."""
     from dredge.sites import MirrorTable, SiteRule, parse_rule
@@ -52,6 +80,23 @@ def test_a_broken_rewrite_is_ignored():
 
     assert apply_rewrite("https://example.com/a", "([=>x") == "https://example.com/a"
     assert apply_rewrite("https://example.com/a", "") == "https://example.com/a"
+
+
+def test_the_drive_rewrite_normalizes_both_folder_shapes():
+    from dredge.urls import apply_rewrite
+
+    rewrite = (
+        r"^https?://drive\.google\.com/(?:folderview\?id=|drive/u/[0-9]+/folders/)"
+        r"([A-Za-z0-9_-]+).*$=>https://drive.google.com/drive/folders/\1"
+    )
+    assert apply_rewrite(
+        "https://drive.google.com/folderview?id=AbCdEf12&usp=sharing", rewrite
+    ) == "https://drive.google.com/drive/folders/AbCdEf12"
+    assert apply_rewrite(
+        "https://drive.google.com/drive/u/0/folders/AbCdEf12?resourcekey=KEY", rewrite
+    ) == "https://drive.google.com/drive/folders/AbCdEf12"
+    already = "https://drive.google.com/drive/folders/AbCdEf12?usp=sharing"
+    assert apply_rewrite(already, rewrite) == already
 
 
 def test_a_page_query_is_the_same_key_as_a_page_fragment():

@@ -70,6 +70,30 @@ def read_lines(path: str | Path) -> list[str]:
     return out
 
 
+def split_fields(line: str) -> tuple[str, str, str]:
+    """``(url, destination, extra)`` from a tab-separated record line.
+
+    A queue line has two fields; the clipboard's scanned links carry a third
+    one, the referrer, which stops at the clipboard. Missing fields are ``""``
+    and every field is stripped.
+    """
+    parts = line.split("\t")
+    url = parts[0].strip()
+    destination = parts[1].strip() if len(parts) > 1 else ""
+    extra = parts[2].strip() if len(parts) > 2 else ""
+    return url, destination, extra
+
+
+def clipboard_queue_line(line: str) -> str:
+    """The ``URL<TAB>destination`` form ``queue.txt`` accepts.
+
+    The clipboard's third column (the referrer) is context for the person
+    reviewing the list; a queued download only needs the URL and its folder.
+    """
+    url, destination, _ = split_fields(line)
+    return f"{url}\t{destination}" if destination else url
+
+
 def _write_unlocked(path: Path, text: str) -> None:
     """Write ``text`` to a sibling temp and replace; the caller holds the lock."""
     tmp = path.with_name(path.name + ".tmp")
@@ -110,6 +134,29 @@ def append_lines(path: str | Path, lines: Iterable[str]) -> int:
     return len(keep)
 
 
+def append_unique_lines(path: str | Path, lines: Iterable[str]) -> int:
+    """Append only lines the file does not already hold; returns the count.
+
+    The read and the append happen under the writer lock, so two workers that
+    finish at the same time cannot both add the same URL.
+    """
+    keep = list(dict.fromkeys(
+        line.strip() for line in lines if line.strip()
+    ))
+    if not keep:
+        return 0
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with _locked(p):
+        existing = set(read_lines(p))
+        fresh = [line for line in keep if line not in existing]
+        if fresh:
+            with p.open("a", encoding=_UTF8, newline="") as fh:
+                for line in fresh:
+                    fh.write(line + "\r\n")
+    return len(fresh)
+
+
 def remove_lines(path: str | Path, lines: Iterable[str]) -> bool:
     """Remove exact lines under the writer lock; ``False`` if none were there.
 
@@ -135,6 +182,19 @@ def load_set(path: str | Path) -> set[str]:
     return set(read_lines(path))
 
 
+def line_keys(url: str, knowledge: Knowledge) -> set[str]:
+    """Keys a URL is matched by: the line, its canonical form and its site id."""
+    keys = {url}
+    c = knowledge.canon(url)
+    if not c:
+        return keys
+    keys.update(knowledge.keys(url))
+    ident = knowledge.seen_id(c)
+    if ident:
+        keys.add(ident)
+    return keys
+
+
 def keyed_set(lines: Iterable[str], knowledge: Knowledge) -> set[str]:
     """Keys a URL is matched by: the line itself, its canonical form, its id.
 
@@ -152,12 +212,5 @@ def keyed_set(lines: Iterable[str], knowledge: Knowledge) -> set[str]:
         url = text.partition("\t")[0].strip()
         if not url:
             continue
-        keys.add(url)
-        c = knowledge.canon(url)
-        if not c:
-            continue
-        keys.update(knowledge.keys(url))
-        ident = knowledge.seen_id(c)
-        if ident:
-            keys.add(ident)
+        keys.update(line_keys(url, knowledge))
     return keys

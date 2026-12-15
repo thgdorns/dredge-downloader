@@ -1,6 +1,77 @@
 """The panel page helpers that do not need a browser (log rendering)."""
 
-from dredge.panel.app import _render_log
+from pathlib import Path
+
+from dredge.config import Destination, Settings
+from dredge.panel import model
+from dredge.panel.app import _REFERRER_SLOT, _URL_SLOT, _lane_rows, _render_log
+
+
+def _lane(**overrides):
+    values = {
+        "slot": 1,
+        "engine": "megatools",
+        "url": "https://mega.nz/file/abc#key",
+        "active": True,
+        "done": 535340,
+        "total": 2.7 * 1024**3,
+        "speed": 501.2 * 1024,
+        "target": "Adios.rar",
+        "percent_text": "0.02%",
+    }
+    values.update(overrides)
+    return model.Lane(**values)
+
+
+def test_a_megatools_lane_shows_progress_and_speed():
+    rows = _lane_rows(
+        model.Snapshot(lanes=(_lane(),)), Settings(root=Path(".")), 1
+    )
+
+    assert rows[0]["progress"].startswith("0.02%")
+    assert rows[0]["speed"] == "501 KB/s"
+
+
+def test_a_lane_folder_shows_the_relative_download_directory():
+    settings = Settings(
+        root=Path("."),
+        destinations={
+            "default": Destination("default", Path("E:/Downloads"), "creator"),
+        },
+        default_dest="default",
+    )
+    lane = _lane(
+        target="38.png",
+        target_path=r"E:\Downloads\Hurry-Workshop\Yaoyorozu momo1\38.png",
+    )
+
+    rows = _lane_rows(model.Snapshot(lanes=(lane,)), settings, 1)
+
+    assert rows[0]["folder"] == r"Hurry-Workshop\Yaoyorozu momo1"
+
+
+def test_a_megatools_lane_stalled_at_zero_shows_zero():
+    rows = _lane_rows(
+        model.Snapshot(lanes=(_lane(done=0, speed=0, percent_text="0.00%"),)),
+        Settings(root=Path(".")),
+        1,
+    )
+
+    assert rows[0]["speed"] == "0 KB/s"
+
+
+def test_the_referrer_cell_is_a_plain_link():
+    assert ':href="props.value"' in _REFERRER_SLOT
+    assert 'target="_blank"' in _REFERRER_SLOT
+
+
+def test_the_url_cell_adds_https_to_a_scheme_less_archive_url():
+    """History stores pawchive.pw/...; a bare href would point at the panel."""
+    assert (
+        "props.value.includes('://') ? props.value : 'https://' + props.value"
+        in _URL_SLOT
+    )
+    assert ':href="props.value"' not in _URL_SLOT
 
 
 def test_log_lines_render_urls_as_links_and_escape_html():

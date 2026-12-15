@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..config import Paths, Settings
-from ..records import read_lines
+from ..records import read_lines, split_fields
 from ..urls import Knowledge
 
 # Both engines print progress markers the lane log keeps verbatim:
@@ -33,9 +33,40 @@ _PROGRESS = re.compile(r"^dredge-(yt|gdl)\s+(.+?)\s*$")
 # The tag tells which engine took it when there is no progress marker (megadl
 # writes none): "[00:51:39] [megadl] https://mega.nz/folder/...".
 _LANE_URL = re.compile(r"^\[[^\]]+\]\s+\[([^\]]+)\]\s+(https?://\S+)")
-_FILEHOST_TAGS = {"megadl", "mdrs", "gdown", "filehost"}
-# megatools prints "Name.mp4: 12.34% - 5 bytes of 100 MiB" while it downloads.
-_MEGA_PROGRESS = re.compile(r"^(.+?):\s+[\d.]+%\s+-\s+")
+_FILEHOST_TAGS = {
+    "megadl": "megatools",
+    "mdrs": "mdrs",
+    "gdown": "gdown",
+    "filehost": "filehost",
+}
+# gdown prints the target, then a tqdm bar:
+#   To: E:\Downloads\folder\38.png
+#    20%|██        | 524k/2.57M [00:00<00:01, 1.91MB/s]
+_GDOWN_TO = re.compile(r"^To:\s*(.+)$")
+_GDOWN_BAR = re.compile(
+    r"^\s*(?P<pct>\d{1,3})%\|[^|]*\|\s*"
+    r"(?P<done>[^/\s]+)/(?P<total>[^/\s]+)\s*"
+    r"\[[^\]]*?,\s*(?P<speed>[\d.]+\s*[A-Za-z]+/s)\]"
+)
+# megatools prints
+#   "Name.mp4: 12.34% - 5.0MiB (5242880 bytes) of 100MiB (2.1MiB/s)"
+# while it downloads. The exact downloaded bytes, total and speed are all
+# there, so the panel can show the same percentage and rate as the console.
+_MEGA_SIZE = r"(?:[KMGT]i?B|B)"
+_MEGA_LINE = re.compile(
+    r"^(?P<file>.+?):\s+(?P<pct>[\d.]+)%\s+-\s+"
+    r"(?:[\d.]+\s*" + _MEGA_SIZE + r"\s+)?"
+    r"(?:\((?P<done>\d+) bytes\)|(?P<done_bare>\d+) bytes)\s+of\s+"
+    r"(?P<total>[\d.]+)\s*(?P<total_unit>" + _MEGA_SIZE + r")"
+    r"(?:\s+\((?P<speed>[\d.]+)\s*(?P<speed_unit>" + _MEGA_SIZE + r")/s\))?"
+)
+_SIZE_FACTORS = {
+    "b": 1.0,
+    "kb": 1000.0, "kib": 1024.0,
+    "mb": 1000.0**2, "mib": 1024.0**2,
+    "gb": 1000.0**3, "gib": 1024.0**3,
+    "tb": 1000.0**4, "tib": 1024.0**4,
+}
 # A lane that has not written its log for this long is idle (its last link is
 # still in the file, which is why the panel hides it).
 _LANE_ACTIVE_SECONDS = 120.0
@@ -67,6 +98,23 @@ def number(text: str) -> float:
         return 0.0
 
 
+def _size(value: str, unit: str) -> float:
+    """Bytes from megatools' separate number and unit (``522.8`` + ``KiB``)."""
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return amount * _SIZE_FACTORS.get(str(unit).lower(), 0.0)
+
+
+def _rate(text: str) -> float:
+    """Bytes/s from a tqdm rate such as ``1.91MB/s`` or ``9.8KiB/s``."""
+    match = re.match(r"([\d.]+)\s*([A-Za-z]+)/s", text.strip())
+    if not match:
+        return 0.0
+    return _size(match.group(1), match.group(2))
+
+
 @dataclass(frozen=True)
 class Lane:
     """One lane log, as last written (an idle lane keeps its last link)."""
@@ -80,7 +128,14 @@ class Lane:
     total: float = 0.0
     speed: float = 0.0
     target: str = ""
+    # Full path of the file the engine is writing. ``target`` stays the name
+    # shown in the lane row; the directory column needs the parent to match the
+    # terminal's clickable "lane N" link.
+    target_path: str = ""
     verdict: str = ""
+    # megatools prints its own percentage (e.g. 0.02%); keep it exactly rather
+    # than rounding the byte ratio back to a whole number.
+    percent_text: str = ""
 
     @property
     def percent(self) -> float:
@@ -128,6 +183,28 @@ def _read(path: Path) -> str:
         return ""
 
 
+def _lane_text(path: Path) -> str:
+    """Head + tail of a lane log; gdown folders can make these logs large.
+
+    The URL/tag is at the top and the current target/progress at the bottom, so
+    reading the whole file on every one-second panel refresh is wasted I/O.
+    """
+    try:
+        with path.open("rb") as fh:
+            first = fh.read(4096)
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size <= 4096 + 16384:
+                fh.seek(0)
+                data = fh.read()
+            else:
+                fh.seek(size - 16384)
+                data = first + b"\n" + fh.read()
+    except OSError:
+        return ""
+    return data.decode("utf-8", "replace")
+
+
 def lane_slots(paths: Paths) -> list[int]:
     """Lane numbers that have a log on disk (``max_downloads`` can change)."""
     slots: list[int] = []
@@ -144,21 +221,56 @@ def lane_slots(paths: Paths) -> list[int]:
 
 def read_lane(paths: Paths, slot: int) -> Lane | None:
     """Parse one lane's progress, target and last verdict; ``None`` when empty."""
-    text = _read(paths.lane_log(slot))
+    text = _lane_text(paths.lane_log(slot))
     engine = ""
     url = ""
     megatools_file = ""
+    gdown_file = ""
+    percent_text = ""
     done = total = speed = 0.0
     for line in text.splitlines():
         taken = _LANE_URL.match(line)
         if taken:
             url = taken.group(2)
-            if taken.group(1).lower() in _FILEHOST_TAGS and not engine:
-                engine = "megatools"
+            tag = taken.group(1).lower()
+            if tag in _FILEHOST_TAGS and not engine:
+                engine = _FILEHOST_TAGS[tag]
             continue
-        mega = _MEGA_PROGRESS.match(line)
+        target = _GDOWN_TO.match(line)
+        if target:
+            file = target.group(1).strip()
+            if file != gdown_file:
+                # gdown folder links write one file after another; reset the
+                # bar so the previous file's 100% is not shown for this one.
+                done = total = speed = 0.0
+                percent_text = ""
+            gdown_file = file
+            continue
+        bar = _GDOWN_BAR.match(line)
+        if bar:
+            percent_text = f"{int(bar.group('pct'))}%"
+            done = number(bar.group("done"))
+            total = number(bar.group("total"))
+            speed = _rate(bar.group("speed"))
+            continue
+        mega = _MEGA_LINE.match(line)
         if mega:
-            megatools_file = mega.group(1).strip()
+            file = mega.group("file").strip()
+            if file != megatools_file:
+                # A MEGA folder downloads one file after another; the panel
+                # shows the file currently being written.
+                done = total = speed = 0.0
+                percent_text = ""
+            megatools_file = file
+            percent_text = f"{float(mega.group('pct')):.2f}%"
+            done = float(mega.group("done") or mega.group("done_bare") or 0)
+            total = _size(mega.group("total"), mega.group("total_unit"))
+            if mega.group("speed") is not None:
+                measured = _size(mega.group("speed"), mega.group("speed_unit"))
+                # megatools ends a file with "0 bytes/s"; keep the last real
+                # rate instead of blanking the column while it finalizes.
+                if measured > 0:
+                    speed = measured
             continue
         match = _PROGRESS.match(line)
         if not match:
@@ -173,7 +285,20 @@ def read_lane(paths: Paths, slot: int) -> Lane | None:
             done = number(parts[0]) if parts else 0.0
             speed = number(parts[1]) if len(parts) > 1 else 0.0
             total = number(parts[2]) if len(parts) > 2 else 0.0
-    target = Path(_read(paths.lane_target(slot)).strip()).name or megatools_file
+    # A gallery lane's target file can list every file written so far; the
+    # terminal's "lane N" link follows the last one. Use the same path.
+    target_lines = [
+        line.strip()
+        for line in _read(paths.lane_target(slot)).splitlines()
+        if line.strip()
+    ]
+    lane_target_path = target_lines[-1] if target_lines else ""
+    target_path = lane_target_path or gdown_file
+    target = (
+        Path(lane_target_path).name
+        or (Path(gdown_file).name if gdown_file else "")
+        or megatools_file
+    )
     verdict = _read(paths.lane_result(slot)).strip()
     dest = _read(paths.lane_dest(slot)).strip()
     # A megadl lane has no progress marker and writes no target/verdict until it
@@ -195,7 +320,8 @@ def read_lane(paths: Paths, slot: int) -> Lane | None:
         active = True
     return Lane(
         slot=slot, engine=engine, url=url, active=active, dest=dest, done=done,
-        total=total, speed=speed, target=target, verdict=verdict,
+        total=total, speed=speed, target=target, target_path=target_path,
+        verdict=verdict, percent_text=percent_text,
     )
 
 
@@ -286,9 +412,15 @@ def archive_rows(paths: Paths) -> int:
         return cached[1]
     rows = 0
     try:
-        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
-            for _ in handle:
-                rows += 1
+        # Count newlines in binary chunks: the file is ~26 MB and decoding every
+        # line only to count it costs far more than the answer is worth.
+        tail = b""
+        with path.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                rows += chunk.count(b"\n")
+                tail = chunk[-1:]
+        if tail and tail != b"\n":
+            rows += 1
     except OSError:
         return 0
     _ROW_CACHE[str(path)] = (stamp, rows)
@@ -308,21 +440,46 @@ def archive_last_row(paths: Paths) -> str:
     return ""
 
 
-def load_archive(paths: Paths) -> list[tuple[str, str, str, str, str]]:
-    """``downloads.tsv`` as (time, url, names, sizes, author) tuples, newest first."""
-    rows: list[tuple[str, str, str, str, str]] = []
+def load_archive(paths: Paths) -> list[str]:
+    """``downloads.tsv`` as raw lines, newest first.
+
+    Only the visible page is split into fields: keeping five strings per row
+    cost ~70 MB for a 26 MB file, and the History table shows 30 rows at a
+    time. Search compares the raw line, which also covers the sizes.
+    """
+    rows: list[str] = []
     try:
         with paths.archive.open("r", encoding="utf-8-sig", errors="replace") as handle:
             for line in handle:
-                fields = line.rstrip("\r\n").split("\t")
-                if len(fields) < 2 or not fields[1]:
+                text = line.rstrip("\r\n")
+                first = text.find("\t")
+                if first < 0:
                     continue
-                while len(fields) < 5:
-                    fields.append("")
-                rows.append((fields[0], fields[1], fields[2], fields[3], fields[4]))
+                second = text.find("\t", first + 1)
+                url = text[first + 1:] if second < 0 else text[first + 1:second]
+                if not url:
+                    continue
+                rows.append(text)
     except OSError:
         return []
     return rows
+
+
+def archive_fields(line: str) -> tuple[str, str, str, str, str]:
+    """Split one raw archive line into the five columns the History shows."""
+    fields = line.split("\t")
+    while len(fields) < 5:
+        fields.append("")
+    return fields[0], fields[1], fields[2], fields[3], fields[4]
+
+
+def clipboard_fields(line: str) -> tuple[str, str, str]:
+    """URL, folder and referrer from a clipboard line.
+
+    The panel's Clipboard tab is the only place the third column (the
+    referrer) is shown; queueing a line drops it.
+    """
+    return split_fields(line)
 
 
 def folder_label(line: str, knowledge: Knowledge | None, settings: Settings | None) -> str:
@@ -330,12 +487,13 @@ def folder_label(line: str, knowledge: Knowledge | None, settings: Settings | No
 
     "(default)" / "(porn)" name the destinations from ``dredge.conf``; a line
     with ``URL<TAB>folder`` shows that folder instead (a URL in the suffix is
-    ignored, exactly as Dredge ignores it).
+    ignored, exactly as Dredge ignores it). A clipboard line's third field is
+    the referrer, not part of the folder.
     """
     if settings is None:
         return ""
-    url, _, spec = line.partition("\t")
-    text = spec.strip().strip("\"'").strip()
+    url, spec, _ = split_fields(line)
+    text = spec.strip("\"'").strip()
     if text and "://" not in text:
         return text
     if knowledge is not None:
@@ -360,6 +518,34 @@ def destination_name(path: str, settings: Settings | None) -> str:
         if len(dest.path.parts) > best_parts:
             best_name, best_parts = name, len(dest.path.parts)
     return f"({best_name})" if best_name else target.name
+
+
+def destination_relative(
+    path: str, settings: Settings | None, *, is_file: bool = False
+) -> str:
+    """The download's folder relative to its named destination root.
+
+    ``E:\\Downloads\\Hurry-Workshop\\Yaoyorozu momo1\\38.png`` with a file path
+    becomes ``Hurry-Workshop\\Yaoyorozu momo1``. At the destination root it
+    returns ``(default)`` / ``(porn)``, matching the queue's folder labels.
+    """
+    if not path or settings is None:
+        return ""
+    folder = Path(path).parent if is_file else Path(path)
+    best_name = ""
+    best_parts = -1
+    best_rel: Path | None = None
+    for name, dest in settings.destinations.items():
+        try:
+            rel = folder.relative_to(dest.path)
+        except ValueError:
+            continue
+        if len(dest.path.parts) > best_parts:
+            best_name, best_parts, best_rel = name, len(dest.path.parts), rel
+    if best_rel is None:
+        return folder.name
+    text = str(best_rel)
+    return f"({best_name})" if text in ("", ".") else text
 
 
 def snapshot(paths: Paths) -> Snapshot:

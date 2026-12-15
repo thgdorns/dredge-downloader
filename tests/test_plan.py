@@ -265,6 +265,37 @@ def test_a_recorded_post_that_failed_is_retried_as_a_partial():
     assert plan.urls == [url]
 
 
+def test_a_recorded_post_parked_in_skip_txt_is_retried_as_a_partial():
+    """Locked/partial post: row saved, URL in later.txt, queued for a retry."""
+    url = "https://example.com/post/1234567"
+    keys = {"example.com/post/1234567"}
+    plan = build_plan(
+        [url], seen=keys, failed=set(), skip_always=keys, knowledge=knowledge(),
+    )
+    assert plan.downloaded == 0
+    assert plan.marked_skip == 0
+    assert plan.urls == [url]
+
+
+def test_an_expandable_creator_url_is_relisted_even_when_recorded():
+    """A fanclub/creator row must not block the per-post update expansion."""
+    creator = Knowledge(
+        rules={"fantia.jp": parse_rule(
+            "fantia.jp expand=^/fanclubs/(\\d+)/?$ "
+            "pageurl=https://{host}/fanclubs/{id}/posts?page={page} "
+            "itemlink=/posts/(\\d+) posturl=https://{host}/posts/{id}"
+        )},
+        global_rule=SiteRule(host="*"), mirrors=MirrorTable(),
+    )
+    url = "https://fantia.jp/fanclubs/7"
+    plan = build_plan(
+        [url], seen={"fantia.jp/fanclubs/7"}, failed=set(), skip_always=set(),
+        knowledge=creator,
+    )
+    assert plan.urls == [url]
+    assert plan.downloaded == 0
+
+
 def test_duplicate_lines_are_kept_once_in_order():
     plan = build_plan(
         ["https://example.com/b", "https://example.com/a/", "https://www.example.com/a"],
@@ -328,6 +359,43 @@ def test_the_same_url_with_two_destinations_is_one_line():
     )
     assert plan.urls == ["https://example.com/a\tfirst"]
     assert plan.duplicates == 1
+
+
+def test_a_later_destination_upgrades_its_plain_duplicate():
+    """A plain copy first must not hide the author folder on a second line."""
+    plain_first = build_plan(
+        [
+            "https://example.com/a",
+            "https://example.com/a\tSome Author",
+        ],
+        seen=set(), failed=set(), skip_always=set(), knowledge=knowledge(),
+    )
+    assert plain_first.urls == ["https://example.com/a\tSome Author"]
+    assert plain_first.duplicates == 1
+
+    destination_first = build_plan(
+        [
+            "https://example.com/a\tSome Author",
+            "https://example.com/a",
+        ],
+        seen=set(), failed=set(), skip_always=set(), knowledge=knowledge(),
+    )
+    assert destination_first.urls == ["https://example.com/a\tSome Author"]
+
+
+def test_a_plain_retry_uses_the_failed_lines_destination():
+    """A copied URL with no folder retries the author folder from fail.txt."""
+    plan = build_plan(
+        ["https://example.com/a"],
+        seen={"https://example.com/a"},
+        failed={"https://example.com/a"},
+        skip_always=set(),
+        knowledge=knowledge(),
+        failed_specs={"https://example.com/a": "Hurry-Workshop"},
+    )
+
+    assert plan.urls == ["https://example.com/a\tHurry-Workshop"]
+    assert plan.downloaded == 0
 
 
 def test_the_destination_is_not_part_of_the_archive_key():

@@ -34,3 +34,19 @@ def test_a_stored_mega_key_still_matches_its_keyless_seen_key(tmp_path):
 
     assert "mega.nz/file/abc#KEY" in seen      # the stored row as-is
     assert "mega.nz/file/abc" in seen           # the duplicate key
+
+
+def test_a_manual_note_round_trips_in_the_sixth_column():
+    from dredge.archive import format_row
+
+    row = Row(
+        "2026-01-01 00:00:00", "example.com/a", (), (), "Author",
+        "Marked as done by the user",
+    )
+    line = format_row(row)
+
+    assert line.split("\t")[5] == "Marked as done by the user"
+    assert parse_row(line) == row
+    assert format_row(parse_row(
+        "2026-01-01 00:00:00\texample.com/a\tA.mp4\t10\tAuthor"
+    )) == "2026-01-01 00:00:00\texample.com/a\tA.mp4\t10\tAuthor"

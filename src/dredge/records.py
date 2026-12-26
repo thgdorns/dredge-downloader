@@ -10,7 +10,7 @@ import contextlib
 import os
 import sys
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from .urls import Knowledge
@@ -82,6 +82,11 @@ def split_fields(line: str) -> tuple[str, str, str]:
     destination = parts[1].strip() if len(parts) > 1 else ""
     extra = parts[2].strip() if len(parts) > 2 else ""
     return url, destination, extra
+
+
+def line_url(line: str) -> str:
+    """The URL part of a record line, without destination/referrer columns."""
+    return line.partition("\t")[0].strip()
 
 
 def clipboard_queue_line(line: str) -> str:
@@ -157,6 +162,35 @@ def append_unique_lines(path: str | Path, lines: Iterable[str]) -> int:
     return len(fresh)
 
 
+def append_unique_url_lines(path: str | Path, lines: Iterable[str]) -> int:
+    """Append lines whose URL the file does not already hold; returns the count.
+
+    Duplicate checks use the URL column only: the same link with a different
+    folder or referrer is still one link.
+    """
+    keep: list[str] = []
+    batch: set[str] = set()
+    for line in lines:
+        text = line.strip()
+        url = line_url(text)
+        if not url or url in batch:
+            continue
+        batch.add(url)
+        keep.append(text)
+    if not keep:
+        return 0
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with _locked(p):
+        existing = {line_url(line) for line in read_lines(p)}
+        fresh = [line for line in keep if line_url(line) not in existing]
+        if fresh:
+            with p.open("a", encoding=_UTF8, newline="") as fh:
+                for line in fresh:
+                    fh.write(line + "\r\n")
+    return len(fresh)
+
+
 def remove_lines(path: str | Path, lines: Iterable[str]) -> bool:
     """Remove exact lines under the writer lock; ``False`` if none were there.
 
@@ -176,6 +210,53 @@ def remove_lines(path: str | Path, lines: Iterable[str]) -> bool:
             return False
         _write_unlocked(p, "".join(line + "\r\n" for line in kept))
         return True
+
+
+def replace_line(path: str | Path, old_line: str, new_line: str) -> bool:
+    """Replace one exact line under the writer lock; ``False`` when absent.
+
+    Reads and rewrites while holding the same lock the engine's appends use, so
+    a line appended concurrently is kept rather than overwritten. Tabs are
+    allowed in ``new_line`` (the destination/folder column); line breaks and an
+    empty result are refused.
+    """
+    p = Path(path)
+    old = old_line.strip()
+    new = new_line.strip()
+    if not old or not new or "\r" in new or "\n" in new:
+        return False
+    with _locked(p):
+        if not p.exists():
+            return False
+        current = read_lines(p)
+        try:
+            index = current.index(old)
+        except ValueError:
+            return False
+        if current[index] != new:
+            current[index] = new
+            _write_unlocked(p, "".join(line + "\r\n" for line in current))
+        return True
+
+
+def sort_lines(
+    path: str | Path, *, key: Callable[[str], object] | None = None
+) -> int:
+    """Sort a record file in place under the writer lock.
+
+    The read, sort and rewrite happen under one lock, so a line appended by
+    clipboard capture while the sort runs waits for the lock and is kept.
+    Returns the number of lines in the file after sorting.
+    """
+    p = Path(path)
+    with _locked(p):
+        if not p.exists():
+            return 0
+        current = read_lines(p)
+        ordered = sorted(current, key=key)
+        if ordered != current:
+            _write_unlocked(p, "".join(line + "\r\n" for line in ordered))
+        return len(ordered)
 
 
 def load_set(path: str | Path) -> set[str]:

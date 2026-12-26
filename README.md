@@ -63,8 +63,11 @@ the boring parts around them:
   fails or produces nothing.
 - **Fast creator expansion** - lists creator/profile pages into per-item URLs
   first instead of crawling and downloading every post in one run.
-- **Deduplication before work starts** - filters against the archive and
-  failure/parked records before dispatching to an engine.
+- **Duplicate checks** - records check (on by default, saved in `dredge.conf`
+  so it persists across restarts) filters clipboard links against
+  queue/fail/offline/later and the archive when queueing; the Queue tab also has
+  a background remove-duplicates action. Pass planning does not drop duplicate
+  queue lines.
 - **Engine-native options** - cookies, filters, naming, retries and templates
   are passed through engine flags and config; Dredge does not reimplement them.
 - **Outcome classification** - reads engine output to tell success from pending,

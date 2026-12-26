@@ -57,9 +57,63 @@ def test_extract_links_drops_the_fragmentless_copy_of_a_fragment_link():
     ]
 
 
+def test_extract_links_accepts_bare_domains_and_adds_https():
+    text = (
+        "look mega.nz/folder/rUtWgSyT#key). and "
+        "mediafire.com/folder/kyd995ipbxa7i, mailto:nope@example.com"
+    )
+
+    assert scan.extract_links(text) == [
+        "https://mega.nz/folder/rUtWgSyT#key",
+        "https://mediafire.com/folder/kyd995ipbxa7i",
+    ]
+
+
+def test_extract_links_keeps_a_fragment_after_a_bare_anchor_text():
+    text = (
+        '<p><a href="https://mega.nz/file/OVxknYzY" target="_blank">'
+        "mega.nz/file/OVxknYzY</a>#FiR_HIJqwxHPz5xOOr4BfAr2x_hNQyVTaVnKIq8eVEk</p>"
+    )
+
+    assert scan.extract_links(text) == [
+        "https://mega.nz/file/OVxknYzY#FiR_HIJqwxHPz5xOOr4BfAr2x_hNQyVTaVnKIq8eVEk",
+    ]
+
+
+def test_bare_links_in_json_and_description_are_staged(tmp_path):
+    paths = root(tmp_path)
+    dest = tmp_path / "dest"
+    folder = dest / "creator" / "1"
+    folder.mkdir(parents=True)
+    sidecar = folder / "photo.jpg.json"
+    sidecar.write_text(
+        json.dumps({"content": "<p>mega.nz/folder/abc#key</p>"}),
+        encoding="utf-8",
+    )
+    description = folder / "post.description"
+    description.write_text(
+        "Post mediafire.com/folder/xyz\n", encoding="utf-8"
+    )
+
+    result = scan.consume(
+        paths, [(sidecar, True), (description, True)],
+        dest_root=dest, referrer="https://example.com/post/1",
+        remove=lambda _paths: (0, []),
+    )
+
+    assert result.scanned == 2
+    assert result.links == 2
+    relative = str(Path("creator") / "1")
+    assert set(paths.clipboard.read_text(encoding="utf-8").splitlines()) == {
+        f"https://mega.nz/folder/abc#key\t{relative}\thttps://example.com/post/1",
+        f"https://mediafire.com/folder/xyz\t{relative}\thttps://example.com/post/1",
+    }
+
+
 def test_json_body_reads_content_or_description():
     assert scan.json_body('{"content": "<p>one</p>"}') == "<p>one</p>"
     assert scan.json_body('{"description": "two"}') == "two"
+    assert scan.json_body('{"comment": "<p>three</p>"}') == "<p>three</p>"
     assert scan.json_body('{"attachments": [{"url": "https://x/a.jpg"}]}') is None
     assert scan.json_body("not json") is None
 
@@ -79,6 +133,30 @@ def test_json_dump_bodies_reads_post_content_not_attachments():
 
     assert scan.json_dump_bodies(dump) == ["<p>https://example.com/a</p>"]
     assert scan.json_dump_bodies("no json here") == []
+
+
+def test_json_dump_folder_reads_the_kemono_creator_and_post_id():
+    dump = (
+        "[pawchive][warning] 139612144: Incomplete/Missing file import\n"
+        + json.dumps([
+            [2, {
+                "id": "139612144",
+                "category": "pawchive",
+                "username": "7pupu",
+                "content": "<p>https://mega.nz/file/x</p>",
+            }],
+            [3, {"id": "139612144", "category": "pawchive",
+                 "url": "https://file.pawchive.pw/a.jpg"}],
+        ])
+    )
+
+    assert scan.json_dump_folder(dump) == "7pupu\\139612144"
+    other = json.dumps([[2, {
+        "id": "1", "category": "twitter", "username": "x",
+        "content": "<p>https://example.com/a</p>",
+    }]])
+    assert scan.json_dump_folder(other) == ""
+    assert scan.json_dump_folder("no json here") == ""
 
 
 def test_consume_bodies_stages_links_without_a_sidecar(tmp_path):

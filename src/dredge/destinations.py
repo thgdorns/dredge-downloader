@@ -6,8 +6,10 @@ the ``destination_default`` destination.
 A file-hosting link names a file, not a creator, so it is written into
 ``<destination>/<folder>`` instead of loose in the destination root. The folder
 comes from a ``folder=`` regex in ``sites.txt`` or from a path segment that reads
-as a name. MEGA folder links carry the name in encrypted attributes; this port
-falls back to the folder id (the legacy script decrypts it - see README).
+as a name. A MEGA folder link's root name comes from megatools' ``dl --list``
+listing in the worker: it is placed at ``<queue destination>/<root name>
+[<handle>]`` (inside the post folder a sidecar came from), falling back to the
+queue destination when the listing fails.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from urllib.parse import unquote
 from .config import Destination, Settings
 from .urls import Knowledge, host
 
-_UNSAFE = re.compile(r'[\\/:*?"<>|]')
+_UNSAFE = re.compile(r'[\x00-\x1f\\/:*?"<>|]')
 _SKIP_SEGMENTS = {
     "folder", "folders", "dir", "file", "files", "d", "l", "f", "view",
     "download", "archive", "public", "share", "s", "u",
@@ -29,14 +31,14 @@ _SKIP_SEGMENTS = {
 
 
 def load_domains(path: str | Path) -> tuple[str, ...]:
-    """One domain per line, ``#`` comments ignored."""
+    """One domain per line, ``#`` comments (including inline) ignored."""
     p = Path(path)
     if not p.exists():
         return ()
     out = []
     for line in p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        text = line.strip().lower()
-        if text and not text.startswith("#"):
+        text = line.split("#", 1)[0].strip().lower()
+        if text:
             out.append(text.removeprefix("www."))
     return tuple(out)
 
@@ -95,7 +97,155 @@ def filehost_folder(
 
 
 def _clean(name: str) -> str:
-    return _UNSAFE.sub("_", name).strip().rstrip(".")
+    return _UNSAFE.sub("_", name).strip().rstrip(" .")
+
+
+_MEGA_HOST = r"(?:www\.)?mega(?:\.co\.nz|\.nz|\.io|\.app)"
+_MEGA_FOLDER_PATH = re.compile(
+    rf"(?i)^https?://{_MEGA_HOST}/folder/"
+    r"([a-z0-9_-]{8})#([a-z0-9_-]{22})(?:/(folder|file)/([a-z0-9_-]{8}))?/?$"
+)
+_MEGA_LIST_LINE = re.compile(
+    r"(?i)^(?:https?://)?(?:www\.)?mega(?:\.co\.nz|\.nz|\.app)/folder/"
+    r"([a-z0-9_-]{8})#([a-z0-9_-]{22})(?:/folder/([a-z0-9_-]{8}))?\s+(.+)$"
+)
+_MEGA_ENTRY_LINE = re.compile(
+    rf"(?i)^(https?://{_MEGA_HOST}/(?:folder|file)/\S+)\s+(.+?)\s*$"
+)
+_MEGA_LEGACY_FOLDER = re.compile(
+    r"(?i)\?_escaped_fragment_=F![a-z0-9_-]{8}![a-z0-9_-]{22}(?![a-z0-9_-])"
+)
+_WINDOWS_RESERVED = re.compile(
+    r"(?i)^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$"
+)
+
+
+def mega_link_parts(url: str) -> tuple[str, str, str, str] | None:
+    """``(root handle, root key, child kind, child handle)`` for a MEGA link.
+
+    ``child kind`` is ``""`` for the root folder link, ``"folder"`` for a
+    selected subfolder and ``"file"`` for a single file inside the folder.
+    Standalone ``/file/<handle>#<key>`` links and legacy ``#F!`` folder links
+    return ``None`` because they carry no folder-relative child path.
+    """
+    text = (url or "").strip()
+    match = _MEGA_FOLDER_PATH.match(text)
+    if match:
+        return (
+            match.group(1),
+            match.group(2),
+            (match.group(3) or "").lower(),
+            match.group(4) or "",
+        )
+    return None
+
+
+def mega_listing_entries(text: str) -> list[tuple[str, str]]:
+    """``(link, path)`` rows from ``megatools dl --list`` output."""
+    rows: list[tuple[str, str]] = []
+    for raw in (text or "").splitlines():
+        match = _MEGA_ENTRY_LINE.match(raw.strip())
+        if match:
+            rows.append((match.group(1), match.group(2).strip()))
+    return rows
+
+
+def is_mega_folder_link(url: str) -> bool:
+    """True for a public MEGA folder link with its 8-char handle and 22-char key.
+
+    A file link nested under a folder (``/folder/...#key/file/<handle>``) is a
+    single-file link, not a folder link, even though it carries the folder's
+    handle and key.
+    """
+    parts = mega_link_parts(url or "")
+    if parts is not None:
+        return parts[2] != "file"
+    return bool(_MEGA_LEGACY_FOLDER.search(url or "")) or bool(
+        re.search(
+            r"(?i)#F![a-z0-9_-]{8}![a-z0-9_-]{22}(?![a-z0-9_-])", url or ""
+        )
+    )
+
+
+def mega_folder_name(text: str) -> tuple[str, str] | None:
+    """``(root folder name, handle)`` from ``megatools dl --list`` output.
+
+    The listing starts with the opened folder itself: ``<link> <name>/``.
+    With a subfolder link megatools rebases the tree, so that first folder line
+    names the selected folder and its ``/folder/<handle>`` gives the subfolder
+    handle. Nested folder lines contain a path and are ignored here.
+    """
+    for raw in text.splitlines():
+        match = _MEGA_LIST_LINE.match(raw.strip())
+        if not match:
+            continue
+        path = match.group(4).strip()
+        if not path.endswith("/"):
+            continue
+        title = path[:-1].strip()
+        if not title or "/" in title:
+            continue
+        return title, match.group(3) or match.group(1)
+    return None
+
+
+def mega_folder_dir(name: str, handle: str) -> str:
+    """The Windows-safe folder name for a MEGA folder: ``<root> [<handle>]``."""
+    leaf = _clean(name)
+    if not leaf or leaf in (".", ".."):
+        return ""
+    if _WINDOWS_RESERVED.match(leaf):
+        leaf = "_" + leaf
+    if len(leaf) > 180:
+        leaf = leaf[:180].rstrip(" .")
+    if not leaf:
+        return ""
+    return f"{leaf} [{handle}]"
+
+
+def mega_folder_path(
+    dest_root: str | Path,
+    base_dest: str | Path | None,
+    name: str,
+    handle: str,
+    subpath: str = "",
+) -> Path | None:
+    """``<queue destination>/<root name> [<handle>][/<subpath>]`` for MEGA.
+
+    The new folder always goes inside the queue line's destination, so a link
+    scanned from a sidecar stays in the post subfolder where its ``.json`` or
+    ``.description`` came from (``Author\\PostId\\<root name> [<handle>]``).
+    Without an override it lands directly under the named destination; an
+    absolute override is used as the parent folder. ``subpath`` is the folder
+    path below the root folder (``2022_04/nested``) and is cleaned segment by
+    segment. A destination that already ends with these exact segments is kept
+    as it is, so a probed clipboard line carrying the server directory is not
+    nested a second time.
+    """
+    leaf = mega_folder_dir(name, handle)
+    if not leaf:
+        return None
+    parts = [leaf]
+    for segment in _PATH_SPLIT.split(subpath or ""):
+        segment = segment.strip()
+        if not segment or segment in (".", ".."):
+            continue
+        cleaned = _clean(segment)
+        if not cleaned:
+            continue
+        if _WINDOWS_RESERVED.match(cleaned):
+            cleaned = "_" + cleaned
+        if len(cleaned) > 180:
+            cleaned = cleaned[:180].rstrip(" .")
+        if cleaned:
+            parts.append(cleaned)
+    root = Path(dest_root)
+    root_parts = [part.casefold() for part in root.parts]
+    wanted = [part.casefold() for part in parts]
+    for size in range(len(parts), 0, -1):
+        if len(root_parts) >= size and root_parts[-size:] == wanted[:size]:
+            return root.joinpath(*parts[size:])
+    return root.joinpath(*parts)
 
 
 # A queue line's destination may name a subpath ("author\post"), not just one

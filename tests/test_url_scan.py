@@ -172,7 +172,7 @@ def test_one_row_per_value_with_every_source(tmp_path):
     assert 'class="author"' in text
 
 
-def test_file_host_links_are_queued_into_their_folder(tmp_path):
+def test_file_host_links_are_staged_in_clipboard_into_their_folder(tmp_path):
     module = load()
     downloads = tmp_path / "downloads"
     (downloads / "author" / "123456").mkdir(parents=True)
@@ -186,10 +186,11 @@ def test_file_host_links_are_queued_into_their_folder(tmp_path):
         "--keep-metadata", "--no-open", "-q",
     ])
 
-    queue = tmp_path / "data" / "queue.txt"
-    queued = queue.read_text(encoding="utf-8").splitlines()
+    assert not (tmp_path / "data" / "queue.txt").exists()
+    clipboard = tmp_path / "data" / "clipboard.txt"
+    staged = clipboard.read_text(encoding="utf-8").splitlines()
     folder = downloads / "author"
-    assert queued == [
+    assert staged == [
         f"https://drive.google.com/file/d/abc/view\t{folder}",
         f"https://mega.nz/file/xyz#key\t{folder}",
     ]
@@ -214,21 +215,22 @@ def test_no_queue_keeps_the_file_host_links_in_the_report(tmp_path):
     ])
 
     assert not (tmp_path / "data" / "queue.txt").exists()
+    assert not (tmp_path / "data" / "clipboard.txt").exists()
     report = (tmp_path / "reports" / "url-scan.html").read_text(
         encoding="utf-8")
     assert "drive.google.com/file/d/abc/view" in report
 
 
-def test_a_link_already_queued_is_not_added_twice(tmp_path):
+def test_a_link_already_in_clipboard_is_not_added_twice(tmp_path):
     module = load()
     downloads = tmp_path / "downloads"
     downloads.mkdir()
     (downloads / "a.jpg.json").write_text(json.dumps({
         "content": "<p>https://mega.nz/file/xyz#key</p>",
     }), encoding="utf-8")
-    queue = tmp_path / "data" / "queue.txt"
-    queue.parent.mkdir(parents=True)
-    queue.write_text(
+    clipboard = tmp_path / "data" / "clipboard.txt"
+    clipboard.parent.mkdir(parents=True)
+    clipboard.write_text(
         "https://mega.nz/file/xyz#key\tG:\\somewhere\r\n",
         encoding="utf-8",
         newline="",
@@ -239,6 +241,6 @@ def test_a_link_already_queued_is_not_added_twice(tmp_path):
         "--keep-metadata", "--no-open", "-q",
     ])
 
-    assert queue.read_text(encoding="utf-8").splitlines() == [
+    assert clipboard.read_text(encoding="utf-8").splitlines() == [
         "https://mega.nz/file/xyz#key\tG:\\somewhere"
     ]

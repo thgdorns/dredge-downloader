@@ -227,6 +227,16 @@ engines see it).
   link.
 - Same backend and the same `acheron`/`mikoto`/`hime` CDN as iwara.tv, so the
   same 403/private behaviour applies to individual videos.
+- **Profile links are expanded through the JSON API**, not crawled as one
+  gallery-dl playlist: `expand=` matches `/profile/<user>` and
+  `/profile/<user>/videos`, `profileurl=`/`profilekey=` look up the user UUID on
+  `apiq.iwara.tv`, and `listurl=`/`listkey=` page `/videos?user=<uuid>` (50 per
+  page, starting at page 0) into one `/video/<id>` URL per item. The API needs
+  `X-Site: www.iwara.ai` and `Referer: https://www.iwara.ai/` (`apiheaders=`).
+  The worker stages the new item URLs in `queue-requeue.txt` and returns
+  `OK|expanded`, so the profile line leaves `queue.txt` without an archive row.
+- `id=` matches the 14-character video id, so `/video/<id>` and
+  `/video/<id>/<slug>` stored rows are the same download.
 - `workarounds.json` → `yt-iwara-ai` watches for yt-dlp learning the host; the
   day it does, the pin becomes `engine=yt-dlp`.
 
@@ -243,11 +253,54 @@ engines see it).
 ## MEGA - mega.nz / mega.io
 
 - `engine=megadl` (megatools). Public links need no login.
+- **Account login lives in `mega.ini` at the runtime root**, written by
+  Options -> Site-specific -> MEGA (`save_mega_login`/`read_mega_login`).
+  megatools reads it from its working directory (`paths.root`), so Worker no
+  longer passes `--ignore-config-file` (that flag came from the first
+  megatools invocation, `80a39ac`); without `mega.ini` public links stay
+  anonymous, and `--no-ask-password` still keeps a lane from prompting.
+  Use megatools **1.12.3+**: 1.12.0 (2026-05) modernised the protocol for the
+  current mega.nz accounts (`^!keys`, v2 signup), and 1.12.1 added 2FA codes
+  and `passwd`; older 1.11.5 fails login on new accounts. The startup engine
+  update installs the latest win64 zip from xff.cz when it is newer.
+- **megatools folder `dl` is skip-existing, not move-aside.** megatools 1.12
+  continues after `ERROR: File already exists at <path>`, skips the existing
+  file, downloads the missing ones and exits 1 because of the conflict. That
+  is the engine's own no-overwrite behaviour: Worker keeps the existing files
+  and records them (plus the newly written files) in the row, and accepts the
+  conflict-only exit 1 as success. It must never rename files aside and
+  rerun the folder - the retry's fresh files became the next run's conflicts
+  and ping-ponged `01 (1).png` ... `01 (21).png` every ~3 minutes. Only a
+  single-file link is retried at a free name, bounded by
+  `_AUTO_RENAME_WATCHDOG` (3 attempts) with a watchdog line on exhaustion.
+- **A wrong decryption key is INVALID, never OFFLINE; a multi-top folder is
+  OFFLINE.** megatools 1.12.3 reports a file whose `#key` does not decrypt as
+  `Invalid key` and a full folder download as `Nothing in the folder ... could
+  be read (wrong key in the link?)`; those park the link in fail.txt with a
+  wrong-key lane message. A folder that prints `EXP folder fs has multiple
+  toplevel nodes? Weird!` is gone/unreadable (browser says offline), even
+  though megatools also warns `malformed attributes` for the skipped nodes, so
+  that answer sets `_gone` and moves the link to offline.txt.
+- **A rejected login is FAILED, not OFFLINE.** `Can't login to mega.nz: API
+  call 'us' failed: Server returned error ENOENT` shares the ENOENT wording
+  with the node-gone answer below, so the worker checks for the login error
+  first and leaves the link retryable; fix the credentials in the panel.
 - A `/file/<id>#<key>` link is one file and stays flat in the destination.
-  A `/folder/<id>#<key>` link keeps megatools' default: the contents go directly
-  into the destination. To give it an author, put a destination on the queue
-  line (`URL<TAB>Author`), so the files land in `<dest>\<Author>\`. Without one
-  they go into the destination root.
+  A `/folder/<id>#<key>` link is named from MEGA before download: Worker runs
+  metadata-only `megatools dl --list --no-ask-password <link>` (same cwd and
+  `mega.ini` as the download), reads the first `<link> <name>/` line and writes
+  to `<queue destination>\<root name> [<handle>]\`. The new folder always
+  goes inside the queue line's destination: a link scanned from a sidecar's
+  `.json` or `.description` in `Author\PostId` stays there as
+  `Author\PostId\<root name> [<handle>]`, and `Hurry-Workshop\176199106`
+  becomes `Hurry-Workshop\176199106\<root name> [<handle>]`. With no override
+  it lands at `<dest>\<root name> [<handle>]`. The handle suffix prevents two
+  folders with the same server name from colliding. If listing fails (wrong
+  key, login, quota, timeout) or yields no usable name, Worker logs
+  `[mega-name] ... - keeping current destination`, leaves classification to
+  the real download, and keeps the queue destination unchanged (the older
+  author/handle naming). A subfolder link uses the selected folder's name and
+  handle.
 - **Transfer quota is per IP and resets**: megatools sleeps for minutes per
   chunk after a 509, which would hold a lane. The worker stops the process and
   records `FAILED`, so a later run retries.
@@ -256,13 +309,23 @@ engines see it).
   broken; no retry can fix it, so the worker answers `OFFLINE` (offline.txt).
   `megadl` words it as a download failure, which is why it used to sit in
   fail.txt forever.
+- **MEGA `g` object errors and `EBLOCKED`.** megatools 1.12.3 turns the API's
+  object-form `ETOOMANY` (`{"err": -6, ...}` on a public file `g` call, which
+  the SDK calls a download-context ToS block) into `Can't determine file size`;
+  both that and `EBLOCKED` are permanent unavailable links, so Worker sets
+  `_gone` and they go to offline.txt. The panel's `check mega offline` probe
+  uses `dl --list`, treats those plus ENOENT and `multiple toplevel nodes` as
+  offline, and leaves wrong-key responses (`malformed attributes` without the
+  multi-top error / `wrong key`) as unknown so a bad key is never moved to
+  offline.txt.
 - **Three MEGA answers that look alike but are not** (checked with a live
   folder by changing its key):
 
   | message | meaning | verdict |
   |---|---|---|
-  | `invalid Mega download link` | no key, or a key that is not 22 chars - never reaches MEGA | `INVALID` → later.txt |
-  | `Skipping FS node … malformed attributes` | the folder answered, the **key is wrong** | `INVALID` → later.txt |
+  | `invalid Mega download link` | no key, or a key that is not 22 chars - never reaches MEGA | `INVALID` → fail.txt |
+  | `Skipping FS node … malformed attributes` | the folder answered, the **key is wrong** | `INVALID` → fail.txt |
+  | `EXP folder fs has multiple toplevel nodes? Weird!` | the folder is gone/unreadable (browser says offline) | `OFFLINE` → offline.txt |
   | `API call 'f'/'g' failed: ENOENT` | the node is **gone** | `OFFLINE` → offline.txt |
 
   So a wrong key is never mistaken for a dead folder. A public sample can be
@@ -340,6 +403,13 @@ engines see it).
   (`cookiedrop=`).
 - JS challenges need node (or deno); without one, some formats are missing.
 - `--write-description` (`yt=`) stores the description next to the video.
+- **Playlists and channel links are expanded, not downloaded as one crawl.**
+  `list=` matches `/playlist`, `/@handle` with its videos/shorts/streams/live/
+  playlists tabs, `/channel/<id>`, `/c/<name>` and `/user/<name>` (with optional
+  tabs). yt-dlp's flat listing returns the item URLs in seconds; the worker
+  stages them in `queue-requeue.txt` with `OK|expanded` and the next pass
+  downloads them individually. Single videos (`/watch?v=`, `/shorts/<id>`,
+  `/live/<id>`) do not match and keep the normal download path.
 - `workarounds.json` → `yt-native-youtube` and `yt-st-cookies` track the two
   downloader/cookie workarounds.
 
@@ -394,25 +464,20 @@ engines see it).
   extractor; the generic tier reads the page and exposes 480p/720p/1080p MP4
   plus the full description. There is no `engine=` pin, because a pin skips the
   generic tier and the dedicated tier has no extractor for this host.
-- `--write-description` writes `<site>/<title>.description`, and `tpl=` puts
-  every video in `n.sfw.video/`.
-- **The library follows the default destination**, like every site without a
-  `dest=`: `G:\Downloads\n.sfw.video`, or `D:\Downloads\n.sfw.video` when the
-  drive fallback moves the default destination because G: is low. There is no
-  site-specific destination, so nothing here has to be kept in sync when the
-  fallback switches drives.
+- `--write-description` writes `<title>.description` beside the video.
+- **The library is its own named destination**, not a folder template: `dest=n.sfw.video` in `sites.txt` selects `[dest:n.sfw.video]` from `dredge.conf` (`E:\Downloads\n.sfw.video`, layout `flat`). It is listed among the custom destinations in the web panel's Options → Storage subtab, and the destination's sites are managed in the Site destinations subtab. Because it sits on the default destination's drive, the drive fallback moves it with the same tree (`G:\Downloads\n.sfw.video`, `D:\Downloads\n.sfw.video`).
 - **`-S res` is required.** The generic extractor marks the LQ rendition
   `quality=1`; yt-dlp's default `b` then picks LQ. Sorting by resolution picks
   1080p (480/720/1080 carry real heights).
 - **One flat folder per drive for now; author subfolders are the planned
-  layout.** `tpl` has no `%(uploader)s`, so a video and its `.description` sit
-  side by side in `n.sfw.video/`, on `G:` and on `D:` alike. The author is not
+  layout.** With no `%(uploader)s` template, a video and its `.description` sit
+  side by side in `n.sfw.video/`, on every drive alike. The author is not
   exposed to the engine: the page has a `block-user` block linking to
   `/members/<id>/` (for example `ratzy`), but the generic extractor leaves
   `uploader` empty. When a dedicated extractor exposes the author, add
-  `%(uploader)s/` — the display name, not the handle — to the template and file
-  the existing videos into those folders, inside each drive; never move files
-  between drives to do it. `workarounds.json` → `nsfw-video-generic` watches
+  `%(uploader)s/` — the display name, not the handle — to the destination's
+  template and file the existing videos into those folders, inside each drive;
+  never move files between drives to do it. `workarounds.json` → `nsfw-video-generic` watches
   for that extractor.
 - `workarounds.json` → `yt-generic-quality` watches the quality labelling that
   makes `-S res` necessary.
@@ -508,9 +573,14 @@ engines see it).
   copies. Retrying a recorded partial keeps its skip line as the marker until a
   complete retry clears it, and the archive fold grows the same post row with
   the newly unlocked files.
-- **Do not add gallery-dl's own archive for this flow.** `downloads.tsv` is the
-  file record; a retry of a locked/partial post uses the existing row and the
-  files present on disk, while a discarded complete post stays skipped by URL.
+- **A partial retry skips every file already in its downloads.tsv row.**
+  `retryfilter=post_file` makes the worker read the post's row and pass
+  gallery-dl a `--filter` expression excluding its recorded
+  `{post_id}_{file_id}` stems. Files previously downloaded - including ones
+  deleted from disk - stay filtered out at extraction; only files the row does
+  not know are fetched. If the filter removes every file, the retry is a no-op
+  success instead of looking like a text-only post; `downloads.tsv` remains the
+  persistent record.
 - Locked/partial state is URL-level pending state in `later.txt`, not a per-file
   archive. The console/panel retry-skipped action keeps recorded partial rows in
   `later.txt` while queueing them so the planner retries them with `skip=true`.

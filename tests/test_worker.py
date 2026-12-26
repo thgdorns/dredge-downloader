@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,7 +10,14 @@ from dredge.config import Paths, Settings
 from dredge.engines import Engines
 from dredge.sites import MirrorTable, SiteRule, parse_rule
 from dredge.urls import Knowledge
-from dredge.worker import Worker, _no_formats_extractor, gallery_key, gp_peak_until, peak_ends
+from dredge.worker import (
+    Worker,
+    _existing_file_conflicts,
+    _no_formats_extractor,
+    gallery_key,
+    gp_peak_until,
+    peak_ends,
+)
 
 
 def knowledge(rule: SiteRule | None = None) -> Knowledge:
@@ -285,10 +293,125 @@ def test_eblocked_names_a_link_not_the_ip(tmp_path, monkeypatch):
         archive=tmp_path / 'lane1.archive',
     )
 
-    assert verdict == 'FAILED'
+    assert verdict == 'OFFLINE'
     log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
     assert 'blocked this link' in log
+    assert 'other MEGA links are unaffected' in log
     assert 'blocked this IP' not in log
+
+
+def test_a_mega_missing_size_is_offline(tmp_path, monkeypatch):
+    """megatools 1.12.3 shows MEGA's object-form ETOOMANY as a missing size."""
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        return 1, (
+            "ERROR: Download failed for 'https://mega.nz/file/x#k': "
+            "Can't determine file size"
+        )
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(paths, settings, Engines(megadl='megatools'), knowledge(rule))
+    verdict = worker.download(
+        'https://mega.nz/file/x#k',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'OFFLINE'
+    log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
+    assert 'ETOOMANY' in log
+    assert 'offline.txt' in log
+
+
+def test_a_mega_folder_with_multiple_toplevel_nodes_is_offline(tmp_path, monkeypatch):
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        return 1, (
+            "WARNING: Skipping FS node abc because it has malformed attributes\n"
+            "ERROR: EXP folder fs has multiple toplevel nodes? Weird!"
+        )
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(paths, settings, Engines(megadl='megatools'), knowledge(rule))
+    verdict = worker.download(
+        'https://mega.nz/folder/abc#key',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'OFFLINE'
+    log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
+    assert 'multiple toplevel nodes' in log
+    assert 'offline.txt' in log
+
+
+def test_a_mega_folder_with_unexpected_response_is_offline(tmp_path, monkeypatch):
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        return 1, (
+            "ERROR: Can't open folder 'https://mega.nz/folder/mdJmFZ7J#key': "
+            "API call 'f' failed: Unexpected response"
+        )
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(paths, settings, Engines(megadl='megatools'), knowledge(rule))
+    verdict = worker.download(
+        'https://mega.nz/folder/mdJmFZ7J#key',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'OFFLINE'
+    log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
+    assert 'Unexpected response' in log
+    assert 'offline.txt' in log
+
+
+def test_a_mega_file_with_a_wrong_key_is_invalid_not_offline(tmp_path, monkeypatch):
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        return 1, (
+            "ERROR: Download failed for 'https://mega.nz/file/x#bad': Invalid key"
+        )
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(paths, settings, Engines(megadl='megatools'), knowledge(rule))
+    verdict = worker.download(
+        'https://mega.nz/file/x#bad',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'INVALID|megadl'
+    assert 'wrong key' in (tmp_path / 'lane1.log').read_text(encoding='utf-8')
+
+
+def test_megatools_1_12_existing_file_error_names_the_file(tmp_path):
+    existing = tmp_path / 'clip.mp4'
+    existing.write_bytes(b'old')
+    text = f'ERROR: File already exists at {existing}'
+
+    assert _existing_file_conflicts(text, tmp_path) == [existing]
 
 
 def test_a_wrong_mega_key_is_parked_not_failed(tmp_path, monkeypatch):
@@ -445,6 +568,33 @@ def test_a_throttled_drive_file_is_failed_not_offline(tmp_path, monkeypatch):
 
     verdict = worker.download(
         "https://drive.google.com/file/d/1S2k_njWCvtU0QvPOYmxG-F-YuyPpZTrc/view",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "FAILED"
+
+
+def test_a_drive_folder_404_error_is_failed_not_offline(tmp_path, monkeypatch):
+    """gdown's folder-listing 404 is a permission/throttle answer, not death."""
+    rule = parse_rule("drive.google.com engine=gdown")
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None,
+             stall=None, watch=None):
+        return 1, (
+            "Failed to retrieve folder contents for folder ID: FOLDERID "
+            "(status code 404). You may need to change the permission to "
+            "'Anyone with the link', or have had many accesses."
+        )
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdown="gdown"), knowledge(rule))
+    verdict = worker.download(
+        "https://drive.google.com/drive/folders/FOLDERID?usp=sharing",
         dest=tmp_path / "dest",
         lane_log=tmp_path / "lane1.log",
         result=tmp_path / "lane1.result",
@@ -1354,6 +1504,298 @@ def test_filehost_engine_downloads_into_the_destination(tmp_path, monkeypatch):
     assert not (tmp_path / 'dest' / '~fh-lane1').exists()
 
 
+def test_megadl_lets_megatools_read_mega_ini(tmp_path, monkeypatch):
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+    calls: list[tuple[list[str], object]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        calls.append((list(args), cwd))
+        target = Path(args[args.index('--path') + 1])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / 'clip.mp4').write_bytes(b'x' * 200_000)
+        return 0, ''
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(
+        paths, settings, Engines(megadl='megatools'), knowledge(rule)
+    )
+    verdict = worker.download(
+        'https://mega.nz/file/abc#key',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'OK|megadl'
+    args, cwd = calls[0]
+    assert '--ignore-config-file' not in args
+    assert '--no-ask-password' in args
+    assert cwd == paths.root
+    assert paths.mega_ini.parent == cwd
+
+
+def test_a_mega_login_failure_is_retryable_not_offline(tmp_path, monkeypatch):
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        return 1, (
+            "ERROR: Can't login to mega.nz: API call 'us' failed: "
+            "Server returned error ENOENT"
+        )
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(
+        paths, settings, Engines(megadl='megatools'), knowledge(rule)
+    )
+    verdict = worker.download(
+        'https://mega.nz/file/abc#key',
+        dest=tmp_path / 'dest',
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'FAILED'
+    assert 'MEGA rejected the login from mega.ini' in (
+        tmp_path / 'lane1.log'
+    ).read_text(encoding='utf-8')
+
+
+def test_mega_existing_file_downloads_new_copy_under_a_free_name(
+    tmp_path, monkeypatch
+):
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    dest = tmp_path / 'dest'
+    dest.mkdir()
+    existing = dest / 'clip.mp4'
+    existing.write_bytes(b'old')
+    settings = Settings.load(paths, dest_default=dest, dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        calls.append(list(args))
+        target = Path(args[args.index('--path') + 1])
+        if target.is_dir():
+            out_file = target / 'clip.mp4'
+            if out_file.exists():
+                return 1, (
+                    "ERROR: Download failed for 'https://mega.nz/file/abc#key': "
+                    f"Local file already exists: {out_file}"
+                )
+            out_file.write_bytes(b'n' * 200_000)
+            return 0, ''
+        if target.exists():
+            return 1, (
+                "ERROR: Download failed for 'https://mega.nz/file/abc#key': "
+                f"File already exists: {target}"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b'n' * 200_000)
+        return 0, ''
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(
+        paths, settings, Engines(megadl='megatools'), knowledge(rule)
+    )
+    verdict = worker.download(
+        'https://mega.nz/file/abc#key',
+        dest=dest,
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'OK|megadl'
+    assert len(calls) == 2
+    assert calls[1][calls[1].index('--path') + 1] == str(dest / 'clip (1).mp4')
+    assert existing.read_bytes() == b'old'
+    assert (dest / 'clip (1).mp4').read_bytes() == b'n' * 200_000
+    row = (tmp_path / 'lane1.archive').read_text(encoding='utf-8')
+    assert 'clip (1).mp4' in row
+    assert 'clip.mp4' not in row
+    log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
+    assert '[auto-rename] new copy will be saved as clip (1).mp4' in log
+
+
+def test_mega_folder_existing_files_are_skipped_by_the_engine(
+    tmp_path, monkeypatch
+):
+    """megatools skips existing files, downloads the rest and exits 1.
+
+    Dredge records both the skipped existing files and the new files and
+    concludes the link; it must not move files aside or retry the folder.
+    """
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    dest = tmp_path / 'dest'
+    dest.mkdir()
+    existing = dest / 'clip.mp4'
+    existing.write_bytes(b'old')
+    settings = Settings.load(paths, dest_default=dest, dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        calls.append(list(args))
+        target = Path(args[args.index('--path') + 1])
+        out_file = target / 'clip.mp4'
+        fresh = target / 'new.png'
+        assert out_file.exists()
+        if not fresh.exists():
+            fresh.write_bytes(b'n' * 200_000)
+        return 1, f"ERROR: File already exists at {out_file}"
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(
+        paths, settings, Engines(megadl='megatools'), knowledge(rule)
+    )
+    verdict = worker.download(
+        'https://mega.nz/folder/abc#key',
+        dest=dest,
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'OK|megadl'
+    assert len(calls) == 1
+    assert existing.read_bytes() == b'old'
+    assert not (dest / 'clip (1).mp4').exists()
+    row = (tmp_path / 'lane1.archive').read_text(encoding='utf-8')
+    assert 'clip.mp4' in row and 'new.png' in row
+    log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
+    assert '1 existing file(s) skipped by megatools' in log
+    assert '[auto-rename]' not in log
+
+
+def test_a_mega_folder_of_existing_files_still_concludes_the_link(
+    tmp_path, monkeypatch
+):
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    dest = tmp_path / 'dest'
+    dest.mkdir()
+    existing = dest / 'clip.mp4'
+    existing.write_bytes(b'old')
+    settings = Settings.load(paths, dest_default=dest, dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        calls.append(list(args))
+        target = Path(args[args.index('--path') + 1])
+        return 1, f"ERROR: File already exists at {target / 'clip.mp4'}"
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(
+        paths, settings, Engines(megadl='megatools'), knowledge(rule)
+    )
+    verdict = worker.download(
+        'https://mega.nz/folder/abc#key',
+        dest=dest,
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'OK|megadl'
+    assert len(calls) == 1
+    assert existing.read_bytes() == b'old'
+    assert 'clip.mp4' in (tmp_path / 'lane1.archive').read_text(encoding='utf-8')
+
+
+def test_a_mega_folder_records_existing_files_in_subfolders(tmp_path, monkeypatch):
+    """A folder tree's existing files live below the destination root.
+
+    The single-file direct-child guard must not drop them: that made every
+    pass of a fully downloaded MEGA folder fail and retry forever.
+    """
+    rule = parse_rule("mega.nz engine=megadl")
+    paths = Paths(tmp_path)
+    base = tmp_path / "dest"
+    override = base / "ONIKU123"
+    settings = Settings.load(paths, dest_default=base, dry_run=False)
+    key = "0123456789abcdefghijkl"
+    url = f"https://mega.nz/folder/AbCdEf12#{key}"
+    listing = (
+        f"{url} sample/\n"
+        f"{url}/file/JoMmDbwD sample/WIP/homhikaWIP3.png\n"
+    )
+    expected = override / "sample [AbCdEf12]"
+    existing = expected / "WIP" / "homhikaWIP3.png"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None,
+             stall=None, watch=None):
+        if "--list" in args:
+            return 0, listing
+        assert Path(args[args.index("--path") + 1]) == expected
+        return 1, f"ERROR: File already exists at {existing}"
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(
+        paths, settings, Engines(megadl="megatools"), knowledge(rule),
+    )
+    verdict = worker.download(
+        url,
+        dest=override,
+        base_dest=base,
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|megadl"
+    assert existing.read_bytes() == b"old"
+    log = (tmp_path / "lane1.log").read_text(encoding="utf-8")
+    assert "1 existing file(s) skipped by megatools" in log
+    fields = (tmp_path / "lane1.archive").read_text(encoding="utf-8").strip().split("\t")
+    assert fields[2] == "homhikaWIP3.png"
+
+
+def test_single_file_auto_rename_stops_at_the_watchdog(tmp_path, monkeypatch):
+    rule = parse_rule('mega.nz engine=megadl')
+    paths = Paths(tmp_path)
+    dest = tmp_path / 'dest'
+    dest.mkdir()
+    (dest / 'clip.mp4').write_bytes(b'old')
+    settings = Settings.load(paths, dest_default=dest, dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        calls.append(list(args))
+        target = Path(args[args.index('--path') + 1])
+        conflict = target / 'clip.mp4' if target.is_dir() else target
+        conflict.parent.mkdir(parents=True, exist_ok=True)
+        conflict.write_bytes(b'x')
+        return 1, (
+            "ERROR: Download failed for 'https://mega.nz/file/abc#key': "
+            f"File already exists: {conflict}"
+        )
+
+    monkeypatch.setattr(worker_module, 'run', fake)
+    worker = Worker(
+        paths, settings, Engines(megadl='megatools'), knowledge(rule)
+    )
+    verdict = worker.download(
+        'https://mega.nz/file/abc#key',
+        dest=dest,
+        lane_log=tmp_path / 'lane1.log',
+        result=tmp_path / 'lane1.result',
+        archive=tmp_path / 'lane1.archive',
+    )
+
+    assert verdict == 'FAILED'
+    assert len(calls) == 1 + worker_module._AUTO_RENAME_WATCHDOG
+    log = (tmp_path / 'lane1.log').read_text(encoding='utf-8')
+    assert '[auto-rename watchdog] stopped after 3 retries' in log
+
+
 def test_a_mega_file_link_records_only_its_own_file(tmp_path, monkeypatch):
     """A concurrent lane's file in the destination root is not this link's."""
     rule = parse_rule('mega.nz engine=megadl')
@@ -1511,6 +1953,156 @@ def test_a_mega_folder_uses_megatools_default_layout(tmp_path, monkeypatch):
     assert verdict == "OK|megadl"
     assert targets == [author_dir]
     assert (author_dir / "clip.mp4").exists()
+
+
+def test_a_mega_folder_uses_its_server_name_and_handle(tmp_path, monkeypatch):
+    rule = parse_rule("mega.nz engine=megadl")
+    paths = Paths(tmp_path)
+    base = tmp_path / "dest"
+    override = base / "Hurry-Workshop" / "176199106"
+    settings = Settings.load(paths, dest_default=base, dry_run=False)
+    key = "0123456789abcdefghijkl"
+    url = f"https://mega.nz/folder/AbCdEf12#{key}"
+    listing = (
+        f"https://mega.nz/folder/AbCdEf12#{key} who is she/\n"
+        f"https://mega.nz/folder/AbCdEf12#{key}/file/JoMmDbwD "
+        "who is she/who is she ntl.mp4\n"
+    )
+    calls: list[tuple[list[str], object]] = []
+    expected = override / "who is she [AbCdEf12]"
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None,
+             stall=None, watch=None):
+        calls.append((list(args), cwd))
+        if "--list" in args:
+            assert args[-1] == url
+            return 0, listing
+        target = Path(args[args.index("--path") + 1])
+        assert target == expected
+        (target / "clip.mp4").write_bytes(b"x" * 200_000)
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(
+        paths, settings, Engines(megadl="megatools"), knowledge(rule),
+    )
+    verdict = worker.download(
+        url,
+        dest=override,
+        base_dest=base,
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|megadl"
+    assert (expected / "clip.mp4").exists()
+    assert not (override / "clip.mp4").exists()
+    assert calls[0][0] == ["megatools", "dl", "--list", "--no-ask-password", url]
+    assert calls[0][1] == paths.root
+    log = (tmp_path / "lane1.log").read_text(encoding="utf-8")
+    assert "[mega-name] who is she [AbCdEf12]" in log
+    fields = (tmp_path / "lane1.archive").read_text(encoding="utf-8").strip().split("\t")
+    assert fields[2] == "clip.mp4"
+    assert fields[4] == "Hurry-Workshop\\176199106\\who is she [AbCdEf12]"
+
+
+def test_a_mega_subfolder_uses_the_root_name_and_its_subfolder_path(
+    tmp_path, monkeypatch
+):
+    rule = parse_rule("mega.nz engine=megadl")
+    paths = Paths(tmp_path)
+    base = tmp_path / "dest"
+    override = base / "Hurry-Workshop"
+    settings = Settings.load(paths, dest_default=base, dry_run=False)
+    key = "0123456789abcdefghijkl"
+    root_url = f"https://mega.nz/folder/AbCdEf12#{key}"
+    sub_url = f"{root_url}/folder/Sub12345"
+    root_listing = (
+        f"{root_url} who is she/\n"
+        f"{sub_url} who is she/Extras/\n"
+        f"{root_url}/file/JoMmDbwD who is she/Extras/clip.mp4\n"
+    )
+    sub_listing = (
+        f"{sub_url} Extras/\n"
+        f"{root_url}/file/JoMmDbwD Extras/clip.mp4\n"
+    )
+    calls: list[list[str]] = []
+    expected = override / "who is she [AbCdEf12]" / "Extras"
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None,
+             stall=None, watch=None):
+        calls.append(list(args))
+        if "--list" in args:
+            return 0, (root_listing if args[-1] == root_url else sub_listing)
+        target = Path(args[args.index("--path") + 1])
+        assert target == expected
+        (target / "clip.mp4").write_bytes(b"x" * 200_000)
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(
+        paths, settings, Engines(megadl="megatools"), knowledge(rule),
+    )
+    verdict = worker.download(
+        sub_url,
+        dest=override,
+        base_dest=base,
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|megadl"
+    assert (expected / "clip.mp4").exists()
+    assert calls[0][-1] == sub_url
+    assert calls[1][-1] == root_url
+    assert calls[2][-1] == sub_url
+    fields = (
+        (tmp_path / "lane1.archive").read_text(encoding="utf-8").strip().split("\t")
+    )
+    assert fields[4] == "Hurry-Workshop\\who is she [AbCdEf12]\\Extras"
+
+
+def test_a_mega_folder_keeps_the_queue_destination_when_listing_fails(
+    tmp_path, monkeypatch
+):
+    rule = parse_rule("mega.nz engine=megadl")
+    paths = Paths(tmp_path)
+    base = tmp_path / "dest"
+    override = base / "Hurry-Workshop" / "176199106"
+    settings = Settings.load(paths, dest_default=base, dry_run=False)
+    key = "0123456789abcdefghijkl"
+    url = f"https://mega.nz/folder/AbCdEf12#{key}"
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None,
+             stall=None, watch=None):
+        if "--list" in args:
+            return 1, f"ERROR: Can't list '{url}': Invalid folder key"
+        target = Path(args[args.index("--path") + 1])
+        assert target == override
+        (target / "clip.mp4").write_bytes(b"x" * 200_000)
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(
+        paths, settings, Engines(megadl="megatools"), knowledge(rule),
+    )
+    verdict = worker.download(
+        url,
+        dest=override,
+        base_dest=base,
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|megadl"
+    assert (override / "clip.mp4").exists()
+    log = (tmp_path / "lane1.log").read_text(encoding="utf-8")
+    assert "dl --list failed (exit 1) - keeping current destination" in log
+    fields = (tmp_path / "lane1.archive").read_text(encoding="utf-8").strip().split("\t")
+    assert fields[4] == "Hurry-Workshop\\176199106"
 
 
 def test_gallery_dl_uses_the_ytdlp_display_name_for_the_author_folder(
@@ -1863,6 +2455,9 @@ def test_the_gdown_engine_downloads_into_the_destination(tmp_path, monkeypatch):
     assert argv[0] == "gdown"
     assert argv[1:3] == ["-c", "--retries"]
     assert argv[argv.index("-O") + 1].endswith(os.sep)
+    user_agent = argv[argv.index("--user-agent") + 1]
+    assert user_agent.startswith("Mozilla/5.0")
+    assert "Chrome/39" not in user_agent
     assert (tmp_path / "dest" / "clip.mp4").is_file()
 
 
@@ -2426,6 +3021,45 @@ def test_a_retry_of_a_partial_post_skips_what_is_saved(tmp_path, monkeypatch):
     assert calls[0].index("skip=true") == calls[0].index("-o") + 1
 
 
+def test_a_fantia_retry_filters_recorded_files_from_the_row(
+    tmp_path, monkeypatch
+):
+    """Recorded files stay skipped even after the local copy was deleted."""
+    rule = parse_rule("fantia.jp engine=gdl retryfilter=post_file")
+    paths = Paths(tmp_path)
+    paths.ensure()
+    paths.archive.write_text(
+        "2026-01-01 00:00:00\tfantia.jp/posts/123\t"
+        "123_thumb.jpg;123_45.mp4;123_45.mp4.json\t10;20;30\tauthor\r\n",
+        encoding="utf-8",
+    )
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    verdict = worker.download(
+        "https://fantia.jp/posts/123",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+        retry_partial=True,
+    )
+
+    assert verdict == "OK|gallery-dl"
+    expression = calls[0][calls[0].index("--filter") + 1]
+    assert expression.startswith("str(post_id) + '_' + str(file_id) not in ")
+    assert '"123_thumb"' in expression
+    assert '"123_45"' in expression
+    assert "123_45.mp4.json" not in expression
+    assert "--download-archive" not in calls[0]
+
+
 def test_an_archive_skip_with_files_on_disk_stays_a_success(tmp_path, monkeypatch):
     """Nothing to fix when the skipped files really are there."""
     rule = parse_rule("pawchive.pw engine=gdl")
@@ -2589,6 +3223,118 @@ def test_a_creator_page_is_listed_through_the_api(tmp_path, monkeypatch):
     ]
 
 
+def test_an_iwara_profile_is_expanded_through_the_json_api(tmp_path, monkeypatch):
+    """A profile link lists its videos through apiq.iwara.tv and stages them."""
+    rule = parse_rule(
+        r"iwara.ai keep=all min=0 engine=gdl id=[A-Za-z0-9]{14} "
+        r"expand=^/profile/([^/]+)(?:/videos)?/?$ "
+        r"profileurl=https://apiq.iwara.tv/profile/{user} profilekey=user.id "
+        r"listurl=https://apiq.iwara.tv/videos?user={id}&rating=all&page={page}&limit=2 "
+        r"listkey=results idkey=id itemurl=https://{host}/video/{id} "
+        r"apiheaders=X-Site:www.iwara.ai,Referer:https://www.iwara.ai/"
+    )
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    known = knowledge(rule)
+    seen = records.line_keys(
+        "https://iwara.ai/video/AAAAAAAAAAAAAA/some-slug", known
+    )
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), known, seen=seen)
+    expected_headers = {"X-Site": "www.iwara.ai", "Referer": "https://www.iwara.ai/"}
+    api_calls: list[tuple[str, dict | None]] = []
+
+    def fake_get(url, **kwargs):
+        api_calls.append((url, kwargs.get("headers")))
+        if url == "https://apiq.iwara.tv/profile/punirate":
+            return {"user": {"id": "9fc2465d-5a05-47ac-8f76-1526a702fb2d"}}
+        if "&page=0&" in url:
+            return {"results": [{"id": "AAAAAAAAAAAAAA"}, {"id": "BBBBBBBBBBBBBB"}]}
+        if "&page=1&" in url:
+            return {"results": [{"id": "CCCCCCCCCCCCCC"}]}
+        return None
+
+    monkeypatch.setattr(worker, "_get_json", fake_get)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(worker_module, "run", lambda *a, **k: calls.append(a) or (1, ""))
+
+    verdict = worker.download(
+        "https://www.iwara.ai/profile/punirate/videos",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+        queue_spec="SomeFolder",
+    )
+
+    assert verdict == "OK|expanded"
+    assert calls == []
+    assert paths.staged_queue.read_text(encoding="utf-8").splitlines() == [
+        "https://www.iwara.ai/video/BBBBBBBBBBBBBB\tSomeFolder",
+        "https://www.iwara.ai/video/CCCCCCCCCCCCCC\tSomeFolder",
+    ]
+    assert not (tmp_path / "lane1.archive").exists()
+    videos = (
+        "https://apiq.iwara.tv/videos?user=9fc2465d-5a05-47ac-8f76-1526a702fb2d"
+        "&rating=all&page="
+    )
+    assert [url for url, _ in api_calls] == [
+        "https://apiq.iwara.tv/profile/punirate",
+        videos + "0&limit=2",
+        videos + "1&limit=2",
+    ]
+    assert all(got == expected_headers for _, got in api_calls)
+
+
+def test_an_iwara_profile_falls_back_when_the_api_does_not_answer(tmp_path, monkeypatch):
+    rule = parse_rule(
+        r"iwara.ai keep=all min=0 engine=gdl "
+        r"expand=^/profile/([^/]+)(?:/videos)?/?$ "
+        r"profileurl=https://apiq.iwara.tv/profile/{user} profilekey=user.id "
+        r"listurl=https://apiq.iwara.tv/videos?user={id}&rating=all&page={page}&limit=50 "
+        r"listkey=results idkey=id itemurl=https://{host}/video/{id} "
+        r"apiheaders=X-Site:www.iwara.ai,Referer:https://www.iwara.ai/"
+    )
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    calls: list[list[str]] = []
+
+    def fake(args, *, cwd=None, sink=None, timeout=None, stop_on=None, stall=None, watch=None):
+        calls.append(list(args))
+        return 1, "Unsupported URL"
+
+    monkeypatch.setattr(worker_module, "run", fake)
+    worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
+    api: list[str] = []
+    monkeypatch.setattr(worker, "_get_json", lambda url, **kwargs: api.append(url) or None)
+
+    profile = worker.download(
+        "https://www.iwara.ai/profile/punirate",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+    assert api == ["https://apiq.iwara.tv/profile/punirate"]
+    assert calls
+    assert not profile.startswith("OK|expanded")
+
+    # A single video URL is not an expandable profile page.
+    api.clear()
+    calls.clear()
+    video = worker.download(
+        "https://www.iwara.ai/video/CEvUORspCsN0Uo",
+        dest=tmp_path / "dest",
+        lane_log=tmp_path / "lane2.log",
+        result=tmp_path / "lane2.result",
+        archive=tmp_path / "lane2.archive",
+    )
+    assert api == []
+    assert calls
+    assert not video.startswith("OK|expanded")
+
+
 def test_a_locked_post_records_visible_files_and_is_parked(
     tmp_path, monkeypatch
 ):
@@ -2735,6 +3481,25 @@ def test_a_post_url_is_not_expanded_and_an_api_failure_falls_back(tmp_path, monk
     )
     assert calls
     assert not creator.startswith("OK|expanded")
+
+
+def test_a_missing_file_is_offline_when_its_url_contains_429(tmp_path, monkeypatch):
+    """A 404 file error is offline even if the hash itself spells 429."""
+    rule = parse_rule("pawchive.pw engine=gdl")
+    text = (
+        "[downloader.http][warning] '404 Not Found' for "
+        "'https://n2.pawchive.pw/data/11d/3b/"
+        "1d3b598dbe7e3e683dd1c602974293b102c5cc515010aa76cdca2ed58ae32bd8.jpg'\n"
+        "[download][error] Failed to download yuuna_miko_intimate  (35).jpg"
+    )
+    verdict, _ = run(
+        tmp_path, monkeypatch,
+        {"gdl": {"rc": 4, "text": text}},
+        rule=rule,
+        url="https://pawchive.pw/patreon/user/179582398/post/157603325/revision/17872#?page=7",
+    )
+
+    assert verdict == "OFFLINE"
 
 
 def test_a_429_for_a_missing_file_does_not_park_the_host(tmp_path, monkeypatch):
@@ -2933,11 +3698,116 @@ def test_scan_links_reads_an_empty_posts_text_from_engine_json(tmp_path, monkeyp
         f"https://example.com/two\t\t{url}",
     ]
 
+
+def test_scan_links_runs_for_a_failed_url_too(tmp_path, monkeypatch):
+    url = "https://example.com/posts/123"
+    dump = json.dumps([[2, {
+        "id": "123",
+        "category": "example",
+        "content": "https://example.com/found",
+    }]])
+    verdict, root = run(
+        tmp_path, monkeypatch,
+        {
+            "gdl": {
+                "rc": 1,
+                "text": "[gallery-dl][error] extraction failed",
+                "dump": dump,
+            },
+        },
+        rule=parse_rule("example.com engine=gdl"),
+        url=url, scan_links="on",
+    )
+
+    assert verdict == "FAILED"
+    assert (root / "data" / "clipboard.txt").read_text(
+        encoding="utf-8"
+    ).splitlines() == [f"https://example.com/found\t\t{url}"]
+
+
+def test_a_parked_posts_links_carry_the_author_folder(tmp_path, monkeypatch):
+    """A pending post downloaded nothing, so its folder comes from the dump."""
+    url = "https://pawchive.pw/patreon/user/26103371/post/139612144"
+    dump = json.dumps([[2, {
+        "id": "139612144",
+        "category": "pawchive",
+        "username": "7pupu",
+        "content": "<p>https://mega.nz/file/6oM1CJLa</p>",
+    }]])
+    behaviour = {"gdl": {
+        "rc": 1,
+        "text": (
+            "[pawchive][warning] 139612144: Incomplete/Missing file import "
+            "('pending')\n"
+            "[download][error] Failed to download 139612144_Image.jpg"
+        ),
+        "files": [],
+        "dump": dump,
+    }}
+
+    verdict, root = run(
+        tmp_path, monkeypatch, behaviour,
+        rule=parse_rule("pawchive.pw engine=gdl"), url=url, scan_links="on",
+    )
+
+    assert verdict == "PENDING|gallery-dl"
+    folder = str(Path("7pupu") / "139612144")
+    assert (root / "data" / "clipboard.txt").read_text(
+        encoding="utf-8"
+    ).splitlines() == [
+        f"https://mega.nz/file/6oM1CJLa\t{folder}\t{url}",
+    ]
+
+
 def fake_recycle(paths):
     """A test remover: unlink, so the test never touches the real Recycle Bin."""
     for path in paths:
         Path(path).unlink(missing_ok=True)
     return len(paths), []
+
+
+def test_a_parked_post_recycles_an_old_info_json(tmp_path, monkeypatch):
+    """Metadata an older pending run left in the post folder is scanned and removed."""
+    url = "https://pawchive.pw/patreon/user/26103371/post/139612144"
+    folder = str(Path("7pupu") / "139612144")
+    stale = tmp_path / "dest" / folder / "info.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text(json.dumps({
+        "id": "139612144",
+        "category": "pawchive",
+        "username": "7pupu",
+        "content": "<p>https://mega.nz/file/6oM1CJLa</p>",
+    }), encoding="utf-8")
+    behaviour = {"gdl": {
+        "rc": 1,
+        "text": (
+            "[pawchive][warning] 139612144: Incomplete/Missing file import "
+            "('pending')\n"
+            "[download][error] Failed to download 139612144_Image.jpg"
+        ),
+        "files": [],
+        "dump": json.dumps([[2, {
+            "id": "139612144",
+            "category": "pawchive",
+            "username": "7pupu",
+            "content": "<p>https://example.com/from-dump</p>",
+        }]]),
+    }}
+    monkeypatch.setattr(worker_module.scan, "recycle", fake_recycle)
+
+    verdict, root = run(
+        tmp_path, monkeypatch, behaviour,
+        rule=parse_rule("pawchive.pw engine=gdl"), url=url, scan_links="on",
+    )
+
+    assert verdict == "PENDING|gallery-dl"
+    assert not stale.exists()
+    assert (root / "data" / "clipboard.txt").read_text(
+        encoding="utf-8"
+    ).splitlines() == [
+        f"https://mega.nz/file/6oM1CJLa\t{folder}\t{url}",
+        f"https://example.com/from-dump\t{folder}\t{url}",
+    ]
 
 
 def test_scan_links_stages_a_sidecar_link_and_recycles_the_sidecar(
@@ -3265,6 +4135,42 @@ def test_the_scan_sweeps_new_sidecars_and_leaves_mod_data(tmp_path, monkeypatch)
     }
 
 
+def test_periodic_scan_waits_for_a_sidecar_to_age_and_then_recycles_it(
+    tmp_path, monkeypatch,
+):
+    import time
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    media = dest / "photo.jpg"
+    media.write_bytes(b"x")
+    sidecar = dest / "photo.jpg.json"
+    sidecar.write_text(
+        json.dumps({"content": "<p>https://example.com/a</p>"}), encoding="utf-8"
+    )
+    manifest = tmp_path / "lane.files"
+    manifest.write_text(f"{media}\n", encoding="utf-8")
+    settings = Settings.load(paths, dest_default=dest, scan_links="on")
+    worker = Worker(paths, settings, Engines(), knowledge())
+    worker._dest_root = dest
+    worker._files_manifest = manifest
+    worker._url = "https://example.com/post/1"
+    worker._started = time.time() - 10
+    monkeypatch.setattr(worker_module.scan, "recycle", fake_recycle)
+
+    # Too young for the periodic sweep: the engine may still be writing it.
+    worker._collect_sidecars(final=False, min_age=5.0)
+    assert sidecar.exists()
+
+    old = time.time() - 6
+    os.utime(sidecar, (old, old))
+    worker._collect_sidecars(final=False, min_age=5.0)
+    assert not sidecar.exists()
+    assert "https://example.com/a" in paths.clipboard.read_text(encoding="utf-8")
+
+
 def _args_with_scan(tmp_path, monkeypatch, scan_links):
     """Run one failed gallery-dl + successful yt-dlp link and return the argv list."""
     paths = Paths(tmp_path)
@@ -3312,6 +4218,80 @@ def test_scan_links_off_does_not_add_the_engine_metadata_flags(
 
     assert all("--write-metadata" not in call for call in calls)
     assert all("--write-description" not in call for call in calls)
+
+
+def test_the_builtin_onedrive_engine_runs_and_records_nested_files(tmp_path, monkeypatch):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    dest = tmp_path / "dest"
+    settings = Settings.load(
+        paths, dest_default=dest, dry_run=False, scan_links="off",
+    )
+    rule = parse_rule("1drv.ms engine=onedrive")
+    worker = Worker(
+        paths, settings, Engines(onedrive=sys.executable), knowledge(rule)
+    )
+    seen = []
+
+    def fake_run(args, *, cwd=None, sink=None, timeout=None, stop_on=None,
+                 stall=None, watch=None):
+        seen.append(list(args))
+        preview = dest / "Preview"
+        sink(f"To: {preview}{os.sep}")
+        target = preview / "Sub" / "clip.mp4"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"video")
+        sink("[onedrive] saved Sub/clip.mp4")
+        return 0, ""
+
+    monkeypatch.setattr(worker_module, "run", fake_run)
+    verdict = worker.download(
+        "https://1drv.ms/f/c/bc6e0e061598fe9f/IgDdgSJ",
+        dest=dest,
+        lane_log=tmp_path / "lane1.log",
+        result=tmp_path / "lane1.result",
+        archive=tmp_path / "lane1.archive",
+    )
+
+    assert verdict == "OK|onedrive"
+    assert any(str(arg).endswith("onedrive.py") for arg in seen[0])
+    assert "https://1drv.ms/f/c/bc6e0e061598fe9f/IgDdgSJ" in seen[0]
+    archive = (tmp_path / "lane1.archive").read_text(encoding="utf-8")
+    assert "clip.mp4" in archive
+
+
+def test_a_queued_folder_override_records_the_folder(tmp_path):
+    """The archive folder is the relative folder the files went into.
+
+    A queue-line override like ``Hurry-Workshop\\135891758`` makes the worker
+    write under that root; the Drive subfolder ``Nico robin`` is kept too.
+    """
+    paths = Paths(tmp_path)
+    paths.ensure()
+    worker = Worker(
+        paths, Settings.load(paths), Engines(),
+        knowledge(parse_rule("drive.google.com engine=gdown")),
+    )
+    base = tmp_path / "dest"
+    override = base / "Hurry-Workshop" / "135891758"
+    post = override / "Nico robin"
+    post.mkdir(parents=True)
+    media = post / "01.png"
+    media.write_bytes(b"x")
+    manifest = tmp_path / "lane.files"
+    manifest.write_text(str(media), encoding="utf-8")
+    archive = tmp_path / "lane.archive"
+    worker._dest_root = override
+    worker._scan_root = base
+
+    worker._write_rows(
+        archive, "https://drive.google.com/drive/folders/10UmMhsv", "gdown",
+        override, manifest, None, None, [],
+    )
+
+    fields = archive.read_text(encoding="utf-8").strip().split("\t")
+    assert fields[2] == "01.png"
+    assert fields[4] == "Hurry-Workshop\\135891758\\Nico robin"
 
 
 def test_a_mega_row_keeps_the_passkey(tmp_path):

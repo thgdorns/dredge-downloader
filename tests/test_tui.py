@@ -105,18 +105,24 @@ def test_strict_mode_option_toggles(tmp_path, monkeypatch):
     tui.show_checks_menu(runtime, knowledge)
 
     assert runtime.strict_generic is True
-    assert state.read_live_options(paths)["strict_mode"] is True
+    assert "strict_generic = on" in paths.settings.read_text(encoding="utf-8")
 
 
-def test_records_check_option_is_published_to_the_panel(tmp_path, monkeypatch):
+def test_records_check_option_is_saved_across_restarts(tmp_path, monkeypatch):
     paths, runtime, knowledge = setup(tmp_path)
+    assert runtime.archive_check is True
     answers = iter(["1", None])
     monkeypatch.setattr(tui.menu, "select", lambda *a, **k: next(answers, None))
 
     tui.show_checks_menu(runtime, knowledge)
 
     assert runtime.archive_check is False
-    assert state.read_live_options(paths)["records_check"] is False
+    assert runtime.settings.records_check is False
+    assert "records_check = off" in paths.settings.read_text(encoding="utf-8")
+    assert "records_check" not in state.read_live_options(paths)
+    restarted = Runtime(paths, Settings.load(paths))
+    assert restarted.archive_check is False
+
 
 
 def test_the_scan_toggle_is_saved_to_the_config(tmp_path, monkeypatch):

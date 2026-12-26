@@ -1,4 +1,4 @@
-from dredge.plan import build_plan, split_line, with_spec
+from dredge.plan import build_plan, prefilter_duplicates, split_line, with_spec
 from dredge.sites import MirrorTable, SiteRule, parse_rule
 from dredge.urls import Knowledge
 
@@ -210,6 +210,8 @@ def test_drops_unusable_lines():
     )
     assert plan.unusable == 2
     assert plan.urls == ["https://example.com/a"]
+    assert [url for url, _ in plan.dropped] == ["not a url", "ftp://example.com/x"]
+    assert all(reason == "not a usable http(s) URL" for _, reason in plan.dropped)
 
 
 def test_skips_downloaded_by_canonical_form():
@@ -296,6 +298,26 @@ def test_an_expandable_creator_url_is_relisted_even_when_recorded():
     assert plan.downloaded == 0
 
 
+def test_a_list_expanded_url_is_relisted_even_when_recorded():
+    """A recorded playlist/channel row must not block flat-list expansion."""
+    creator = Knowledge(
+        rules={"youtube.com": parse_rule(
+            "youtube.com key=v list=^/(?:playlist|@[^/]+(?:/videos)?)/?$"
+        )},
+        global_rule=SiteRule(host="*"), mirrors=MirrorTable(),
+    )
+    for url in (
+        "https://www.youtube.com/playlist?list=PL123",
+        "https://www.youtube.com/@rkmmd39/videos",
+    ):
+        seen = set(creator.keys(url))
+        plan = build_plan(
+            [url], seen=seen, failed=set(), skip_always=set(), knowledge=creator,
+        )
+        assert plan.urls == [url]
+        assert plan.downloaded == 0
+
+
 def test_duplicate_lines_are_kept_once_in_order():
     plan = build_plan(
         ["https://example.com/b", "https://example.com/a/", "https://www.example.com/a"],
@@ -303,6 +325,20 @@ def test_duplicate_lines_are_kept_once_in_order():
     )
     assert plan.urls == ["https://example.com/b", "https://example.com/a/"]
     assert plan.duplicates == 1
+
+
+def test_prefilter_duplicates_matches_the_plan_and_keeps_a_later_destination():
+    kept, dropped = prefilter_duplicates(
+        [
+            "https://example.com/a",
+            "https://example.com/a\tSome Author",
+            "junk",
+        ],
+        knowledge(),
+    )
+
+    assert kept == ["https://example.com/a\tSome Author", "junk"]
+    assert dropped == [("https://example.com/a", "duplicate queue line")]
 
 
 def test_records_check_off_ignores_every_record():

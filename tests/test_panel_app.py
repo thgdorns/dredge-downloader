@@ -4,7 +4,17 @@ from pathlib import Path
 
 from dredge.config import Destination, Settings
 from dredge.panel import model
-from dredge.panel.app import _REFERRER_SLOT, _URL_SLOT, _lane_rows, _render_log
+from dredge.panel.app import (
+    _BROOM_SVG,
+    _EDIT_TAB_JS,
+    _PAGE_CSS,
+    _REFERRER_SLOT,
+    _RESTORE_ROWS_JS,
+    _TEXT_SLOT,
+    _URL_SLOT,
+    _lane_rows,
+    _render_log,
+)
 
 
 def _lane(**overrides):
@@ -30,6 +40,19 @@ def test_a_megatools_lane_shows_progress_and_speed():
 
     assert rows[0]["progress"].startswith("0.02%")
     assert rows[0]["speed"] == "501 KB/s"
+
+
+def test_a_lane_row_keeps_the_raw_queue_line_for_actions():
+    rows = _lane_rows(
+        model.Snapshot(
+            queue=("https://example.com/v\tAuthor",),
+            lanes=(_lane(url="https://example.com/v"),),
+        ),
+        Settings(root=Path(".")),
+        1,
+    )
+
+    assert rows[0]["line"] == "https://example.com/v\tAuthor"
 
 
 def test_a_lane_folder_shows_the_relative_download_directory():
@@ -60,9 +83,34 @@ def test_a_megatools_lane_stalled_at_zero_shows_zero():
     assert rows[0]["speed"] == "0 KB/s"
 
 
-def test_the_referrer_cell_is_a_plain_link():
+def test_the_referrer_cell_links_urls_and_leaves_other_text_plain():
     assert ':href="props.value"' in _REFERRER_SLOT
     assert 'target="_blank"' in _REFERRER_SLOT
+    assert "props.value.includes('://')" in _REFERRER_SLOT
+    assert "<span v-else>{{ props.value }}</span>" in _REFERRER_SLOT
+
+
+def test_plain_cells_keep_the_full_value_in_a_title():
+    assert ':title="props.value"' in _TEXT_SLOT
+    assert "{{ props.value }}" in _TEXT_SLOT
+
+
+def test_record_rows_clamp_to_one_line_with_a_scroll_pane():
+    assert "white-space: nowrap" in _PAGE_CSS
+    assert "text-overflow: ellipsis" in _PAGE_CSS
+    assert ".tbl-queue .q-table__middle" in _PAGE_CSS
+    assert "height: calc(100vh - 290px)" in _PAGE_CSS
+    assert "overflow-y: auto" in _PAGE_CSS
+    assert "tr:hover td:not(.cell-actions)" in _PAGE_CSS
+    assert ".tbl-offline .q-table__middle { height: calc(100vh - 244px); }" in _PAGE_CSS
+    assert "overflow-x: hidden !important" in _PAGE_CSS
+    assert "vertical-align: top" not in _PAGE_CSS
+
+
+def test_the_remove_duplicates_button_ships_its_own_broom_svg():
+    assert "<svg" in _BROOM_SVG
+    assert 'fill="currentColor"' in _BROOM_SVG
+    assert "M16,11h-1V3" in _BROOM_SVG
 
 
 def test_the_url_cell_adds_https_to_a_scheme_less_archive_url():
@@ -72,6 +120,18 @@ def test_the_url_cell_adds_https_to_a_scheme_less_archive_url():
         in _URL_SLOT
     )
     assert ':href="props.value"' not in _URL_SLOT
+
+
+def test_failed_row_actions_restore_the_optimistically_hidden_row():
+    assert "tr[data-dredge-hidden]" in _RESTORE_ROWS_JS
+    assert "removeProperty('display')" in _RESTORE_ROWS_JS
+
+
+def test_edit_prompt_turns_tab_into_a_tab_character():
+    assert "e.key !== 'Tab'" in _EDIT_TAB_JS
+    assert "e.preventDefault()" in _EDIT_TAB_JS
+    assert "'\\t'" in _EDIT_TAB_JS
+    assert "new Event('input', { bubbles: true })" in _EDIT_TAB_JS
 
 
 def test_log_lines_render_urls_as_links_and_escape_html():
@@ -90,6 +150,15 @@ def test_log_lines_are_joined_with_breaks():
     rendered = _render_log(["one", "two"])
 
     assert rendered == "one<br>two"
+
+
+def test_a_removed_queue_line_is_rendered_red():
+    rendered = _render_log([
+        "[12:00:00] Removed from queue: https://example.com/x (known failed).",
+    ])
+
+    assert rendered.startswith('<span style="color:red;font-weight:700">')
+    assert "Removed from queue: https://example.com/x (known failed)." in rendered
 
 
 def test_a_line_without_a_url_is_escaped_only():

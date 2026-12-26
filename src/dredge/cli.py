@@ -11,17 +11,23 @@ restores the take-the-queue-once-and-leave behaviour.
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import re
 import shutil
 import sys
+import tempfile
 import time
-import webbrowser
+import urllib.request
+import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 from . import __version__, clipboard, cookies, menu, paint, power, records, state
 from .archive import append_pending, merge_pending
 from .config import Paths, Runtime, Settings, write_gallery_runtime
 from .destinations import apply_fallback, free_gb, load_domains
-from .engines import Engines, run
+from .engines import Engines, resolve_engine, run
 from .lock import AlreadyRunning, InstanceLock
 from .orchestrator import flush_archive, run_pass
 from .plan import read_queue, split_line
@@ -66,8 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-prompt", action="store_true",
                         help="skip the 'Press Enter to close' prompt (for scripting)")
     parser.add_argument("--strict-generic", action="store_true",
-                        help="strict mode: a generic-extractor result only counts on hosts "
-                             "in generic-sites.txt")
+                        help="strict mode: filter unsupported hosts when queueing "
+                             "clipboard links, and only count a generic-extractor result "
+                             "on hosts in generic-sites.txt")
     parser.add_argument("--ignore-records", action="store_true",
                         help="ignore downloads.tsv, fail/skip lists and the engine archives")
     parser.add_argument("--refresh", action="append", default=[], metavar="URL",
@@ -86,6 +93,32 @@ def build_parser() -> argparse.ArgumentParser:
     worker.add_argument("--result", default="", help="file that receives the verdict")
     worker.add_argument("--archive", default="", help="file that receives the archive rows")
     return parser
+
+
+def _cli_overrides(args: argparse.Namespace) -> dict[str, object]:
+    """The Settings overrides a CLI flag asked for, reused on config reload."""
+    overrides: dict[str, object] = {}
+    if args.dry_run:
+        overrides["dry_run"] = True
+    if args.once:
+        overrides["once"] = True
+    if args.max_downloads is not None:
+        overrides["max_downloads"] = args.max_downloads
+    if args.idle_seconds is not None:
+        overrides["idle_seconds"] = args.idle_seconds
+    if args.progress_every is not None:
+        overrides["progress_every_seconds"] = args.progress_every
+    if args.no_capture:
+        overrides["no_capture"] = True
+    if args.retry_failed:
+        overrides["retry_failed"] = True
+    if args.strict_generic:
+        overrides["strict_generic"] = True
+    if args.ignore_records:
+        overrides["ignore_records"] = True
+    if args.no_prompt:
+        overrides["no_prompt"] = True
+    return overrides
 
 
 def _safe_console() -> None:
@@ -109,19 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     paths = Paths.from_root(args.root)
     if args.edit_clipboard:
         return state.edit_clipboard(paths)
-    settings = Settings.load(
-        paths,
-        dry_run=True if args.dry_run else None,
-        once=True if args.once else None,
-        max_downloads=args.max_downloads,
-        idle_seconds=args.idle_seconds,
-        progress_every_seconds=args.progress_every,
-        no_capture=True if args.no_capture else None,
-        retry_failed=True if args.retry_failed else None,
-        strict_generic=True if args.strict_generic else None,
-        ignore_records=True if args.ignore_records else None,
-        no_prompt=True if args.no_prompt else None,
-    )
+    settings = Settings.load(paths, **_cli_overrides(args))
     knowledge = Knowledge.load(paths.config)
     engines = Engines.discover(settings)
 
@@ -159,6 +180,7 @@ def _run_instance(
         print(f"{_ts()} {paint.yellow(note)}")
 
     runtime = Runtime(paths, settings)
+    runtime.load_overrides = _cli_overrides(args)
     # Publish the run-only switches before prepare: the panel sees the lock as
     # soon as this instance starts, and a toggle made during the engine update
     # or cookie refresh must not be overwritten by the initial values later.
@@ -169,7 +191,7 @@ def _run_instance(
         state.init_live_options(runtime)
 
     try:
-        prepare(paths, settings, knowledge, engines, args)
+        engines = prepare(paths, settings, knowledge, engines, args)
     except SystemExit as exc:
         if live:
             state.clear_live_options(paths)
@@ -220,7 +242,7 @@ def prepare(
     knowledge: Knowledge,
     engines: Engines,
     args: argparse.Namespace,
-) -> None:
+) -> Engines:
     """Startup: folders, generated config, dependency check, engines, cookies."""
     paths.ensure()
     write_gallery_runtime(paths, settings)
@@ -268,21 +290,43 @@ def prepare(
     for line in warn:
         print(paint.yellow(f"WARNING: {line}"))
 
-    if not args.no_update and not settings.dry_run:
+    if not args.no_update and not settings.dry_run and _switch_on(settings.check_engine_updates):
         print(paint.darkgray("Updating engines..."))
-        update_engines(paths, engines)
+        engines = update_engines(paths, engines, settings)
 
     if not args.no_cookies and not settings.dry_run:
         message = cookies.refresh(paths, knowledge, engines.gdl, settings.cookies_browser)
         print(paint.darkgray(message))
+    return engines
 
 
-def update_engines(paths: Paths, engines: Engines) -> None:
-    """Update both engines; open the changelog page when a version changed.
+MEGATOOLS_LATEST = "https://xff.cz/megatools/builds/LATEST"
+MEGATOOLS_BUILD = "https://xff.cz/megatools/builds/builds/{release}-win64.zip"
+MDRS_RELEASE_API = (
+    "https://api.github.com/repos/NicKoehler/mediafire_rs/releases/latest"
+)
+GDOWN_PYPI_API = "https://pypi.org/pypi/gdown/json"
+WINGET_TOOLS = (
+    (
+        "ffmpeg", "Gyan.FFmpeg", "ffmpeg.exe", ("-version",),
+        r"ffmpeg version\s+(\d+(?:\.\d+)+)",
+    ),
+    (
+        "Node.js", "OpenJS.NodeJS", "node.exe", ("--version",),
+        r"v?(\d+(?:\.\d+)+)",
+    ),
+)
 
-    Neither tool has a flag for that (``-U`` prints "Updated ... to version X"
-    and stops), so the version is read before and after and the release page is
-    opened by us. A failed update, or no change, opens nothing.
+
+def update_engines(
+    paths: Paths, engines: Engines, settings: Settings | None = None
+) -> Engines:
+    """Update every engine; print a clickable changelog link on a version change.
+
+    yt-dlp and gallery-dl have their own -U switches. megatools, mediafire_rs
+    and gdown need a direct download / pip because they have no self-update
+    flag; ffmpeg and Node.js come from winget. A failed update is reported and
+    never stops the start, and an unchanged engine prints nothing.
     """
     targets = (
         ("yt-dlp", engines.yt, ["--ignore-config", "-U"]),
@@ -294,16 +338,26 @@ def update_engines(paths: Paths, engines: Engines) -> None:
         before = _engine_version(exe, paths)
         run([exe, *update_args], cwd=paths.root)
         after = _engine_version(exe, paths)
-        if not before or not after or before == after:
-            continue
-        url = ENGINE_CHANGELOG.get(name)
-        print(paint.green(f"{name} {before} -> {after}"))
-        if url:
-            print(paint.darkgray(f"  changelog: {url}"))
-            try:
-                webbrowser.open(url)
-            except Exception:  # noqa: BLE001, S110 - no browser must not stop the start
-                pass
+        _announce_update(name, before, after)
+
+    if engines.megadl:
+        engines = _update_megatools(paths, engines, settings)
+    if engines.mdrs:
+        engines = _update_mediafire(paths, engines, settings)
+    if engines.gdown:
+        _update_gdown(paths, engines.gdown)
+    if settings is not None:
+        _update_winget_tools(paths)
+    return engines
+
+
+def _announce_update(name: str, before: str, after: str) -> None:
+    if not before or not after or before == after:
+        return
+    url = ENGINE_CHANGELOG.get(name)
+    print(paint.green(f"{name} {before} -> {after}"))
+    if url:
+        print(paint.darkgray("  changelog: ") + paint.link(url, url))
 
 
 def _engine_version(exe: str, paths: Paths) -> str:
@@ -314,11 +368,304 @@ def _engine_version(exe: str, paths: Paths) -> str:
     return lines[-1] if lines else ""
 
 
+def _tool_version(
+    exe: str,
+    paths: Paths,
+    *,
+    args: tuple[str, ...] = ("--version",),
+    pattern: str,
+) -> str:
+    rc, text = run([exe, *args], cwd=paths.root)
+    if rc != 0:
+        return ""
+    found = re.search(pattern, text, re.IGNORECASE)
+    return found.group(1) if found else ""
+
+
+def _http_get(
+    url: str, *, timeout: float = 30.0, headers: dict[str, str] | None = None
+) -> bytes:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"dredge/{__version__}", **(headers or {})},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def _version_key(text: str) -> tuple[int, ...]:
+    return tuple(int(number) for number in re.findall(r"\d+", text))
+
+
+def _same_version(left: str, right: str) -> bool:
+    return _version_key(left) == _version_key(right)
+
+
+def _tool_root(config_value: str | Path | None, exe: str) -> Path:
+    if config_value:
+        configured = Path(config_value)
+        if configured.is_dir():
+            return configured
+        if configured.is_file():
+            return configured.parent
+    exe_path = Path(exe)
+    return exe_path.parent.parent if exe_path.parent.name else exe_path.parent
+
+
+def _install_zip_tool(
+    payload: bytes,
+    install_root: Path,
+    exe_name: str,
+    paths: Paths,
+    *,
+    version_args: tuple[str, ...],
+    version_pattern: str,
+    expected: str,
+) -> str:
+    """Unpack a release zip, verify its exe, and swap it into ``install_root``.
+
+    The new copy is validated in a temp folder first; the previous version
+    folder is only removed after the new exe starts and answers with the
+    wanted version. Returns the installed exe path.
+    """
+    staging = Path(tempfile.mkdtemp(prefix="dredge-update-"))
+    try:
+        unpacked = staging / "unpacked"
+        (staging / "update.zip").write_bytes(payload)
+        with zipfile.ZipFile(staging / "update.zip") as archive:
+            archive.extractall(unpacked)
+        exes = sorted(p for p in unpacked.rglob(exe_name) if p.is_file())
+        if not exes:
+            raise ValueError(f"{exe_name} is not in the update archive")
+        new_exe = exes[0]
+        got = _tool_version(
+            str(new_exe), paths, args=version_args, pattern=version_pattern
+        )
+        if not got or not _same_version(got, expected):
+            raise ValueError(
+                f"downloaded {exe_name} reports {got or 'no version'}, "
+                f"expected {expected}"
+            )
+        top = next(
+            (p for p in unpacked.iterdir() if p.is_dir()), unpacked
+        )
+        install_root.mkdir(parents=True, exist_ok=True)
+        target = install_root / top.name
+        old_exes = [p for p in install_root.rglob(exe_name) if p.is_file()]
+        backup = None
+        if target.exists():
+            backup = install_root / (target.name + ".old")
+            if backup.exists():
+                shutil.rmtree(backup)
+            target.rename(backup)
+        try:
+            shutil.move(str(top), str(target))
+        except Exception:
+            if backup is not None and backup.exists() and not target.exists():
+                backup.rename(target)
+            raise
+        for old in old_exes:
+            folder = old.parent
+            if folder == target or target in folder.parents:
+                continue
+            try:
+                if folder == install_root:
+                    old.unlink()
+                else:
+                    shutil.rmtree(folder)
+            except OSError:
+                pass
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+        final = next(
+            (p for p in target.rglob(exe_name) if p.is_file()), target / exe_name
+        )
+        return str(final)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _update_megatools(
+    paths: Paths, engines: Engines, settings: Settings | None
+) -> Engines:
+    exe = engines.megadl
+    if not exe or sys.platform != "win32":
+        return engines
+    pattern = r"megatools\s+(\d+(?:\.\d+)+)"
+    before = _tool_version(
+        exe, paths, args=("dl", "--version"), pattern=pattern
+    )
+    try:
+        release = _http_get(MEGATOOLS_LATEST).decode("utf-8", "replace").strip()
+        match = re.match(r"megatools-(\d+\.\d+\.\d+)", release)
+        if not release or not match:
+            return engines
+        latest = match.group(1)
+        if before and _version_key(before) >= _version_key(latest):
+            return engines
+        payload = _http_get(
+            MEGATOOLS_BUILD.format(release=release), timeout=120.0
+        )
+        root = _tool_root(settings.megatools if settings else None, exe)
+        new_exe = _install_zip_tool(
+            payload, root, "megatools.exe", paths,
+            version_args=("dl", "--version"), version_pattern=pattern,
+            expected=latest,
+        )
+    except Exception as exc:  # noqa: BLE001 - an offline start must still work
+        print(paint.yellow(f"  megatools update skipped: {exc}"))
+        return engines
+    after = _tool_version(
+        new_exe, paths, args=("dl", "--version"), pattern=pattern
+    )
+    _announce_update("megatools", before, after or latest)
+    return replace(engines, megadl=new_exe)
+
+
+def _update_mediafire(
+    paths: Paths, engines: Engines, settings: Settings | None
+) -> Engines:
+    exe = engines.mdrs
+    if not exe or sys.platform != "win32":
+        return engines
+    pattern = r"mediafire_rs\s+(\d+(?:\.\d+)+)"
+    before = _tool_version(exe, paths, pattern=pattern)
+    try:
+        data = json.loads(
+            _http_get(
+                MDRS_RELEASE_API,
+                headers={"Accept": "application/vnd.github+json"},
+            ).decode("utf-8", "replace")
+        )
+        latest = str(data.get("tag_name") or "").lstrip("v")
+        if not latest:
+            return engines
+        if before and _version_key(before) >= _version_key(latest):
+            return engines
+        asset = next(
+            (
+                str(item.get("browser_download_url") or "")
+                for item in data.get("assets", [])
+                if item.get("name") == "mdrs-windows-x64.zip"
+            ),
+            "",
+        )
+        if not asset:
+            return engines
+        payload = _http_get(asset, timeout=120.0)
+        root = _tool_root(settings.mediafire if settings else None, exe)
+        new_exe = _install_zip_tool(
+            payload, root, "mdrs.exe", paths,
+            version_args=("--version",), version_pattern=pattern,
+            expected=latest,
+        )
+    except Exception as exc:  # noqa: BLE001 - an offline start must still work
+        print(paint.yellow(f"  mediafire_rs update skipped: {exc}"))
+        return engines
+    after = _tool_version(new_exe, paths, pattern=pattern)
+    _announce_update("mediafire_rs", before, after or latest)
+    return replace(engines, mdrs=new_exe)
+
+
+def _update_gdown(paths: Paths, exe: str) -> None:
+    pattern = r"gdown\s+(\d+(?:\.\d+)+)"
+    before = _tool_version(exe, paths, pattern=pattern)
+    try:
+        data = json.loads(
+            _http_get(GDOWN_PYPI_API).decode("utf-8", "replace")
+        )
+        latest = str(data.get("info", {}).get("version") or "")
+        if not latest or (before and _version_key(before) >= _version_key(latest)):
+            return
+        run(
+            [
+                sys.executable, "-m", "pip", "install", "--upgrade",
+                "--disable-pip-version-check", "--quiet", "gdown",
+            ],
+            cwd=paths.root,
+            timeout=300.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - an offline start must still work
+        print(paint.yellow(f"  gdown update skipped: {exc}"))
+        return
+    after = _tool_version(exe, paths, pattern=pattern)
+    _announce_update("gdown", before, after or latest)
+
+
+def _is_admin() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _needs_elevation(exe: str) -> bool:
+    """True when the exe sits in Program Files/Windows and needs UAC."""
+    resolved = Path(exe)
+    try:
+        resolved = resolved.resolve()
+    except OSError:
+        pass
+    path = str(resolved).lower()
+    bases = (
+        os.environ.get("ProgramFiles", r"C:\Program Files"),
+        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        os.environ.get("SystemRoot", r"C:\Windows"),
+    )
+    return any(path.startswith(base.lower()) for base in bases if base)
+
+
+def _update_winget_tools(paths: Paths) -> None:
+    if sys.platform != "win32":
+        return
+    winget = shutil.which("winget")
+    if not winget:
+        return
+    admin = _is_admin()
+    for name, package_id, exe_name, version_args, pattern in WINGET_TOOLS:
+        exe = resolve_engine(exe_name, "")
+        if not exe:
+            continue
+        # A machine-scope package (Node.js in Program Files) would raise a UAC
+        # prompt from the silent installer; skip it unless Dredge is elevated.
+        if not admin and _needs_elevation(exe):
+            continue
+        before = _tool_version(
+            exe, paths, args=version_args, pattern=pattern
+        )
+        try:
+            run(
+                [
+                    winget, "upgrade", "--id", package_id, "--exact",
+                    "--silent", "--accept-package-agreements",
+                    "--accept-source-agreements", "--disable-interactivity",
+                ],
+                cwd=paths.root,
+                timeout=300.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - an offline start must still work
+            print(paint.yellow(f"  {name} update skipped: {exc}"))
+            continue
+        after = _tool_version(
+            exe, paths, args=version_args, pattern=pattern
+        )
+        _announce_update(name, before, after)
+
+
 # Release pages rather than Changelog.md: they show the newest notes first and
 # work whatever the tag format is (yt-dlp tags by date, gallery-dl by version).
 ENGINE_CHANGELOG = {
     "yt-dlp": "https://github.com/yt-dlp/yt-dlp/releases",
     "gallery-dl": "https://github.com/mikf/gallery-dl/releases",
+    "megatools": "https://xff.cz/megatools/builds/NEWS",
+    "mediafire_rs": "https://github.com/NicKoehler/mediafire_rs/releases",
+    "gdown": "https://github.com/wkentaro/gdown/releases",
+    "ffmpeg": "https://www.gyan.dev/ffmpeg/builds/#release-builds",
+    "Node.js": "https://nodejs.org/en/blog/release",
 }
 
 
@@ -554,6 +901,7 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
         if opened:
             return
         opened.append(True)
+        state.reload_knowledge(runtime, knowledge)
         was_paused = paths.paused.exists()
         try:
             show_dredge_menu(
@@ -622,6 +970,13 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
             pause(1.0)
             continue
         runtime.pause_shown = False
+        # Re-read dredge.conf at the pass boundary (this is also the moment a
+        # resume from pause lands): saved panel settings apply without a restart,
+        # while CLI flags and live run-only switches stay as they are.
+        state.reload_settings(runtime)
+        state.reload_knowledge(runtime, knowledge)
+        settings = runtime.settings
+        state.refresh_live_options(runtime)
 
         stats = run_pass(runtime, knowledge, engines)
         if stats is None:
@@ -631,9 +986,14 @@ def run_loop(runtime: Runtime, knowledge: Knowledge, engines: Engines) -> int:
             if _finish_when_done(runtime, "the queue is empty"):
                 closed = True
                 break
-            print(f"{_ts()} {paint.darkgray('queue is empty - waiting for new links (queue.txt).')}")
-            state.wait_for_change(
-                paths.queue, None, max(1, settings.idle_seconds), sleep=pause
+            # Queue is done: pause instead of polling queue.txt for changes.
+            # Adding links to the queue does not auto-resume - press P or use
+            # the panel's Resume, which restarts the loop from the new queue.
+            paths.paused.parent.mkdir(parents=True, exist_ok=True)
+            paths.paused.touch()
+            runtime.pause_shown = True
+            print(
+                f"{_ts()} {paint.darkgray('queue is empty - paused. Add links, then resume (P).')}"
             )
             continue
         if settings.once or settings.dry_run:
@@ -673,6 +1033,11 @@ def _stage_message(urls: list[str]) -> str:
     return f"{len(urls)} URL(s) added to clipboard.txt."
 
 
+def _switch_on(value: object) -> bool:
+    """A config on/off string; missing/off-like values are off."""
+    return str(value or "").strip().lower() not in ("", "off", "no", "false", "0")
+
+
 def _start_capture(runtime: Runtime) -> clipboard.Capture | None:
     """Start the clipboard watcher that feeds data/clipboard.txt, when enabled."""
     settings = runtime.settings
@@ -707,14 +1072,23 @@ def _start_capture(runtime: Runtime) -> clipboard.Capture | None:
         state.write_clipboard_notice(runtime.paths, message)
 
     capture = clipboard.Capture(
-        runtime.paths.clipboard, on_added=_staged, on_duplicate=_duplicates
+        runtime.paths.clipboard, on_added=_staged, on_duplicate=_duplicates,
+        enabled=lambda: not runtime.settings.no_capture
+        and _switch_on(runtime.settings.clipboard_monitor),
     )
     capture.start()
-    message = (
-        "clipboard capture on: a copied URL waits in clipboard.txt until you "
-        "queue it (panel)."
-    )
-    print(f"{_ts()} {paint.darkgray(message)}")
+    if _switch_on(settings.clipboard_monitor):
+        message = (
+            "clipboard capture on: a copied URL waits in clipboard.txt until you "
+            "queue it (panel)."
+        )
+        print(f"{_ts()} {paint.darkgray(message)}")
+    else:
+        message = (
+            "clipboard monitoring off: turn it on in the panel's Options tab "
+            "(applies immediately)."
+        )
+        print(f"{_ts()} {paint.darkgray(message)}")
     return capture
 
 

@@ -15,7 +15,9 @@ import ctypes
 import os
 import re
 import sys
+import threading
 import time
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,7 +29,7 @@ from ..urls import Knowledge
 #   yt-dlp      "dredge-yt  <bytes> <total> <bytes/s>"
 #   gallery-dl  "dredge-gdl <bytes> <bytes/s> <total> [percent]"
 # (see write_gallery_runtime: {0}=bytes, {1}=bytes/s, {2}=total, {3}=percent)
-_PROGRESS = re.compile(r"^dredge-(yt|gdl)\s+(.+?)\s*$")
+_PROGRESS = re.compile(r"^dredge-(yt|gdl|od)\s+(.+?)\s*$")
 # "[22:20:05] [yt-dlp] https://..." is the lane announcing the link it took.
 # The scheme is required: "[download] Destination: ..." must not become a URL.
 # The tag tells which engine took it when there is no progress marker (megadl
@@ -37,6 +39,7 @@ _FILEHOST_TAGS = {
     "megadl": "megatools",
     "mdrs": "mdrs",
     "gdown": "gdown",
+    "onedrive": "onedrive",
     "filehost": "filehost",
 }
 # gdown prints the target, then a tqdm bar:
@@ -82,6 +85,14 @@ _UNITS = {"k": 1024.0, "m": 1024.0**2, "g": 1024.0**3, "t": 1024.0**4}
 
 # Reading the 170k-row archive is only worth it when the file changes.
 _ROW_CACHE: dict[str, tuple[float, int]] = {}
+# Compact byte offsets of valid archive rows, rebuilt only when the file changes.
+# 190k offsets take ~1.5 MB in array('Q'), not a list of Python ints.
+_INDEX_CACHE: dict[str, tuple[tuple[int, int], array]] = {}
+_INDEX_LOCK = threading.Lock()
+# ``newest_run`` used to stat every run-*.log (7,700+ files) on each panel
+# refresh. The newest path only changes when the logs directory itself does
+# (a run log is created, removed or renamed), so cache by directory mtime.
+_RUN_CACHE: dict[str, tuple[int, Path]] = {}
 
 
 def number(text: str) -> float:
@@ -146,7 +157,7 @@ class Lane:
 
 @dataclass(frozen=True)
 class RunInfo:
-    """The newest ``run-*.log``: header, verdict counts and the last verdicts."""
+    """The newest ``run-*.log``: header, verdict counts and its log lines."""
 
     name: str
     started: str = ""
@@ -157,11 +168,21 @@ class RunInfo:
 
 
 @dataclass(frozen=True)
+class SearchMatch:
+    """One line containing the search string: where it came from and its text."""
+
+    source: str
+    line: int
+    text: str
+
+
+@dataclass(frozen=True)
 class Snapshot:
     """Everything a panel needs for one refresh."""
 
     paused: bool = False
     running: bool = False
+    planning: bool = False
     pid: str = ""
     queue: tuple[str, ...] = ()
     clipboard: tuple[str, ...] = ()
@@ -276,8 +297,9 @@ def read_lane(paths: Paths, slot: int) -> Lane | None:
         if not match:
             continue
         parts = match.group(2).split()
-        engine = "yt-dlp" if match.group(1) == "yt" else "gallery-dl"
-        if match.group(1) == "yt":
+        kind = match.group(1)
+        engine = {"yt": "yt-dlp", "od": "onedrive"}.get(kind, "gallery-dl")
+        if kind in ("yt", "od"):
             done = number(parts[0]) if parts else 0.0
             total = number(parts[1]) if len(parts) > 1 else 0.0
             speed = number(parts[2]) if len(parts) > 2 else 0.0
@@ -365,14 +387,35 @@ def running(paths: Paths) -> bool:
 
 def newest_run(paths: Paths) -> Path | None:
     try:
-        logs = sorted(paths.logs.glob("run-*.log"), key=lambda p: p.stat().st_mtime)
+        directory_mtime = paths.logs.stat().st_mtime_ns
     except OSError:
         return None
-    return logs[-1] if logs else None
+    key = str(paths.logs)
+    cached = _RUN_CACHE.get(key)
+    if cached and cached[0] == directory_mtime and cached[1].is_file():
+        return cached[1]
+    # Run logs are named run-YYYYMMDD-HHMMSS.log, so the greatest name is the
+    # newest. Scanning names is ~15 ms with 7,700 logs; stat'ing every file to
+    # order by mtime was 200-600 ms on every one-second panel refresh.
+    best: tuple[str, Path] | None = None
+    try:
+        with os.scandir(paths.logs) as entries:
+            for entry in entries:
+                name = entry.name
+                if (name.startswith("run-") and name.endswith(".log")
+                        and (best is None or name > best[0])):
+                    best = (name, Path(entry.path))
+    except OSError:
+        return None
+    if best is None:
+        _RUN_CACHE.pop(key, None)
+        return None
+    _RUN_CACHE[key] = (directory_mtime, best[1])
+    return best[1]
 
 
-def read_run(path: Path, tail: int = 12) -> RunInfo:
-    """Parse a run log: header, verdict counts and the last meaningful lines."""
+def read_run(path: Path, tail: int | None = None) -> RunInfo:
+    """Parse a run log: header, verdict counts and the whole meaningful log."""
     counts: dict[str, int] = {}
     started = ""
     queued = 0
@@ -396,7 +439,8 @@ def read_run(path: Path, tail: int = 12) -> RunInfo:
             lines.append(text)
     return RunInfo(
         name=path.name, started=started, queued=queued, counts=counts,
-        finished=finished, tail=tuple(lines[-tail:]),
+        finished=finished,
+        tail=tuple(lines if tail is None else lines[-tail:]),
     )
 
 
@@ -463,6 +507,167 @@ def load_archive(paths: Paths) -> list[str]:
     except OSError:
         return []
     return rows
+
+
+def archive_index(paths: Paths) -> array:
+    """Byte offsets of valid rows in ``downloads.tsv``, cached by size/mtime."""
+    path = paths.archive
+    try:
+        stat = path.stat()
+    except OSError:
+        return array("Q")
+    signature = (stat.st_size, stat.st_mtime_ns)
+    key = str(path)
+    with _INDEX_LOCK:
+        cached = _INDEX_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+    offsets = array("Q")
+    try:
+        with path.open("rb") as handle:
+            while True:
+                position = handle.tell()
+                raw = handle.readline()
+                if not raw:
+                    break
+                line = raw.rstrip(b"\r\n")
+                first = line.find(b"\t")
+                if first < 0:
+                    continue
+                second = line.find(b"\t", first + 1)
+                url = line[first + 1:] if second < 0 else line[first + 1:second]
+                if not url:
+                    continue
+                offsets.append(position)
+    except OSError:
+        return array("Q")
+    with _INDEX_LOCK:
+        _INDEX_CACHE[key] = (signature, offsets)
+    return offsets
+
+
+def _archive_page_at(path: Path, offsets: array, start: int, end: int) -> list[str]:
+    """Read raw lines at the requested byte offsets, preserving file order."""
+    if start >= len(offsets):
+        return []
+    chunk: list[str] = []
+    try:
+        with path.open("rb") as handle:
+            for position in offsets[start:end]:
+                handle.seek(position)
+                raw = handle.readline()
+                encoding = "utf-8-sig" if position == 0 else "utf-8"
+                chunk.append(
+                    raw.decode(encoding, "replace").rstrip("\r\n")
+                )
+    except OSError:
+        return []
+    return chunk
+
+
+def archive_page(paths: Paths, query: str = "", page: int = 0,
+                 per_page: int = 30) -> tuple[int, int, list[str]]:
+    """One History page streamed from ``downloads.tsv``.
+
+    Returns ``(total_rows, matched_rows, lines)`` where ``lines`` are the raw
+    rows of the requested page in ``downloads.tsv`` file order (no sorting or
+    reversal). Unfiltered pages use cached byte offsets, so paging does not
+    rescan the 26 MB archive; a search still scans it for matches.
+    """
+    needle = query.strip().lower()
+    page = max(0, int(page))
+    size = max(1, int(per_page))
+    start = page * size
+    end = start + size
+    if not needle:
+        offsets = archive_index(paths)
+        total = len(offsets)
+        chunk = _archive_page_at(paths.archive, offsets, start, end)
+        return total, total, chunk
+    total = 0
+    matched = 0
+    chunk = []
+    try:
+        with paths.archive.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            for line in handle:
+                text = line.rstrip("\r\n")
+                first = text.find("\t")
+                if first < 0:
+                    continue
+                second = text.find("\t", first + 1)
+                url = text[first + 1:] if second < 0 else text[first + 1:second]
+                if not url:
+                    continue
+                total += 1
+                if needle not in text.lower():
+                    continue
+                if start <= matched < end:
+                    chunk.append(text)
+                matched += 1
+    except OSError:
+        return 0, 0, []
+    return total, matched, chunk
+
+
+def search_all(paths: Paths, query: str) -> tuple[list[SearchMatch], dict[str, int]]:
+    """Every line containing ``query`` (case-insensitive) in the five records and logs.
+
+    Deliberately exhaustive: reads all of ``downloads.tsv``, the four record
+    files and every ``logs/*.log`` (newest log first). Returns the matches and
+    per-source counts; a blank query returns no matches.
+    """
+    text = query.strip()
+    counts = {
+        "downloads.tsv": 0,
+        "fail.txt": 0,
+        "later.txt": 0,
+        "offline.txt": 0,
+        "queue.txt": 0,
+        "logs": 0,
+    }
+    if not text:
+        return [], counts
+    needle = text.casefold()
+    matches: list[SearchMatch] = []
+
+    def scan(label: str, group: str, path: Path) -> None:
+        try:
+            with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                for number, raw in enumerate(handle, 1):
+                    line = raw.rstrip("\r\n")
+                    if needle in line.casefold():
+                        matches.append(SearchMatch(label, number, line))
+                        counts[group] += 1
+        except OSError:
+            return
+
+    for group, path in (
+        ("downloads.tsv", paths.archive),
+        ("fail.txt", paths.fail),
+        ("later.txt", paths.skip),
+        ("offline.txt", paths.offline),
+        ("queue.txt", paths.queue),
+    ):
+        scan(group, group, path)
+    try:
+        log_files = list(paths.logs.rglob("*.log"))
+    except OSError:
+        log_files = []
+
+    def mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    log_files.sort(key=lambda path: (mtime(path), path.name), reverse=True)
+    for path in log_files:
+        try:
+            label = "logs/" + path.relative_to(paths.logs).as_posix()
+        except ValueError:
+            label = f"logs/{path.name}"
+        scan(label, "logs", path)
+    return matches, counts
 
 
 def archive_fields(line: str) -> tuple[str, str, str, str, str]:
@@ -562,9 +767,15 @@ def snapshot(paths: Paths) -> Snapshot:
         fold_pending = sum(1 for line in _read(paths.fold_pending).splitlines() if line.strip())
     except OSError:
         fold_pending = 0
+    running_now = running(paths)
+    try:
+        planning_now = running_now and paths.planning.exists()
+    except OSError:
+        planning_now = False
     return Snapshot(
         paused=paths.paused.exists(),
-        running=running(paths),
+        running=running_now,
+        planning=planning_now,
         pid=lock_pid(paths),
         queue=tuple(read_lines(paths.queue)),
         clipboard=tuple(read_lines(paths.clipboard)),

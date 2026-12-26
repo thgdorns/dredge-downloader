@@ -2,8 +2,9 @@
 
 On Windows the clipboard sequence number is polled (a cheap integer) and the
 text is read only when it changes. Elsewhere the text is read and compared.
-Only http(s) URLs are returned, so passwords or random clipboard text never
-reach the queue.
+Only web URLs are returned, and bare domain/path links such as
+``mega.nz/folder/...`` are stored with ``https://``, so passwords or random
+clipboard text never reach the queue.
 
 pyperclip uses the native Windows API; on Linux it needs xclip, xsel or
 wl-clipboard installed.
@@ -18,22 +19,31 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .records import append_lines, read_lines
+from .records import append_lines, line_url, read_lines
 
-URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+URL_RE = re.compile(
+    r"https?://[^\s<>\"']+"
+    r"|(?<![\w@./-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,63}(?::\d+)?[/?#][^\s<>\"']*",
+    re.IGNORECASE,
+)
+_SCHEME = re.compile(r"https?://", re.IGNORECASE)
 _TRAILING = ").,;!?'\""
 
 
 def extract_urls(text: str) -> list[str]:
     """All distinct URLs in a clipboard text, in order.
 
-    A URL may be followed by a tab and a destination (``URL<TAB>folder or
-    absolute path``); that suffix is kept, because it tells dredge where the
-    files go. Any other text after the URL is ignored.
+    Bare domain/path links (``mega.nz/folder/...``) are recognized and stored
+    with ``https://``. A URL may be followed by tabs and a destination
+    (``URL<TAB>folder or absolute path``); that suffix is kept, because it
+    tells dredge where the files go. An empty destination before a third
+    column is preserved too, so ``URL<TAB><TAB>path`` keeps ``path`` in the
+    clipboard's referrer column. Any other text after the URL is ignored.
     """
     out: list[str] = []
     seen: set[str] = set()
@@ -42,12 +52,19 @@ def extract_urls(text: str) -> list[str]:
             url = match.group(0).rstrip(_TRAILING)
             if not url:
                 continue
+            if not _SCHEME.match(url):
+                url = "https://" + url
+            if url in seen:
+                continue
             rest = line[match.end():]
-            spec = rest[1:].strip() if rest.startswith("\t") else ""
+            spec = ""
+            if rest.startswith("\t"):
+                # Keep further tab-separated columns, including an empty
+                # destination before a third (referrer) column.
+                spec = rest[1:].rstrip().lstrip(" ")
             item = f"{url}\t{spec}" if spec else url
-            if item not in seen:
-                seen.add(item)
-                out.append(item)
+            seen.add(url)
+            out.append(item)
     return out
 
 
@@ -142,11 +159,16 @@ class Capture:
     def __init__(
         self, inbox: str | Path, interval: float = 0.25,
         on_added=None, on_duplicate=None,
+        enabled: Callable[[], bool] | None = None,
     ) -> None:
         self.inbox = Path(inbox)
         self.interval = interval
         self.on_added = on_added
         self.on_duplicate = on_duplicate
+        # Optional live switch: while it returns False the watcher idles
+        # without reading the clipboard, so the panel can toggle monitoring
+        # without restarting Dredge.
+        self.enabled = enabled
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -161,6 +183,9 @@ class Capture:
     def _run(self) -> None:
         watcher = ClipboardWatcher(interval=self.interval)
         while not self._stop.is_set():
+            if self.enabled is not None and not self.enabled():
+                self._stop.wait(self.interval)
+                continue
             try:
                 urls = watcher.poll()
             except Exception:  # noqa: BLE001 - a clipboard fault must not kill capture
@@ -169,10 +194,16 @@ class Capture:
                 # One copy can update the clipboard more than once, and the same
                 # link may be copied again later: clipboard.txt keeps one line
                 # per link, like queue.txt.
-                known = set(read_lines(self.inbox))
-                unique = list(dict.fromkeys(urls))
-                fresh = [url for url in unique if url not in known]
-                duplicates = [url for url in unique if url in known]
+                known = {line_url(line) for line in read_lines(self.inbox)}
+                unique: list[str] = []
+                batch_urls: set[str] = set()
+                for item in urls:
+                    url = line_url(item)
+                    if url and url not in batch_urls:
+                        batch_urls.add(url)
+                        unique.append(item)
+                fresh = [item for item in unique if line_url(item) not in known]
+                duplicates = [item for item in unique if line_url(item) in known]
                 if fresh:
                     try:
                         append_lines(self.inbox, fresh)

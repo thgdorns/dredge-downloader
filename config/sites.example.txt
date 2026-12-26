@@ -2,13 +2,13 @@
 # One line per site; every key is optional:
 #
 #     <host>  [keep=N|all] [min=SIZE] [id=REGEX] [also=HOSTS] [serial] [native]
-#             [probe=HOSTS] [gdl=KEY=VAL,...] [key=PARAM] [playlist=SEG]
+#             [probe=HOSTS] [gdl=KEY=VAL,...] [key=PARAM] [playlist=SEG] [list=REGEX]
 #             [postid=REGEX] [posturl=URL] [itemurl=URL] [tpl=TEMPLATE]
 #             [folder=REGEX] [cookiedrop=NAMES] [engine=NAME] [author=NAME] [dest=NAME]
 #             [oauth=SITE] [locked=REGEX] [expand=REGEX] [pageurl=URL]
-#             [itemlink=REGEX]
-#             [gdl=OPTIONS] [yt=ARGS]
-#             [rewrite=REGEX=>URL]
+#             [itemlink=REGEX] [profileurl=URL] [profilekey=KEY] [listurl=URL]
+#             [listkey=KEY] [idkey=KEY] [apiheaders=HEADERS] [retryfilter=post_file]
+#             [gdl=OPTIONS] [yt=ARGS] [rewrite=REGEX=>URL]
 #     *       [strip=REGEX] [dlstrip=REGEX] [keepfrag=REGEX]
 #
 #   <host>       subdomains match (example.com covers www.example.com)
@@ -23,6 +23,8 @@
 #   gdl=K=V,...  extra gallery-dl options for this site
 #   key=PARAM    the query argument that names the item (watch?v=...)
 #   playlist=SEG creator pages: <host>/<service>/<SEG>/<user> is a list of posts
+#   list=REGEX   creator/listing pages yt-dlp can list flat (--flat-playlist):
+#                the page is expanded into item URLs instead of crawled
 #   postid=REGEX how a file of a post starts; group 1 is the post id
 #   posturl=URL  the URL a post row is filed under; {host} {service} {user} {id}
 #   itemurl=URL  the URL of one item, for probe mode; adds {slug}
@@ -33,6 +35,18 @@
 #                per-item URLs; group 1 is the page id
 #   pageurl=URL  paginated HTML listing template: {host} {id} {page}
 #   itemlink=REGEX regex over a listing page; group 1 is the item id
+#   profileurl=URL profilekey=KEY listurl=URL listkey=KEY idkey=KEY apiheaders=HEADERS
+#                with expand= and itemurl=: list through a JSON API. profileurl
+#                ({host} {user}) is fetched once; profilekey is the dotted JSON
+#                path to the user id. listurl is paged from {page}=0 ({host}
+#                {user} {id}) until an empty page or fewer items than limit=
+#                (default 50); listkey is the dotted path to the items list
+#                (empty = top-level array), idkey the item id field (default
+#                id). apiheaders adds Name:Value headers, comma separated.
+#   retryfilter=post_file  a partial retry builds a gallery-dl --filter that
+#                skips files already in the downloads.tsv row, matched as
+#                {post_id}_{file_id} against the recorded filename stem; files
+#                stay skipped even after they were deleted from disk (Fantia)
 #   tpl=TEMPLATE yt-dlp output template for this site
 #   folder=REGEX file hosts: the collection folder name is capture group 1
 #   engine=NAME  gdl/megadl/mdrs: the only engine for this host;
@@ -56,7 +70,7 @@
 *                      strip=^(utm_.*|gclid|fbclid|igshid|msclkid|ad_sub|subid\d*|campaign_id|campaign|reff|ref_src|site_id|trx|promo|aff|usp|is_from_webapp|feature|ref|ch|t|time_continue|timestamp)$
 
 example.com            keep=all  min=0
-youtube.com            keep=all  min=0  key=v  also=youtu.be  native
+youtube.com            keep=all  min=0  key=v  also=youtu.be  native  list=^/(?:playlist|(?:@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)(?:/(?:videos|shorts|streams|live|playlists))?)/?$  # playlists and channel tabs expand with yt-dlp --flat-playlist
 # nicovideo.jp: yt-dlp is the only engine with a niconico video extractor
 # (gallery-dl only has seiga.nicovideo.jp images). --write-description writes
 # <uploader>/<title>.description for the video, and the default
@@ -69,4 +83,4 @@ nicovideo.jp           keep=all  min=0  engine=yt-dlp  also=nico.ms  id=[a-z]{2}
 # n.sfw.video is handled by yt-dlp's generic tier (no dedicated extractor).
 # --write-description keeps the post text; -S res avoids the LQ rendition,
 # which the generic extractor marks quality=1, so every video lands as 1080p.
-n.sfw.video            keep=all  min=0  tpl=n.sfw.video/%(title).200s.%(ext)s  id=[0-9]+  yt=--write-description,-S,res  rewrite=^(https?://(?:www\.)?n\.sfw\.video/video/[^/?#]+/[^/?#]+)$=>\1/
+n.sfw.video            keep=all  min=0  dest=n.sfw.video  id=[0-9]+  yt=--write-description,-S,res  rewrite=^(https?://(?:www\.)?n\.sfw\.video/video/[^/?#]+/[^/?#]+)$=>\1/

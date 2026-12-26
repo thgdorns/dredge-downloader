@@ -21,6 +21,12 @@ layout = creator
 path = E:\Downloads\misc
 layout = flat
 
+# A site can get its own named root instead of a folder template: n.sfw.video
+# keeps its videos and descriptions flat in its own folder.
+[dest:n.sfw.video]
+path = E:\Downloads\n.sfw.video
+layout = flat
+
 destination_default = default
 
 # Only destinations on the default destination's drive are moved to a fallback
@@ -52,16 +58,25 @@ gdl =
 megatools = D:\Warez\megatools
 mediafire = D:\Warez\mediafire_rs
 
+# Maximum concurrent downloads per site, 0 = no limit, 1-16. Adds the cap
+# globally on top of the sites.txt serial rules (a lower serial rule still wins).
+max_per_site = 0
+
 # --- login cookies ----------------------------------------------------------
 # Browser to export cookies from on startup ('' = never refresh). Firefox-family
 # browsers can be open; Chromium-based ones lock their cookie database.
 cookies_browser = floorp
 
 # --- runtime ----------------------------------------------------------------
+# Startup checks: self-update engines and begin watching the clipboard.
+check_engine_updates = on
+clipboard_monitor = on
 idle_seconds = 3
 progress_every_seconds = 15
 fold_batch_rows = 25
 fold_batch_seconds = 60
+# Warn when one URL writes this many files or more (0 = off).
+warn_page_listing = 8
 
 # The automatic sidecar scan (menu 1 -> S). on = every download reads its
 # .description/JSON sidecars for links, stages them in data/clipboard.txt as
@@ -72,6 +87,21 @@ fold_batch_seconds = 60
 # referrer is the queue URL that produced the download (it stays on the panel's
 # Clipboard tab and is dropped when the line is queued). Off by default.
 scan_links = off
+
+# Duplicate checking against queue/fail/offline/later and downloads.tsv when
+# queueing clipboard links only. URLs already in queue.txt are always honoured
+# by the pass, even when their record exists (turn this off to queue such a
+# clipboard link; turning it back on does not remove queue lines). On by
+# default; saved here so toggling it survives a restart.
+records_check = on
+
+# Clipboard tab "Probe mode" switch. On = queueing a container URL (MEGA
+# folder, gallery-dl/yt-dlp page) expands it into its constituent rows in
+# clipboard.txt for review instead of queueing it; off = normal queueing.
+# yt-dlp playlist/profile pages expand to their video page links with the
+# video title in the referrer column (yt-dlp's default probe behavior).
+# Off by default; saved here so toggling it survives a restart.
+clipboard_probe = off
 
 # --- e-hentai / ex-hentai ---------------------------------------------------
 # e-hentai charges GP (or the Full Image Quota it buys) for an original image

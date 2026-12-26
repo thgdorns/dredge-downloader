@@ -8,6 +8,7 @@ The legacy script kept these as script-scope hashtables (``$seen``, ``$failed``,
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 import subprocess
@@ -18,7 +19,15 @@ from pathlib import Path
 
 from . import records
 from .archive import load_sets
-from .config import WHEN_DONE_ACTIONS, Paths, Runtime, save_setting
+from .config import (
+    WHEN_DONE_ACTIONS,
+    Paths,
+    Runtime,
+    Settings,
+    save_setting,
+    write_gallery_runtime,
+)
+from .support import KnownLinks, Support
 from .urls import Knowledge
 
 
@@ -63,12 +72,10 @@ def update_failed_set(runtime: Runtime, knowledge: Knowledge) -> None:
 
 
 # The run-only switches the console menu and the web panel share. The engine
-# writes them at start, so a restart resets them; scan_links is persistent and
-# lives in config/dredge.conf instead. Values are bool or one of
-# WHEN_DONE_ACTIONS.
+# writes them at start, so a restart resets them; scan_links, clipboard_monitor,
+# strict_generic and records_check are persistent and live in config/dredge.conf
+# instead. Values are bool or one of WHEN_DONE_ACTIONS.
 _LIVE_DEFAULTS: dict[str, bool | str] = {
-    "records_check": True,
-    "strict_mode": False,
     "when_done": "off",
 }
 
@@ -137,8 +144,6 @@ def write_runtime_options(runtime: Runtime) -> None:
     if runtime.settings.dry_run:
         return
     write_live_options(runtime.paths, {
-        "records_check": runtime.archive_check,
-        "strict_mode": runtime.strict_generic,
         "when_done": runtime.when_done,
     })
 
@@ -177,31 +182,97 @@ def scan_links_on(paths: Paths, fallback: str = "off") -> bool:
     return value not in ("", "off", "no", "false", "0")
 
 
+def strict_generic_on(paths: Paths, fallback: bool = False) -> bool:
+    value = config_value(paths, "strict_generic", "").strip().lower()
+    if not value:
+        return fallback
+    return value not in ("", "off", "no", "false", "0")
+
+
+def records_check_on(paths: Paths, fallback: bool = True) -> bool:
+    """Whether duplicate checks against the records are enabled (saved)."""
+    value = config_value(paths, "records_check", "").strip().lower()
+    if not value:
+        return fallback
+    return value not in ("off", "no", "false", "0")
+
+
+def clipboard_probe_on(paths: Paths, fallback: bool = False) -> bool:
+    """Whether the Clipboard tab's Probe mode toggle is on (saved)."""
+    value = config_value(paths, "clipboard_probe", "").strip().lower()
+    if not value:
+        return fallback
+    return value not in ("off", "no", "false", "0")
+
+
 def init_live_options(runtime: Runtime) -> None:
     """Start a run from its effective switches, not the previous run's file."""
     if runtime.settings.dry_run:
         return
-    runtime.archive_check = True
+    runtime.archive_check = records_check_on(
+        runtime.paths, runtime.settings.records_check
+    )
+    runtime.settings.records_check = runtime.archive_check
     runtime.strict_generic = runtime.settings.strict_generic
     runtime.when_done = "off"
     write_runtime_options(runtime)
 
 
 def refresh_live_options(runtime: Runtime) -> None:
-    """Read the panel's switches and the saved scan setting into the run."""
+    """Read the panel's switches and the saved settings into the run."""
     if runtime.settings.dry_run:
         return
     values = read_live_options(runtime.paths, defaults={
-        "records_check": runtime.archive_check,
-        "strict_mode": runtime.strict_generic,
         "when_done": runtime.when_done,
     })
-    runtime.archive_check = bool(values["records_check"])
-    runtime.strict_generic = bool(values["strict_mode"])
+    runtime.archive_check = records_check_on(
+        runtime.paths, runtime.settings.records_check
+    )
+    runtime.settings.records_check = runtime.archive_check
     runtime.when_done = str(values["when_done"])
+    if runtime.load_overrides.get("strict_generic"):
+        runtime.strict_generic = True
+    else:
+        runtime.strict_generic = strict_generic_on(
+            runtime.paths, runtime.settings.strict_generic
+        )
+    runtime.settings.strict_generic = runtime.strict_generic
     runtime.settings.scan_links = config_value(
         runtime.paths, "scan_links", runtime.settings.scan_links
     )
+    runtime.settings.clipboard_monitor = config_value(
+        runtime.paths, "clipboard_monitor", runtime.settings.clipboard_monitor
+    )
+    runtime.settings.clipboard_probe = config_value(
+        runtime.paths, "clipboard_probe", runtime.settings.clipboard_probe
+    )
+
+
+def reload_settings(runtime: Runtime) -> None:
+    """Re-read config/dredge.conf before a pass (on resume), keeping the CLI
+    overrides and runtime-only switch (when_done). Mutates the Settings object
+    in place so references held by the loop, watcher and future workers see the
+    new values."""
+    try:
+        fresh = Settings.load(runtime.paths, **runtime.load_overrides)
+    except Exception:  # noqa: BLE001 - a bad edit must not end the run
+        return
+    for info in dataclasses.fields(Settings):
+        setattr(runtime.settings, info.name, getattr(fresh, info.name))
+    runtime.max_downloads = max(1, int(fresh.max_downloads))
+    runtime.archive_check = bool(fresh.records_check)
+    # gallery-dl.runtime.json carries gdl_dir from these settings; keep it
+    # current with the resumed config instead of only at startup.
+    write_gallery_runtime(runtime.paths, runtime.settings)
+
+
+def reload_knowledge(runtime: Runtime, knowledge: Knowledge) -> None:
+    """Re-read config/sites.txt and config/mirrors.txt before a pass (on resume).
+
+    Mutates the Knowledge object in place so the loop, menu, probe and panel
+    keep seeing the same instance, as reload_settings does for Settings.
+    """
+    knowledge.reload(runtime.paths.config)
 
 
 def clear_live_options(paths: Paths) -> None:
@@ -274,8 +345,8 @@ def edit_clipboard(
     subfolder (``URL<TAB>folder``), and answering "y" at the prompt is the only
     thing that moves the lines into ``queue.txt``. A scanned line's third
     column (the referrer) is dropped on the way, exactly as the panel does it.
-    Returns how many queue lines were added (two lines that differ only by
-    referrer are one queue line).
+    Returns how many queue lines were added (canonical duplicates are one
+    queue line). Strict-mode unsupported lines stay in clipboard.txt.
     """
     migrate_clipboard(paths)
     paths.clipboard.parent.mkdir(parents=True, exist_ok=True)
@@ -292,11 +363,39 @@ def edit_clipboard(
     if answer.strip().lower() not in ("y", "yes"):
         out("left in clipboard.txt.")
         return 0
-    queued = list(dict.fromkeys(
-        records.clipboard_queue_line(line) for line in lines
-    ))
+    knowledge = Knowledge.load(paths.config)
+    check_records = records_check_on(paths)
+    known = (
+        KnownLinks.load(paths, knowledge, include_archive=True)
+        if check_records else None
+    )
+    support = Support.load(paths, knowledge) if strict_generic_on(paths) else None
+    queued: list[str] = []
+    kept: list[str] = []
+    filtered = 0
+    skipped = 0
+    batch_keys: set[str] = set()
+    for line in lines:
+        url = records.line_url(line)
+        keys = records.line_keys(url, knowledge)
+        if keys & batch_keys:
+            skipped += 1
+            continue
+        if known is not None and known.status(url):
+            skipped += 1
+            continue
+        if support is not None and not support.supports(url):
+            filtered += 1
+            kept.append(line)
+            continue
+        batch_keys.update(keys)
+        queued.append(records.clipboard_queue_line(line))
     records.append_lines(paths.queue, queued)
-    records.write_lines(paths.clipboard, [])
+    records.write_lines(paths.clipboard, kept)
+    if skipped:
+        out(f"{skipped} duplicate/failed/parked link(s) skipped.")
+    if filtered:
+        out(f"{filtered} unsupported link(s) filtered out (strict mode).")
     out(f"{len(queued)} link(s) moved to queue.txt.")
     return len(queued)
 

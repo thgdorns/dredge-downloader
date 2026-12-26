@@ -2,10 +2,12 @@
 
 A download writes metadata beside its files: yt-dlp's ``.description``,
 gallery-dl's ``<file>.<ext>.json`` postprocessor output, and a post's
-``info.json``. This module reads those sidecars for http(s) links, stages each
+``info.json``. This module reads those sidecars for web links, stages each
 link in ``data/clipboard.txt`` and removes the sidecar afterwards - the links
-are the only part worth keeping. This is the whole sidecar policy now: the
-engines write their default JSON/description files, and the scan consumes them.
+are the only part worth keeping. Bare ``mega.nz/...``/``mediafire.com/...``
+links in that text are recognized and stored with ``https://``. This is the
+whole sidecar policy now: the engines write their default JSON/description
+files, and the scan consumes them.
 
 A clipboard line has three tab-separated columns::
 
@@ -29,12 +31,23 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Paths, Settings
-from .records import append_unique_lines
+from .records import append_unique_url_lines
 from .trash import recycle
 
-# Only links dredge can download. Other schemes (mailto:, ftp:) stay out of
-# clipboard.txt, which is a staging list for the queue.
-URL_RE = re.compile(r"https?://[^\s\"'<>\\^`|]+", re.IGNORECASE)
+# Only web links dredge can download. Other schemes (mailto:, ftp:) stay out of
+# clipboard.txt, which is a staging list for the queue. A bare domain with a
+# path/query/fragment (``mega.nz/folder/...``) is accepted too; extract_links
+# gives it an https:// scheme.
+_HOST = (
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,63}(?::\d+)?"
+)
+URL_RE = re.compile(
+    r"https?://[^\s\"'<>\\^`|]+"
+    rf"|(?<![\w@./-]){_HOST}[/?#][^\s\"'<>\\^`|]*",
+    re.IGNORECASE,
+)
+_SCHEME = re.compile(r"https?://", re.IGNORECASE)
 
 # Punctuation that is far more likely to be sentence/markdown noise than part
 # of the URL itself.
@@ -46,15 +59,20 @@ _TRAILING_JUNK = ".,;:!?'\"\u201d\u2019\u00bb)]}>*"
 # visible text reads as one link, so reattach the fragment to the anchor text
 # before extracting and drop the anchor tag. The href copy is the same short
 # URL and goes away with the tag; the fragmentless check below also drops it
-# if some other shape leaves both copies behind.
+# if some other shape leaves both copies behind. The anchor text may itself be
+# a bare domain/path link.
 _ANCHOR_FRAGMENT = re.compile(
-    r"(?is)<a\b[^>]*>\s*(https?://[^<]*?)\s*</a>\s*(#[A-Za-z0-9_\-./?=&%]+)"
+    r"(?is)<a\b[^>]*>\s*((?:https?://|" + _HOST + r"[/?#])[^<]*?)\s*</a>\s*"
+    r"(#[A-Za-z0-9_\-./?=&%]+)"
 )
 
 # Posts and sidecars that carry their body in these keys. A gallery-dl metadata
 # sidecar's ``attachments``/``file`` URLs point at the files already on disk,
-# so they are never scanned.
-_BODY_KEYS = ("content", "description")
+# so they are never scanned. ``comment``/``blogpost_text``/``content_comment``
+# are the Fantia-side body fields.
+_BODY_KEYS = (
+    "content", "description", "comment", "blogpost_text", "content_comment",
+)
 
 # A post's whole metadata lives here; every other JSON name is unrelated data
 # (a game mod's upgrades table, for example) and must not be consumed.
@@ -95,14 +113,20 @@ def _clean_url(url: str) -> str:
 
 
 def extract_links(text: str) -> list[str]:
-    """Distinct http(s) links in ``text``, in order of first appearance."""
+    """Distinct web links in ``text``, in order of first appearance.
+
+    A bare domain/path link is normalized to ``https://``.
+    """
     text = _ANCHOR_FRAGMENT.sub(r"\1\2", text or "")
     seen: set[str] = set()
     links: list[str] = []
     for match in URL_RE.finditer(text):
         # HTML bodies carry &amp; where the URL itself has &. The regex sees the
         # entity, so decode it before the trailing-punctuation pass.
-        url = _clean_url(html.unescape(match.group(0)).strip())
+        raw = html.unescape(match.group(0)).strip()
+        if not _SCHEME.match(raw):
+            raw = "https://" + raw
+        url = _clean_url(raw)
         if not url or url in seen:
             continue
         seen.add(url)
@@ -137,16 +161,9 @@ def json_body(text: str) -> str | None:
     return None
 
 
-def json_dump_bodies(text: str) -> list[str]:
-    """Post bodies from gallery-dl's ``--dump-json`` output.
-
-    The output is a JSON array of ``[message_type, data]`` entries, often
-    preceded by warning lines from the engine. Only dicts carrying a post body
-    are read; a file entry's ``attachments``/``file`` URLs are the files, not
-    links the post handed out.
-    """
+def _dump_data(text: str):
+    """The JSON array gallery-dl's ``--dump-json`` printed, or None."""
     decoder = json.JSONDecoder()
-    parsed = None
     start = (text or "").find("[")
     while start != -1:
         try:
@@ -155,9 +172,20 @@ def json_dump_bodies(text: str) -> list[str]:
             start = text.find("[", start + 1)
             continue
         if isinstance(value, list):
-            parsed = value
-            break
+            return value
         start = text.find("[", start + 1)
+    return None
+
+
+def json_dump_bodies(text: str) -> list[str]:
+    """Post bodies from gallery-dl's ``--dump-json`` output.
+
+    The output is a JSON array of ``[message_type, data]`` entries, often
+    preceded by warning lines from the engine. Only dicts carrying a post body
+    are read; a file entry's ``attachments``/``file`` URLs are the files, not
+    links the post handed out.
+    """
+    parsed = _dump_data(text)
     if parsed is None:
         return []
     bodies: list[str] = []
@@ -176,6 +204,79 @@ def json_dump_bodies(text: str) -> list[str]:
 
     walk(parsed)
     return bodies
+
+
+# gallery-dl.conf files the kemono family (pawchive, kemono, coomer) under
+# <creator>\<post id>: the first non-empty of these fields is the creator,
+# "id" is the folder below it.
+_KEMONO_CATEGORIES = frozenset({"pawchive", "kemono", "coomer"})
+_AUTHOR_KEYS = ("uploader", "uploader_name", "channel", "artist", "creator")
+_UNSAFE_SEGMENT = re.compile(r'[\\/:*?"<>|]')
+
+
+def _segment(value: str) -> str:
+    return _UNSAFE_SEGMENT.sub("_", value).strip().rstrip(".")
+
+
+def _kemono_folder(node: dict) -> str:
+    """``<creator>\\<post id>`` for one dumped post node, or ``""``.
+
+    Only the kemono family has the plain creator-then-id directory template;
+    other extractors use their own templates, so nothing is guessed for them.
+    """
+    if str(node.get("category", "")).lower() not in _KEMONO_CATEGORIES:
+        return ""
+    candidates: list[str] = []
+    for key in _AUTHOR_KEYS:
+        value = node.get(key)
+        if isinstance(value, str):
+            candidates.append(value)
+    username = node.get("username")
+    if isinstance(username, str):
+        candidates.append(username)
+    for key in ("user", "author", "account"):
+        value = node.get(key)
+        if isinstance(value, dict):
+            for sub in ("name", "username"):
+                if isinstance(value.get(sub), str):
+                    candidates.append(value[sub])
+    candidates.append(str(node.get("category") or ""))
+    author = next((name.strip() for name in candidates if name.strip()), "")
+    post_id = str(node.get("id") or "").strip()
+    creator = _segment(author)
+    post = _segment(post_id)
+    if creator and post:
+        return f"{creator}\\{post}"
+    return post
+
+
+def json_dump_folder(text: str) -> str:
+    """The creator/post folder of the post in gallery-dl's ``--dump-json``.
+
+    A parked post has no downloaded files, so no sidecar knows where its links
+    belong; the dump's own metadata still names the folder gallery-dl would
+    file the post under. ``""`` when the dump names none.
+    """
+    parsed = _dump_data(text)
+    if not parsed:
+        return ""
+    found = ""
+
+    def walk(node) -> None:
+        nonlocal found
+        if found:
+            return
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            for key in _BODY_KEYS:
+                if isinstance(node.get(key), str):
+                    found = _kemono_folder(node)
+                    return
+
+    walk(parsed)
+    return found
 
 
 def is_sidecar(path: Path, siblings: Iterable[str] = ()) -> bool:
@@ -305,8 +406,7 @@ def consume(
         else:
             to_remove.append(path)
 
-    unique = list(dict.fromkeys(lines))
-    added = append_unique_lines(paths.clipboard, unique) if unique else 0
+    added = append_unique_url_lines(paths.clipboard, lines) if lines else 0
 
     removed = 0
     if to_remove:
@@ -340,6 +440,5 @@ def consume_bodies(
             if url in ignored:
                 continue
             lines.append(_clipboard_line(url, folder, referrer))
-    unique = list(dict.fromkeys(lines))
-    added = append_unique_lines(paths.clipboard, unique) if unique else 0
+    added = append_unique_url_lines(paths.clipboard, lines) if lines else 0
     return ScanResult(links=added, scanned=scanned)

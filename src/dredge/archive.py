@@ -1,9 +1,11 @@
 """Reader/writer for ``data/downloads.tsv``.
 
-Columns: timestamp, URL, names (``;``), sizes in bytes (``;``), author.
+Columns: timestamp, URL, names (``;``), sizes in bytes (``;``), folder, notes.
 The URL is canonical and scheme-less; a MEGA row keeps its ``#passkey`` because
-that fragment is the decryption key, not a page anchor.
-The author column is the creator folder the files went into, not the path: the
+that fragment is the decryption key, not a page anchor. The optional sixth
+notes column is omitted for ordinary rows; a manual "mark as done" row carries
+the user's note there.
+The folder column is the folder the files went into, not the drive path: the
 drive changes with every fallback (and E: comes and goes), while ``Arzagod`` or
 ``Jinxedmd`` still says where to look. Legacy rows with three or four columns are
 accepted: the URL is still there, the rest may not be, and an old fifth column
@@ -24,7 +26,9 @@ from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 
+from .records import _locked
 from .urls import Knowledge
+from .urls import seen_id as _seen_id_value
 
 _UTF8 = "utf-8"
 
@@ -35,7 +39,8 @@ class Row:
     url: str
     names: tuple[str, ...] = ()
     sizes: tuple[int, ...] = ()
-    author: str = ""
+    folder: str = ""
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -66,9 +71,17 @@ def parse_row(line: str) -> Row | None:
     if len(fields) < 2:
         return None
     names = tuple(n for n in fields[2].split(";") if n) if len(fields) > 2 else ()
-    sizes = _ints(fields[3].split(";")) if len(fields) > 3 else ()
-    author = fields[4].strip() if len(fields) > 4 else ""
-    return Row(timestamp=fields[0], url=fields[1], names=names, sizes=sizes, author=author)
+    sizes = (
+        _ints(fields[3].split(";"))
+        if len(fields) > 3 and fields[3].strip()
+        else ()
+    )
+    folder = fields[4].strip() if len(fields) > 4 else ""
+    note = fields[5].strip() if len(fields) > 5 else ""
+    return Row(
+        timestamp=fields[0], url=fields[1], names=names, sizes=sizes,
+        folder=folder, note=note,
+    )
 
 
 def read_rows(path: str | Path) -> Iterator[Row]:
@@ -85,7 +98,8 @@ def read_rows(path: str | Path) -> Iterator[Row]:
 def format_row(row: Row) -> str:
     names = ";".join(row.names)
     sizes = ";".join(str(n) for n in row.sizes)
-    return f"{row.timestamp}\t{row.url}\t{names}\t{sizes}\t{row.author}"
+    line = f"{row.timestamp}\t{row.url}\t{names}\t{sizes}\t{row.folder}"
+    return f"{line}\t{row.note}" if row.note else line
 
 
 def append_row(path: str | Path, row: Row) -> None:
@@ -158,6 +172,7 @@ def load_sets(path: str | Path, knowledge: Knowledge) -> tuple[set[str], set[str
     p = Path(path)
     if not p.exists():
         return seen, seen
+    mirrors = knowledge.mirrors
     with p.open(encoding=_UTF8, errors="replace") as fh:
         for line in fh:
             tab = line.find("\t")
@@ -169,15 +184,81 @@ def load_sets(path: str | Path, knowledge: Knowledge) -> tuple[set[str], set[str
             if not url:
                 continue
             seen.add(url)
-            for key in knowledge.keys(url):
-                seen.add(key)
-            ident = knowledge.seen_id(url)
-            if ident:
-                seen.add(ident)
+            # Most archive rows are already canonical. Skip the expensive full
+            # parser for the no-query/no-fragment form; anything with a query,
+            # fragment or a rewrite rule takes the original slow path.
+            if "?" in url or "#" in url:
+                for key in knowledge.keys(url):
+                    seen.add(key)
+                ident = knowledge.seen_id(url)
+                if ident:
+                    seen.add(ident)
+                continue
+            text = url.strip()
+            if "://" in text:
+                text = text.split("://", 1)[1]
+            host_raw, _sep, rest = text.partition("/")
+            host_raw = host_raw.lower().removeprefix("www.")
+            rule = knowledge.rule_for_host(host_raw) if host_raw else None
+            if rule and rule.rewrite:
+                for key in knowledge.keys(url):
+                    seen.add(key)
+                ident = knowledge.seen_id(url)
+                if ident:
+                    seen.add(ident)
+                continue
+            rest = rest.removesuffix("/")
+            if rest == "/":
+                rest = ""
+            host = mirrors.lang_host(host_raw)
+            host = mirrors.aliases.get(host, host)
+            canonical = host + (("/" + rest) if rest else "")
+            seen.add(canonical)
+            target = mirrors.mirrors.get(host, host)
+            seen.add(target + (("/" + rest) if rest else ""))
+            if rule and rule.id:
+                value = _seen_id_value(url, rule.id)
+                if value:
+                    seen.add(f"id:{rule.key or rule.host}:{value}")
     return seen, seen
 
 
+def record_manual_row(archive: str | Path, row: Row) -> None:
+    """Prepend one manual row (newest first) under the writer lock.
+
+    The row is always added, even when the URL is already archived: a manual
+    download is a distinct record of the user completing that link by hand.
+    """
+    p = Path(archive)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    line = format_row(row)
+    with _locked(p):
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        with tmp.open("wb") as out:
+            out.write((line + "\r\n").encode(_UTF8))
+            if p.exists():
+                with p.open("rb") as src:
+                    shutil.copyfileobj(src, out, length=1024 * 1024)
+        tmp.replace(p)
+
+
 def merge_pending(
+    pending: str | Path,
+    archive: str | Path,
+    seen: set[str],
+    archived: set[str],
+    knowledge: Knowledge,
+    *,
+    write: bool = True,
+) -> MergeResult:
+    """Fold ``fold-pending.tsv`` into the archive (newest row on top)."""
+    with _locked(Path(archive)):
+        return _merge_pending_unlocked(
+            pending, archive, seen, archived, knowledge, write=write
+        )
+
+
+def _merge_pending_unlocked(
     pending: str | Path,
     archive: str | Path,
     seen: set[str],
@@ -364,7 +445,7 @@ def merge_pending(
             sizes.append("0")
         new_names = [n for n in fields[2].split(";") if n]
         new_sizes = [s for s in fields[3].split(";") if s] if len(fields) > 3 and fields[3] else []
-        new_author = fields[4].strip() if len(fields) > 4 else ""
+        new_folder = fields[4].strip() if len(fields) > 4 else ""
 
         changed = False
         if old[1] and "#" not in old[1] and "#" in url:
@@ -387,8 +468,8 @@ def merge_pending(
                 names.append(name)
                 sizes.append(size)
                 changed = True
-        if new_author and not old[4].strip():
-            old[4] = new_author
+        if new_folder and not old[4].strip():
+            old[4] = new_folder
             changed = True
         if changed:
             old[2] = ";".join(names)

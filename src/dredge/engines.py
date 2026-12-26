@@ -76,6 +76,21 @@ class _ExtendedLimit(ctypes.Structure):
     ]
 
 
+class _ProcessEntry32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ProcessID", ctypes.c_uint32),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", ctypes.c_uint32),
+        ("cntThreads", ctypes.c_uint32),
+        ("th32ParentProcessID", ctypes.c_uint32),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_uint32),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
 def _kernel32():
     lib = ctypes.WinDLL("kernel32", use_last_error=True)
     lib.CreateJobObjectW.restype = ctypes.c_void_p
@@ -126,6 +141,134 @@ def _adopt(proc: subprocess.Popen) -> None:
         print(f"[dredge] could not adopt engine process: {exc}")
 
 
+_active_procs: dict[int, subprocess.Popen] = {}
+_active_procs_lock = threading.Lock()
+
+
+def _register_active_proc(proc: subprocess.Popen) -> None:
+    with _active_procs_lock:
+        _active_procs[threading.get_ident()] = proc
+
+
+def _unregister_active_proc(proc: subprocess.Popen) -> None:
+    with _active_procs_lock:
+        ident = threading.get_ident()
+        if _active_procs.get(ident) is proc:
+            _active_procs.pop(ident, None)
+
+
+def _process_tree_pids(root_pid: int) -> list[int]:
+    """``root_pid`` followed by every live descendant, from the process table.
+
+    The parent link survives a dead parent on Windows (the finished process's
+    PID stays in the child's ParentProcessId), so this still finds an engine
+    child after a PyInstaller launcher or an earlier kill took the root down.
+    """
+    if root_pid <= 0:
+        return []
+    if sys.platform != "win32":
+        return [root_pid]
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel32.CreateToolhelp32Snapshot
+        create.restype = ctypes.c_void_p
+        create.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        first = kernel32.Process32FirstW
+        first.restype = ctypes.c_int
+        first.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessEntry32W)]
+        following = kernel32.Process32NextW
+        following.restype = ctypes.c_int
+        following.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessEntry32W)]
+        close = kernel32.CloseHandle
+        close.restype = ctypes.c_int
+        close.argtypes = [ctypes.c_void_p]
+        handle = create(0x00000002, 0)          # TH32CS_SNAPPROCESS
+        invalid = ctypes.c_void_p(-1).value
+        if not handle or handle == invalid:
+            return [root_pid]
+        children: dict[int, list[int]] = {}
+        try:
+            entry = _ProcessEntry32W()
+            entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+            ok = first(handle, ctypes.byref(entry))
+            while ok:
+                children.setdefault(
+                    entry.th32ParentProcessID, []
+                ).append(entry.th32ProcessID)
+                ok = following(handle, ctypes.byref(entry))
+        finally:
+            close(handle)
+    except Exception:  # noqa: BLE001 - fall back to the root PID alone
+        return [root_pid]
+    out = [root_pid]
+    seen = {root_pid}
+    index = 0
+    while index < len(out):
+        parent = out[index]
+        index += 1
+        for child in children.get(parent, ()):
+            if child not in seen:
+                seen.add(child)
+                out.append(child)
+    return out
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> bool:
+    """Kill ``proc`` and all descendants, even when the root already exited.
+
+    ``taskkill /T`` only walks a live root, so a PyInstaller engine whose
+    launcher process died (for example the stall watchdog killing only the
+    launcher) left the real engine running; walking the process table by
+    ParentProcessId first catches that orphan too.
+    """
+    pids = _process_tree_pids(proc.pid)
+    if proc.poll() is None and proc.pid not in pids:
+        pids.insert(0, proc.pid)
+    if not pids:
+        return False
+    own = os.getpid()
+    if sys.platform == "win32":
+        for pid in reversed(pids):
+            if pid == own:
+                continue
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True, text=True, timeout=15,
+                    creationflags=_NO_WINDOW, check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return True
+    try:
+        proc.kill()
+        return True
+    except OSError:
+        return False
+
+
+def kill_lane_proc(thread: threading.Thread | None) -> bool:
+    """Kill the engine subprocess owned by one lane thread.
+
+    The panel's Lanes delete/skip action requests cancellation; the pass loop
+    looks up the lane thread's current engine through this registry and kills
+    its process tree (the Windows winget shim spawns the real engine as a
+    child). Returns True when a live process was found and killed.
+    """
+    if thread is None or thread.ident is None:
+        return False
+    with _active_procs_lock:
+        proc = _active_procs.get(thread.ident)
+    if proc is None:
+        return False
+    return _kill_process_tree(proc)
+
+
 
 def resolve_engine(exe: str, override: str = "") -> str | None:
     """Path to an engine executable, or ``None``."""
@@ -170,6 +313,7 @@ class Engines:
     megadl: str | None = None
     mdrs: str | None = None
     gdown: str | None = None
+    onedrive: str | None = None
 
     @classmethod
     def discover(cls, settings: Settings) -> Engines:
@@ -185,6 +329,9 @@ class Engines:
             gdown=resolve_engine(
                 "gdown.exe" if sys.platform == "win32" else "gdown", settings.gdown
             ),
+            # Built in: the badger-based OneDrive downloader is a Python module
+            # run by the same interpreter, not an external executable.
+            onedrive=sys.executable,
         )
 
     def for_rule(self, engine: str) -> str | None:
@@ -192,6 +339,7 @@ class Engines:
             "megadl": self.megadl,
             "mdrs": self.mdrs,
             "gdown": self.gdown,
+            "onedrive": self.onedrive,
         }.get(engine)
 
 
@@ -239,6 +387,7 @@ def run(
         creationflags=_NO_WINDOW,
     )
     _adopt(proc)
+    _register_active_proc(proc)
     heartbeat = [time.monotonic()]
     watchdog: threading.Thread | None = None
     if stall and stall > 0:
@@ -249,7 +398,7 @@ def run(
                     lines.append(
                         f"[dredge] engine stopped: no output for {stall:g}s"
                     )
-                    proc.kill()
+                    _kill_process_tree(proc)
                     return
 
         watchdog = threading.Thread(target=_watchdog, daemon=True)
@@ -280,11 +429,11 @@ def run(
                 lines.append(
                     "[dredge] engine stopped: repeated per-file access failures"
                 )
-                proc.kill()
+                _kill_process_tree(proc)
                 break
             if stop is not None and stop.search(line):
                 lines.append("[dredge] engine stopped: it cannot make progress")
-                proc.kill()
+                _kill_process_tree(proc)
                 break
         if pending:
             line = "".join(pending)
@@ -293,10 +442,12 @@ def run(
                 sink(line)
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _kill_process_tree(proc)
         proc.wait()
         lines.append("[dredge] engine timed out")
         rc = 124
+    finally:
+        _unregister_active_proc(proc)
     if watchdog is not None:
         watchdog.join(timeout=1.0)
     return rc, "\n".join(lines)
@@ -456,6 +607,7 @@ def _parse_lane_text(text: str) -> tuple[str, str, str]:
         r"\[gallery-dl\]\s+(.+)$",
         r"\[yt-dlp[^\]]*\]\s+(https?://\S+)$",
         r"\[(?:megadl|mdrs)\]\s+staging\s+(.+)$",
+        r"\[onedrive\]\s+staging\s+(.+)$",
         r"^((?:[A-Za-z]:[\\/]|/)[^\r\n]+)$",
     )
     for line in text.splitlines():
@@ -489,6 +641,12 @@ def _parse_lane_text(text: str) -> tuple[str, str, str]:
     # Progress markers written by our engine arguments. The lane log may carry
     # many updates on one line (\r separated), so take the last match.
     marks = list(re.finditer(r"dredge-yt\s+(\S+)\s+(\S+)\s+(\S+)", text))
+    if marks:
+        downloaded, total, rate = marks[-1].groups()
+        pct = _percent(downloaded, total) or pct
+        speed = _rate(rate)
+
+    marks = list(re.finditer(r"dredge-od\s+(\S+)\s+(\S+)\s+(\S+)", text))
     if marks:
         downloaded, total, rate = marks[-1].groups()
         pct = _percent(downloaded, total) or pct

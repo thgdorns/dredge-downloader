@@ -29,6 +29,108 @@ def _plenty_of_space(monkeypatch):
     monkeypatch.setattr(orchestrator, "apply_fallback", lambda settings: settings)
 
 
+def test_removed_queue_lines_are_logged_red_in_terminal_and_run_log(
+    tmp_path, monkeypatch
+):
+    """Unusable lines are removed, but a known-failed queue line is deliberate.
+
+    The clipboard records check decides what may enter queue.txt; a URL
+    already there is dispatched even when fail.txt also lists it.
+    """
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    records.write_lines(paths.queue, [
+        "https://example.com/gone",
+        "junk",
+        "https://example.com",
+    ])
+    records.write_lines(paths.fail, ["https://example.com/gone"])
+    monkeypatch.setattr(orchestrator.paint, "enabled", lambda: True)
+    monkeypatch.setattr(orchestrator, "Worker", FakeWorker)
+
+    messages: list[str] = []
+    result = run_pass(
+        Runtime(paths, settings),
+        Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(),
+        out=messages.append,
+    )
+
+    assert result is not None
+    assert result.ok_total == 1
+    removed = [line for line in messages if "Removed from queue:" in line]
+    assert not any("https://example.com/gone" in line for line in removed)
+    assert any("junk" in line and "not a usable http(s) URL" in line for line in removed)
+    assert any("https://example.com" in line and "bare host" in line for line in removed)
+    assert all("\x1b[31mRemoved from queue:" in line for line in removed)
+
+    logs = sorted(paths.logs.glob("run-*.log"), key=lambda p: p.stat().st_mtime)
+    assert logs
+    text = logs[-1].read_text(encoding="utf-8")
+    assert "dredge run - 1 links queued" in text
+    assert "Removed from queue: https://example.com/gone" not in text
+    assert "Removed from queue: junk (not a usable http(s) URL)." in text
+    assert "Finished in" in text
+
+
+def test_planning_logs_start_finish_without_dropping_duplicates(
+    tmp_path, monkeypatch
+):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    duplicate = "https://example.com/a"
+    records.write_lines(paths.queue, [duplicate])
+    records.write_lines(paths.fail, [duplicate])
+    paths.archive.write_text(
+        "2026-12-10 10:00:00\thttps://example.com/other\tb.mp4\t1\n",
+        encoding="utf-8",
+    )
+    queue_during_archive: list[list[str]] = []
+    real_update = state.update_archive_sets
+
+    def spy_update(runtime, knowledge):
+        queue_during_archive.append(records.read_lines(paths.queue))
+        return real_update(runtime, knowledge)
+
+    marker_seen: list[bool] = []
+    real_fold = orchestrator._fold
+
+    def spy_fold(*args, **kwargs):
+        marker_seen.append(paths.planning.exists())
+        return real_fold(*args, **kwargs)
+
+    monkeypatch.setattr(state, "update_archive_sets", spy_update)
+    monkeypatch.setattr(orchestrator, "_fold", spy_fold)
+    monkeypatch.setattr(orchestrator, "Worker", FakeWorker)
+
+    result = run_pass(
+        Runtime(paths, settings),
+        Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(),
+        out=lambda message: None,
+    )
+
+    assert result is not None
+    assert result.ok_total == 1
+    assert queue_during_archive == [[duplicate]]
+    assert marker_seen[0] is True
+    assert not paths.planning.exists()
+    logs = sorted(paths.logs.glob("run-*.log"), key=lambda p: p.stat().st_mtime)
+    text = logs[-1].read_text(encoding="utf-8")
+    assert "planning started" in text
+    assert "planning finished in" in text
+    assert "duplicate queue line" not in text
+    assert "known failed" not in text
+
+
 def test_fallback_rechecks_drive_space(tmp_path, monkeypatch):
     from dredge import destinations
 
@@ -103,13 +205,124 @@ def test_the_space_guard_reruns_while_lanes_are_busy(tmp_path, monkeypatch):
 
     runtime = Runtime(paths, settings)
     messages: list[str] = []
-    run_pass(
+    stats = run_pass(
         runtime, Knowledge({}, SiteRule(host="*"), MirrorTable()),
         orchestrator.Engines(), out=messages.append,
     )
 
     assert any("Stopping: only 0 GB free" in message for message in messages)
     assert str(runtime.settings.destinations["default"].path)[0].upper() == "G"
+    assert not stats.stopped_for_space
+
+
+def test_dispatch_uses_the_configured_fallback_threshold(tmp_path, monkeypatch):
+    """The lane-start guard honours dest_fallback_below_gb, not a fixed 10 GB."""
+    from dredge import destinations
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+        dest_fallback=("G:",), dest_fallback_below_gb=20,
+    )
+    records.write_lines(paths.queue, ["https://example.com/good"])
+    primary = str(tmp_path)[0].upper()
+
+    def space(path) -> float:
+        return 9.0 if str(path)[0].upper() == primary else 100.0
+
+    seen: list[Path] = []
+
+    class RecordingWorker(FakeWorker):
+        def download(self, url, **kwargs):
+            seen.append(Path(kwargs["dest"]))
+            return super().download(url, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "Worker", RecordingWorker)
+    monkeypatch.setattr(orchestrator, "free_gb", space)
+    monkeypatch.setattr(orchestrator, "apply_fallback", destinations.apply_fallback)
+    monkeypatch.setattr(destinations, "free_gb", space)
+
+    runtime = Runtime(paths, settings)
+    stats = run_pass(
+        runtime, Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(), out=lambda message: None,
+    )
+
+    assert len(seen) == 1
+    assert seen[0].drive.upper() == "G:"
+    assert stats.ok.get("gallery-dl") == 1
+    assert not stats.failed
+
+
+def test_a_running_lane_is_requeued_to_the_fallback_drive(tmp_path, monkeypatch):
+    """A lane on a drive that drops below the floor stops and retries elsewhere.
+
+    Letting it run to completion is what filled E: to 0 GB and failed with
+    'No space left on device'; its queue line must stay queued and run again
+    on the fallback drive, with the switch visible in the run log.
+    """
+    from dredge import destinations
+
+    free = {"gb": 100.0}
+    calls: list[Path] = []
+
+    class DroppingWorker:
+        def __init__(self, *args, **kwargs) -> None:
+            self.cancel = kwargs.get("cancel")
+
+        def download(self, url, *, dest, flat, dest_tpl, ignore_records,
+                     lane_log, result, archive, slot, **kwargs):
+            calls.append(Path(dest))
+            if len(calls) == 1:
+                free["gb"] = 0.5      # this lane drops the drive below the floor
+                self.cancel.wait(10)
+                Path(result).write_text("CANCELLED", encoding="utf-8")
+                return "CANCELLED"
+            Path(result).write_text("OK|gallery-dl", encoding="utf-8")
+            Path(archive).write_text(
+                f"2026-01-01 00:00:00\turl:{url}\tclip.mp4\t200000\r\n",
+                encoding="utf-8",
+            )
+            return "OK|gallery-dl"
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+        dest_fallback=("G:",), dest_fallback_below_gb=20,
+    )
+    records.write_lines(paths.queue, ["https://example.com/good"])
+    primary = str(tmp_path)[0].upper()
+
+    def space(path) -> float:
+        return free["gb"] if str(path)[0].upper() == primary else 100.0
+
+    monkeypatch.setattr(orchestrator, "Worker", DroppingWorker)
+    monkeypatch.setattr(orchestrator, "SPACE_RECHECK_SECONDS", 0)
+    monkeypatch.setattr(orchestrator, "free_gb", space)
+    monkeypatch.setattr(orchestrator, "apply_fallback", destinations.apply_fallback)
+    monkeypatch.setattr(destinations, "free_gb", space)
+
+    runtime = Runtime(paths, settings)
+    stats = run_pass(
+        runtime, Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(), out=lambda message: None,
+    )
+
+    assert len(calls) == 2
+    assert calls[0].drive.upper() != "G:"
+    assert calls[1].drive.upper() == "G:"
+    assert stats.ok.get("gallery-dl") == 1
+    assert not stats.failed
+    assert records.read_lines(paths.queue) == []
+    assert not paths.fail.exists() or records.read_lines(paths.fail) == []
+    run_logs = sorted((tmp_path / "logs").glob("run-*.log"))
+    text = run_logs[-1].read_text(encoding="utf-8")
+    assert "writing to G:" in text
+    assert "stays queued" in text
 
 
 def test_an_auth_verdict_runs_the_login_flow_and_retries_once(tmp_path, monkeypatch):
@@ -252,10 +465,15 @@ def test_the_page_listing_warning_can_be_turned_off(tmp_path):
     paths = Paths(tmp_path)
 
     on = Settings.load(paths)
-    off = Settings.load(paths, warn_page_listing="off")
+    off = Settings.load(paths, warn_page_listing=0)
+    higher = Settings.load(paths, warn_page_listing=12)
 
     messages: list[str] = []
     orchestrator._warn_pages(rows, messages.append, lambda: "12:00:00", on)
+    assert any("looks like a page listing" in message for message in messages)
+
+    messages.clear()
+    orchestrator._warn_pages(rows, messages.append, lambda: "12:00:00", higher)
     assert any("looks like a page listing" in message for message in messages)
 
     messages.clear()
@@ -270,8 +488,17 @@ def test_the_page_listing_setting_is_read_from_the_config_file(tmp_path):
     (paths.config / "dredge.conf").write_text(
         "warn_page_listing = off\n", encoding="utf-8"
     )
+    assert Settings.load(paths).warn_page_listing == 0
 
-    assert Settings.load(paths).warn_page_listing == "off"
+    (paths.config / "dredge.conf").write_text(
+        "warn_page_listing = 12\n", encoding="utf-8"
+    )
+    assert Settings.load(paths).warn_page_listing == 12
+
+    (paths.config / "dredge.conf").write_text(
+        "warn_page_listing = on\n", encoding="utf-8"
+    )
+    assert Settings.load(paths).warn_page_listing == 8
 
 
 def test_one_quota_answer_parks_the_whole_host(tmp_path, monkeypatch):
@@ -356,6 +583,37 @@ def test_a_serial_host_is_not_crawled_by_two_lanes():
     index = _take_next(pending, urls, active, serial_knowledge())
     assert index == 1
     assert pending == [0]
+
+
+def test_max_per_site_caps_every_host_at_the_configured_lanes():
+    urls = ["https://example.com/b", "https://other.example/c"]
+    pending = [0, 1]
+    active = {1: lane("https://example.com/a")}
+    index = _take_next(
+        pending, urls, active, serial_knowledge(), per_site=1
+    )
+    assert index == 1
+    assert pending == [0]
+
+    # another host running does not block example.com
+    pending = [0, 1]
+    active = {1: lane("https://third.example/a")}
+    assert _take_next(
+        pending, urls, active, serial_knowledge(), per_site=1
+    ) == 0
+
+    # a cap above one lets a non-serial site run two lanes at once
+    other_urls = ["https://other.example/b", "https://third.example/c"]
+    pending = [0, 1]
+    active = {1: lane("https://other.example/a")}
+    assert _take_next(
+        pending, other_urls, active, serial_knowledge(), per_site=2
+    ) == 0
+
+    # 0 keeps the old behaviour for a non-serial host
+    pending = [0, 1]
+    index = _take_next(pending, other_urls, active, serial_knowledge())
+    assert index == 0
 
 
 def test_a_non_serial_host_keeps_the_queue_order():
@@ -546,6 +804,33 @@ def test_a_success_without_files_stays_queueable(tmp_path):
     assert runtime.seen == set()
 
 
+def test_settle_keeps_a_duplicate_queue_line_marked_queued(tmp_path):
+    """A second copy of the same URL still waiting is not a new queued link.
+
+    Removing its keys on the first completion made the next catch-up read
+    re-adopt the remaining queue line and loop the same URL until both copies
+    happened to finish together.
+    """
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    runtime = Runtime(paths, settings)
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    queued = {"example.com/post/1"}
+    line = "https://example.com/post/1"
+
+    _settle(
+        queued, runtime, knowledge, line, "OK|gallery-dl", [],
+        remaining=[line],
+    )
+    assert queued == {"example.com/post/1"}
+
+    _settle(
+        queued, runtime, knowledge, line, "OK|gallery-dl", [],
+        remaining=[],
+    )
+    assert queued == set()
+
+
 def test_a_locked_archive_keeps_its_rows(tmp_path, monkeypatch):
     """An editor holding downloads.tsv must not end the pass or lose rows.
 
@@ -582,6 +867,122 @@ def test_a_locked_archive_keeps_its_rows(tmp_path, monkeypatch):
     assert _fold(paths, runtime, knowledge, said.append, lambda: "12:00:01") == 1
     assert "example.com/a" in paths.archive.read_text(encoding="utf-8")
     assert paths.fold_pending.read_text(encoding="utf-8").strip() == ""
+
+
+class FakeFailedWorker:
+    """A worker whose link is unsupported and fails."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def download(self, url, *, result, **kwargs):
+        Path(result).write_text("FAILED", encoding="utf-8")
+        return "FAILED"
+
+
+def test_lane_files_deduplicates_a_repeated_manifest_path(tmp_path):
+    manifest = tmp_path / "lane.files"
+    clip = r"E:\Downloads\000MMD\clip.webm"
+    manifest.write_text(f"{clip}\n{clip}\n", encoding="utf-8")
+
+    assert orchestrator._lane_files(manifest) == [Path(clip)]
+
+
+def test_a_failed_link_is_logged_without_an_extra_queue_removal_warning(
+    tmp_path, monkeypatch
+):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    records.write_lines(paths.queue, ["https://www.iwara.tv/post/abc"])
+    monkeypatch.setattr(orchestrator, "Worker", FakeFailedWorker)
+    monkeypatch.setattr(orchestrator.paint, "enabled", lambda: True)
+
+    messages: list[str] = []
+    stats = run_pass(
+        Runtime(paths, settings),
+        Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(),
+        out=messages.append,
+    )
+
+    assert stats is not None
+    assert any(
+        "FAILED" in line and "https://www.iwara.tv/post/abc" in line
+        for line in messages
+    )
+    assert not any("Removed from queue:" in line for line in messages)
+    text = stats.log.read_text(encoding="utf-8")
+    assert "FAILED  https://www.iwara.tv/post/abc" in text
+    assert "Removed from queue:" not in text
+
+
+def test_engine_error_uses_the_last_error_line_from_the_lane_log(tmp_path):
+    lane = tmp_path / "lane1.log"
+    lane.write_text(
+        "[12:00:00] [megadl] https://mega.nz/file/abc#key\n"
+        "ERROR: Download failed for 'https://mega.nz/file/abc#key': "
+        "Local file already exists: E:\\Downloads\\Kiido\\clip.mp4\n"
+        "[12:00:01] [megadl] exit 1\n"
+        "[12:00:01] verdict: FAILED\n",
+        encoding="utf-8",
+    )
+
+    assert orchestrator._engine_error(lane) == (
+        "ERROR: Download failed for 'https://mega.nz/file/abc#key': "
+        "Local file already exists: E:\\Downloads\\Kiido\\clip.mp4"
+    )
+    plain = tmp_path / "lane2.log"
+    plain.write_text("[12:00:00] [yt-dlp] https://x\nverdict: FAILED\n", encoding="utf-8")
+    assert orchestrator._engine_error(plain) == ""
+
+
+class FakeEngineErrorWorker:
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def download(self, url, *, lane_log, result, **kwargs):
+        Path(lane_log).write_text(
+            f"[12:00:00] [megadl] {url}\n"
+            f"ERROR: Download failed for '{url}': "
+            "Local file already exists: E:\\Downloads\\Kiido\\clip.mp4\n"
+            "[12:00:01] verdict: FAILED\n",
+            encoding="utf-8",
+        )
+        Path(result).write_text("FAILED", encoding="utf-8")
+        return "FAILED"
+
+
+def test_a_failed_run_log_line_includes_the_engine_error(tmp_path, monkeypatch):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(
+        paths, dest_default=tmp_path / "dest", max_downloads=1,
+        no_capture=True, progress_every_seconds=0,
+    )
+    url = "https://mega.nz/file/abc#key"
+    records.write_lines(paths.queue, [url])
+    monkeypatch.setattr(orchestrator, "Worker", FakeEngineErrorWorker)
+    monkeypatch.setattr(orchestrator.paint, "enabled", lambda: True)
+
+    messages: list[str] = []
+    stats = run_pass(
+        Runtime(paths, settings),
+        Knowledge({}, SiteRule(host="*"), MirrorTable()),
+        orchestrator.Engines(),
+        out=messages.append,
+    )
+
+    assert stats is not None and stats.failed == 1
+    text = stats.log.read_text(encoding="utf-8")
+    assert (
+        f"FAILED  {url}  -> ERROR: Download failed for '{url}': "
+        "Local file already exists: E:\\Downloads\\Kiido\\clip.mp4"
+    ) in text
+    assert any("Local file already exists" in line for line in messages)
 
 
 class FakePreviewWorker:
@@ -712,8 +1113,8 @@ class FakeInvalidWorker:
         return "INVALID|megadl"
 
 
-def test_an_invalid_link_is_parked_in_skip_txt(tmp_path, monkeypatch):
-    """A link that cannot be parsed is parked, not left in fail.txt forever."""
+def test_an_invalid_link_goes_to_fail_txt(tmp_path, monkeypatch):
+    """An incomplete link is retryable once the full link is found."""
     paths = Paths(tmp_path)
     paths.ensure()
     settings = Settings.load(
@@ -729,10 +1130,12 @@ def test_an_invalid_link_is_parked_in_skip_txt(tmp_path, monkeypatch):
     )
 
     assert stats is not None
-    assert stats.parked == 1
-    assert stats.failed == 0
-    assert records.read_lines(paths.skip) == ["https://mega.nz/folder/P90Hya7a"]
-    assert records.read_lines(paths.fail) == []
+    assert stats.failed == 1
+    assert stats.offline == 0
+    assert stats.parked == 0
+    assert records.read_lines(paths.fail) == ["https://mega.nz/folder/P90Hya7a"]
+    assert records.read_lines(paths.offline) == []
+    assert records.read_lines(paths.skip) == []
 
 
 class FakePartialWorker:
@@ -910,6 +1313,35 @@ def test_catch_up_queue_adds_a_line_written_during_a_pass(tmp_path):
     ) == []
 
 
+def test_save_queue_drops_the_raw_line_of_a_plan_line_with_a_failed_destination(
+    tmp_path,
+):
+    """A plain URL retried with fail.txt's destination must not stay queued.
+
+    The plan upgrades ``URL`` to ``URL<TAB>author``; the raw line is still on
+    disk while the pass runs. Treating it as an external edit rewrote it to
+    queue.txt after every completion, so the link ran forever.
+    """
+    paths = Paths(tmp_path)
+    paths.ensure()
+    records.write_lines(paths.queue, ["https://example.com/a"])
+    orchestrator._save_queue(
+        paths, [], ["https://example.com/a\tAuthor"]
+    )
+    assert records.read_lines(paths.queue) == []
+
+    records.write_lines(paths.queue, [
+        "https://example.com/a",
+        "https://example.com/added-during-pass",
+    ])
+    orchestrator._save_queue(
+        paths, [], ["https://example.com/a\tAuthor"]
+    )
+    assert records.read_lines(paths.queue) == [
+        "https://example.com/added-during-pass"
+    ]
+
+
 def test_catch_up_queue_skips_an_unchanged_file(tmp_path):
     """The 0.5 s loop must not re-read queue.txt just to find nothing new."""
     paths = Paths(tmp_path)
@@ -935,16 +1367,34 @@ def test_catch_up_queue_skips_an_unchanged_file(tmp_path):
     assert second == []
 
 
-def test_catch_up_queue_ignores_links_already_downloaded(tmp_path):
-    """An expanded listing re-adds its known items; the record decides.
-
-    With yt-dlp's own archive gone, downloads.tsv is the only thing that stops a
-    creator page from re-queueing everything it lists, so the catch-up must
-    consult it too (the pass-start plan already does).
-    """
+def test_catch_up_queue_keeps_user_queued_lines_already_downloaded(tmp_path):
+    """A URL the user puts in queue.txt is deliberate, even if downloads.tsv has it."""
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     records.write_lines(paths.queue, [
+        "https://example.com/old",
+        "https://example.com/new",
+    ])
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    ordered: list[str] = []
+    pending: list[int] = []
+    remaining: list[str] = []
+    queued: set[str] = set()
+
+    added = _catch_up_queue(
+        paths, knowledge, ordered, pending, remaining, queued, settings,
+        {"example.com/old"},
+    )
+
+    assert added == ["https://example.com/old", "https://example.com/new"]
+    assert ordered == ["https://example.com/old", "https://example.com/new"]
+
+
+def test_catch_up_queue_still_skips_recorded_staged_expansions(tmp_path):
+    """Auto-expanded listings do not re-queue bodies the archive records."""
+    paths = Paths(tmp_path)
+    settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
+    records.write_lines(paths.staged_queue, [
         "https://example.com/old",
         "https://example.com/new",
     ])
@@ -1315,13 +1765,135 @@ def test_when_done_sleep_fires_once_on_an_empty_queue(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_start_capture", lambda runtime: None)
     monkeypatch.setattr(cli, "run_pass", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli.power, "sleep_now", fake_sleep)
-    monkeypatch.setattr(cli.state, "wait_for_change", stop_wait)
+    # After the sleep the queue is still empty, so the loop auto-pauses and
+    # waits on the pause tick; stop there instead of hanging the test.
+    monkeypatch.setattr(cli.menu, "wait", stop_wait)
 
     with pytest.raises(Stop):
         cli.run_loop(runtime, knowledge, Engines())
 
     assert calls["sleeps"] == 1
     assert runtime.when_done == "off"
+    assert paths.paused.exists()
+
+
+def test_an_empty_queue_pauses_dredge_without_polling_the_queue(tmp_path, monkeypatch):
+    from dredge import cli
+    from dredge.engines import Engines
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    runtime = Runtime(paths, settings)
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+
+    class Stop(Exception):
+        pass
+
+    monkeypatch.setattr(cli, "_start_capture", lambda runtime: None)
+    monkeypatch.setattr(cli, "run_pass", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        cli.state, "wait_for_change",
+        lambda *args, **kwargs: pytest.fail("an empty queue must pause, not poll"),
+    )
+    def stop_wait(*args, **kwargs):
+        raise Stop
+
+    monkeypatch.setattr(cli.menu, "wait", stop_wait)
+
+    with pytest.raises(Stop):
+        cli.run_loop(runtime, knowledge, Engines())
+
+    assert paths.paused.exists()
+
+
+def test_run_loop_reloads_the_config_before_each_pass(tmp_path, monkeypatch):
+    from dredge import cli
+    from dredge.engines import Engines
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    settings = Settings.load(paths, dest_default=tmp_path / "dest")
+    runtime = Runtime(paths, settings)
+    knowledge = Knowledge({}, SiteRule(host="*"), MirrorTable())
+    paths.config.mkdir(parents=True, exist_ok=True)
+    paths.settings.write_text("max_per_site = 4\n", encoding="utf-8")
+
+    class Stop(Exception):
+        pass
+
+    seen: list[int] = []
+
+    def fake_pass(rt, *args, **kwargs):
+        seen.append(rt.settings.max_per_site)
+        raise Stop
+
+    monkeypatch.setattr(cli, "_start_capture", lambda runtime: None)
+    monkeypatch.setattr(cli, "run_pass", fake_pass)
+
+    with pytest.raises(Stop):
+        cli.run_loop(runtime, knowledge, Engines())
+
+    assert seen == [4]
+
+
+def test_run_loop_reloads_sites_and_mirrors_before_each_pass(tmp_path, monkeypatch):
+    from dredge import cli
+    from dredge.engines import Engines
+
+    paths = Paths(tmp_path)
+    paths.ensure()
+    paths.config.mkdir(parents=True, exist_ok=True)
+    paths.sites.write_text("old.example keep=all\n", encoding="utf-8")
+    paths.mirrors.write_text("old.example mirror.example\n", encoding="utf-8")
+    runtime = Runtime(paths, Settings.load(paths, dest_default=tmp_path / "dest"))
+    knowledge = Knowledge.load(paths.config)
+    paths.sites.write_text(
+        "* keepfrag=^keep\nnew.example serial=2 also=alias.example\n",
+        encoding="utf-8",
+    )
+    paths.mirrors.write_text("new.example sibling.example\n", encoding="utf-8")
+
+    class Stop(Exception):
+        pass
+
+    seen: list[tuple[bool, str, int, bool]] = []
+
+    def fake_pass(rt, passed, *args, **kwargs):
+        rule = passed.rule("https://new.example/post/1")
+        seen.append((
+            passed is knowledge,
+            rule.host if rule else "",
+            rule.lanes if rule else -1,
+            passed.dl_url("https://new.example/post/1")
+            == "https://sibling.example/post/1",
+        ))
+        raise Stop
+
+    monkeypatch.setattr(cli, "_start_capture", lambda runtime: None)
+    monkeypatch.setattr(cli, "run_pass", fake_pass)
+
+    with pytest.raises(Stop):
+        cli.run_loop(runtime, knowledge, Engines())
+
+    assert seen == [(True, "new.example", 2, True)]
+    assert knowledge.rule("https://old.example/x") is None
+
+
+def test_cli_overrides_are_reapplied_on_config_reload(tmp_path, monkeypatch):
+    from dredge import cli
+
+    args = cli.build_parser().parse_args(
+        ["--dry-run", "--max-downloads", "6", "--no-capture", "--no-prompt"]
+    )
+    overrides = cli._cli_overrides(args)
+    assert overrides == {
+        "dry_run": True,
+        "max_downloads": 6,
+        "no_capture": True,
+        "no_prompt": True,
+    }
+    assert cli._cli_overrides(cli.build_parser().parse_args([])) == {}
 
 
 def test_when_done_close_stops_the_run_and_asks_the_panel_to_shut_down(
@@ -1568,15 +2140,17 @@ def test_a_paused_pass_does_not_dispatch_after_the_pause_is_lifted(
     ])
     monkeypatch.setattr(orchestrator, "Worker", PauseWorker)
     monkeypatch.setattr(orchestrator, "_make_board", lambda out: None)
+    messages: list[str] = []
 
     run_pass(
         Runtime(paths, settings),
         Knowledge({}, SiteRule(host="*"), MirrorTable()),
-        orchestrator.Engines(), out=lambda message: None,
+        orchestrator.Engines(), out=messages.append,
     )
 
     assert started == ["https://example.com/slow"]
     assert "https://example.com/pending" in records.read_lines(paths.queue)
+    assert any("downloads resumed" in message for message in messages)
 
 
 def test_completion_line_colours_the_timestamp_and_url(tmp_path, monkeypatch):

@@ -20,7 +20,8 @@ _LISTS = ("also", "probe", "cookiedrop")
 _SCALARS = (
     "id", "tpl", "folder", "engine", "author", "postid", "posturl", "itemurl", "playlist",
     "strip", "dlstrip", "keepfrag", "list", "key", "dest", "rewrite", "oauth",
-    "page", "offline", "locked", "expand", "pageurl", "itemlink",
+    "page", "offline", "locked", "expand", "pageurl", "itemlink", "retryfilter",
+    "profileurl", "profilekey", "listurl", "listkey", "idkey", "apiheaders",
 )
 
 
@@ -57,6 +58,13 @@ class SiteRule:
     expand: str = ""              # regex: URL path expanded into per-item pages
     pageurl: str = ""             # paginated HTML listing template; {host} {id} {page}
     itemlink: str = ""            # regex over a listing page; group 1 is the item id
+    profileurl: str = ""          # JSON profile template; {host} {user}
+    profilekey: str = ""          # dotted JSON path in the profile to the user id
+    listurl: str = ""             # paginated JSON listing template; {host} {user} {id} {page}
+    listkey: str = ""             # dotted JSON path in the listing response to the items
+    idkey: str = ""               # key on each item holding its id (default "id")
+    apiheaders: str = ""          # extra request headers: Name:Value, comma separated
+    retryfilter: str = ""         # post_file: retry filter skips recorded {post_id}_{file_id}
     cookiedrop: tuple[str, ...] = ()
     strip: str = ""
     dlstrip: str = ""
@@ -170,6 +178,67 @@ def load_global_rule(path: str | Path) -> SiteRule:
             if rule and rule.host == "*":
                 return rule
     return SiteRule(host="*")
+
+
+def save_site_destination(
+    path: str | Path, host: str, dest_name: str, *, create: bool = False,
+) -> bool:
+    """Set ``dest=NAME`` on one host's ``sites.txt`` line; return True if changed.
+
+    ``default`` (or an empty name) removes the ``dest=`` token, since a rule
+    without one already goes to the default destination. Inline ``#`` comments
+    and the rest of the rule are preserved. With ``create=True`` a missing host
+    appends a new rule line.
+    """
+    normalized = host.strip().lower().removeprefix("www.")
+    dest = dest_name.strip().lower()
+    if not normalized or " " in normalized or "/" in normalized:
+        raise ValueError("invalid site host")
+    if dest and dest != "default" and not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", dest):
+        raise ValueError("invalid destination name")
+    p = Path(path)
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        raw = b""
+    newline = "\r\n" if b"\r\n" in raw else "\n"
+    text = raw.decode("utf-8-sig", errors="replace")
+    lines = text.splitlines()
+    found = False
+    for index, line in enumerate(lines):
+        rule = parse_rule(line)
+        if rule is None or rule.host != normalized:
+            continue
+        found = True
+        cut = line.find(" #")
+        code = line[:cut] if cut >= 0 else line
+        comment = line[cut:] if cut >= 0 else ""
+        tokens = code.split()
+        if not tokens:
+            break
+        rest = [tok for tok in tokens[1:] if not tok.startswith("dest=")]
+        if dest and dest != "default":
+            rest.append(f"dest={dest}")
+        replacement = " ".join([tokens[0], *rest]) + comment
+        if replacement == line:
+            return False
+        lines[index] = replacement
+        body = newline.join(lines) + (newline if lines else "")
+        try:
+            p.write_text(body, encoding="utf-8", newline="")
+        except OSError:
+            return False
+        return True
+    if not found and create:
+        new_rule = normalized if dest in ("", "default") else f"{normalized} dest={dest}"
+        lines.append(new_rule)
+        body = newline.join(lines) + (newline if lines else "")
+        try:
+            p.write_text(body, encoding="utf-8", newline="")
+        except OSError:
+            return False
+        return True
+    return False
 
 
 def find_rule(rules: dict[str, SiteRule], hostname: str) -> SiteRule | None:

@@ -13,6 +13,28 @@ def test_ignores_non_urls():
     assert extract_urls("no links here") == []
 
 
+def test_extract_urls_accepts_bare_links_and_adds_https():
+    text = (
+        "mega.nz/folder/rUtWgSyT#tt9bHcsSjrF52iyS6vvZvg\n"
+        "  mediafire.com/folder/kyd995ipbxa7i  \n"
+    )
+    assert extract_urls(text) == [
+        "https://mega.nz/folder/rUtWgSyT#tt9bHcsSjrF52iyS6vvZvg",
+        "https://mediafire.com/folder/kyd995ipbxa7i",
+    ]
+
+
+def test_a_bare_link_keeps_its_tab_author():
+    assert extract_urls("mega.nz/folder/abc#key\tAdemar440") == [
+        "https://mega.nz/folder/abc#key\tAdemar440"
+    ]
+
+
+def test_the_same_link_with_and_without_scheme_is_one():
+    text = "mega.nz/folder/abc#key\nhttps://mega.nz/folder/abc#key\n"
+    assert extract_urls(text) == ["https://mega.nz/folder/abc#key"]
+
+
 def test_a_tab_after_the_url_keeps_the_destination():
     assert extract_urls("https://example.com/a\tSome Author") == [
         "https://example.com/a\tSome Author"
@@ -20,6 +42,16 @@ def test_a_tab_after_the_url_keeps_the_destination():
     assert extract_urls("https://example.com/a\tG:\\Downloads\\Author") == [
         "https://example.com/a\tG:\\Downloads\\Author"
     ]
+
+
+def test_an_empty_destination_keeps_a_third_referrer_column():
+    line = "https://mega.nz/folder/abc#key/file/x\t\tMMD_upload/2022_04/clip.mp4"
+    assert extract_urls(line) == [line]
+
+
+def test_tab_separated_destination_and_referrer_columns_are_kept():
+    line = "https://example.com/a\tAuthor\tMMD_upload/clip.mp4"
+    assert extract_urls(line) == [line]
 
 
 def test_text_after_the_url_without_a_tab_is_ignored():
@@ -83,6 +115,40 @@ def test_capture_appends_polled_urls_to_the_inbox(tmp_path, monkeypatch):
     capture = clipboard.Capture(inbox, interval=0.01)
     capture.start()
     try:
+        for _ in range(100):
+            if inbox.exists() and inbox.read_text(encoding="utf-8").strip():
+                break
+            time.sleep(0.01)
+    finally:
+        capture.stop()
+
+    assert inbox.read_text(encoding="utf-8").splitlines() == ["https://example.com/a"]
+
+
+def test_capture_idles_while_disabled_and_starts_when_enabled(tmp_path, monkeypatch):
+    """Clipboard monitoring can be toggled live without restarting Dredge."""
+
+    class FakeWatcher:
+        def __init__(self, interval: float = 0.25) -> None:
+            self.sent = False
+
+        def poll(self):
+            if self.sent:
+                return []
+            self.sent = True
+            return ["https://example.com/a"]
+
+    monkeypatch.setattr(clipboard, "ClipboardWatcher", FakeWatcher)
+    enabled = {"on": False}
+    inbox = tmp_path / "clipboard.txt"
+    capture = clipboard.Capture(
+        inbox, interval=0.01, enabled=lambda: enabled["on"]
+    )
+    capture.start()
+    try:
+        time.sleep(0.05)
+        assert not inbox.exists() or inbox.read_text(encoding="utf-8").strip() == ""
+        enabled["on"] = True
         for _ in range(100):
             if inbox.exists() and inbox.read_text(encoding="utf-8").strip():
                 break

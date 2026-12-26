@@ -30,9 +30,9 @@ it is sent to the recycle bin (see ``--keep-metadata``).
 
 Duplicate values are merged into one row, with every file that contained it
 joined by ``;``. A mega/mediafire/drive link is not reported at all: it is
-appended to ``data/queue.txt`` as ``url<TAB>folder``, pointing at the author's
-folder (the first subfolder under the scanned root), so dredge downloads it
-next to the rest of that author's files.
+appended to ``data/clipboard.txt`` as ``url<TAB>folder``, pointing at the
+author's folder (the first subfolder under the scanned root), so it waits for
+review in the clipboard instead of being queued automatically.
 
 Each HTML page is a self-contained sortable/filterable table with two columns:
     1. value -- the URL or password that was found, followed by a literal tab
@@ -397,8 +397,8 @@ def author_for(paths: str, root: Path | None) -> str:
     return ""
 
 
-def queue_links(path: Path, rows: list[tuple[str, str]]) -> tuple[int, int]:
-    """Append ``url<TAB>folder`` lines; returns ``(added, already queued)``."""
+def clipboard_links(path: Path, rows: list[tuple[str, str]]) -> tuple[int, int]:
+    """Append ``url<TAB>folder`` lines to clipboard.txt; returns ``(added, already present)``."""
     if not rows:
         return 0, 0
     existing: set[str] = set()
@@ -872,8 +872,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-queue", action="store_true",
-        help="do not add mega/mediafire/drive links to queue.txt (default: "
-             "they are queued into the folder they were found in and dropped "
+        help="do not stage mega/mediafire/drive links in clipboard.txt (default: "
+             "they are staged into the folder they were found in and dropped "
              "from the report)",
     )
     parser.add_argument(
@@ -990,10 +990,10 @@ def main(argv: list[str] | None = None) -> int:
         password_rows,
     )
 
-    # File-host links are the point of the scan: they are queued into the author
-    # folder they were found under (the first subfolder beneath the scanned
-    # folder), and leave the report.
-    queue_rows: list[tuple[str, str]] = []
+    # File-host links are the point of the scan: they are staged in
+    # clipboard.txt with the author folder they were found under (the first
+    # subfolder beneath the scanned folder), and leave the report.
+    clipboard_rows: list[tuple[str, str]] = []
     if not args.no_queue:
         for url, source, _ in rows:
             if not is_filehost(url):
@@ -1003,7 +1003,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             author = author_of(Path(source), home)
             destination = home / author if author else home
-            queue_rows.append((url, str(destination)))
+            clipboard_rows.append((url, str(destination)))
 
     def url_shown(value: str) -> bool:
         return args.no_queue or not is_filehost(value)
@@ -1018,12 +1018,11 @@ def main(argv: list[str] | None = None) -> int:
             roots=folders,
         )
 
-    queued = 0
+    clipboard_path = Paths(root).clipboard
+    staged = 0
     already = 0
     if not args.no_queue:
-        queue_path = Paths(root).queue
-        queued, already = queue_links(queue_path, queue_rows)
-        queued_path = queue_path
+        staged, already = clipboard_links(clipboard_path, clipboard_rows)
 
     trashed = 0
     leftovers: list[str] = []
@@ -1046,10 +1045,10 @@ def main(argv: list[str] | None = None) -> int:
             f"found {len(rows)} URL row(s) in this scan; report holds "
             f"{len(stored_urls)} result(s): {output}"
         )
-        if queued or queue_rows:
+        if staged or clipboard_rows:
             print(
-                f"queued {queued} file-host link(s) into {queued_path}"
-                + (f" ({already} already queued)" if already else "")
+                f"staged {staged} file-host link(s) in {clipboard_path}"
+                + (f" ({already} already present)" if already else "")
             )
         if not args.no_passwords:
             print(

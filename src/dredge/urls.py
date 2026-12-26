@@ -11,7 +11,7 @@ import http.cookiejar
 import re
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -359,6 +359,21 @@ class Knowledge:
             mirrors=load_mirrors(config / "mirrors.txt"),
         )
 
+    def reload(self, config_dir: str | Path) -> bool:
+        """Re-read sites.txt and mirrors.txt into this object.
+
+        Mutates in place so the loop, menu and panel keep the same reference.
+        Returns False and leaves the old rules untouched when a file cannot be
+        read, so an edit in progress cannot end the run.
+        """
+        try:
+            fresh = Knowledge.load(config_dir)
+        except Exception:  # noqa: BLE001 - a bad edit must not end the run
+            return False
+        for info in fields(self):
+            object.__setattr__(self, info.name, getattr(fresh, info.name))
+        return True
+
     @property
     def strip(self) -> re.Pattern[str]:
         if self.global_rule.strip:
@@ -507,6 +522,22 @@ class Knowledge:
             if base and base not in bases:
                 bases.append(base)
         return tuple(bases)
+
+    def expandable(self, url: str) -> bool:
+        """Whether this rule expands the URL's path into per-item URLs."""
+        rule = self.rule(url)
+        if not rule:
+            return False
+        path = urlsplit(url).path
+        for pattern in (rule.expand, rule.list):
+            if not pattern:
+                continue
+            try:
+                if re.search(pattern, path):
+                    return True
+            except re.error:
+                continue
+        return False
 
     def dl_url(self, url: str) -> str:
         rule = self.rule(url)

@@ -7,6 +7,8 @@ subprocess and the orchestrator only polls, so a slow engine cannot block it.
 
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 import sys
 import threading
@@ -25,14 +27,18 @@ from .destinations import (
     free_gb,
     load_domains,
 )
-from .engines import Engines, lane_status, lane_status_tail
+from .engines import Engines, kill_lane_proc, lane_status, lane_status_tail
 from .lanes import LaneBoard
-from .plan import build_plan, order_by_destination, read_queue, split_line
+from .plan import (
+    build_plan,
+    order_by_destination,
+    read_queue,
+    split_line,
+)
 from .tui import PAUSED_MESSAGE
 from .urls import Knowledge
 from .worker import Worker
 
-SPACE_STOP_GB = 10
 # How often the free-space guard re-checks a destination already in use. The
 # lane-start check cannot see a disk that fills while its own lanes run.
 SPACE_RECHECK_SECONDS = 120
@@ -40,11 +46,39 @@ SPACE_RECHECK_SECONDS = 120
 # and a GP window are real reasons to wait a few times; a host that redirects to
 # a page the engine cannot read comes back every five minutes for ever.
 DEFER_LIMIT = 3
+# Engine failure lines copied to the run log after a failed verdict, so the
+# log says *why* instead of only FAILED.  Covers yt-dlp/megatools "ERROR:",
+# gallery-dl "[site][error]" and gdown/Drive messages and Python exceptions.
+_ENGINE_ERROR_LINE = re.compile(
+    r"(?i)^(?:ERROR|CRITICAL|FATAL)\b"
+    r"|\[[\w.-]+\]\[error\]"
+    r"|^Failed to (?:retrieve|download)\b"
+    r"|^Cannot retrieve the public link\b"
+    r"|^[\w.]+(?:Error|Exception):"
+)
 
 
 def _local_now() -> datetime:
     """Local wall-clock time, timezone-aware (records store local time)."""
     return datetime.now().astimezone()
+
+
+def _begin_planning(paths: Paths) -> None:
+    """Publish the planning marker the web panel shows as an indicator."""
+    try:
+        paths.planning.parent.mkdir(parents=True, exist_ok=True)
+        paths.planning.write_text(
+            f"{_local_now():%Y-%m-%d %H:%M:%S}\n", encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def _end_planning(paths: Paths) -> None:
+    try:
+        paths.planning.unlink()
+    except OSError:
+        pass
 
 
 @dataclass
@@ -56,6 +90,9 @@ class Lane:
     archive: Path
     index: int = 0          # 1-based position in the queue, for the terminal
     line: str = ""          # the queue line: the URL plus any tab destination
+    cancel: threading.Event = field(default_factory=threading.Event)
+    dest_root: str = ""     # destination root this lane writes into
+    requeue: bool = False   # cancelled for low space: keep its queue line
 
 
 @dataclass
@@ -118,7 +155,7 @@ def _authorize(engines: Engines, site: str, paths: Paths) -> bool:
 
 
 def _fallback(
-    runtime: Runtime, settings: Settings, out, stamp
+    runtime: Runtime, settings: Settings, out, stamp, log: Path | None = None
 ) -> Settings:
     """Re-check the drive fallback and return the settings to use.
 
@@ -132,7 +169,9 @@ def _fallback(
         return settings
     runtime.settings = refreshed
     path = refreshed.destinations[refreshed.default_dest].path
-    out(_line(stamp, f"{refreshed.fallback_note} ({path}).", "yellow"))
+    message = f"{refreshed.fallback_note} ({path})."
+    out(_line(stamp, message, "yellow"))
+    _log_line(log, f"[{stamp()}] {message}")
     return refreshed
 
 
@@ -148,7 +187,6 @@ def run_pass(
     settings = runtime.settings
     filehosts = load_domains(paths.filehosts)
     stamp = lambda: time.strftime("%H:%M:%S")
-    settings = _fallback(runtime, settings, out, stamp)
 
     urls = read_queue(paths.queue)
 
@@ -173,69 +211,114 @@ def run_pass(
     if not urls:
         return None
 
-    # The panel moves a link out of fail.txt/offline.txt/later.txt and into the
-    # queue from a second process. Those sets were built at startup, so a pass
-    # that trusts them plans the just-requeued link as "failed before" and drops
-    # it silently. Read the queue first, then re-read the sets: a line already
-    # in the queue means its source file no longer holds it, so the refresh
-    # cannot still see the link and drop it.
-    state.update_failed_set(runtime, knowledge)
+    plan_log = paths.logs / time.strftime("run-%Y%m%d-%H%M%S.log")
+    planning_started = _local_now()
+    planning_clock = time.perf_counter()
+    _begin_planning(paths)
+    try:
+        _log_line(
+            plan_log,
+            f"[{planning_started:%Y-%m-%d %H:%M:%S}] planning started",
+        )
+        out(_line(stamp, f"planning {len(urls)} queue line(s)...", "darkgray"))
+        settings = _fallback(runtime, settings, out, stamp, log=plan_log)
 
-    if state.archive_signature(paths.archive) != runtime.arc_sig:
-        state.update_archive_sets(runtime, knowledge)
-    # _fold, not merge_pending: an editor holding downloads.tsv open makes the
-    # replace fail, and that used to end the whole run (crash-20261208-113943).
-    merged = _fold(paths, runtime, knowledge, out, stamp)
-    if merged:
-        out(_line(
-            stamp,
-            f"archive: {merged} row(s) left pending by the last run were merged.",
-            "darkgray",
-        ))
+        # The panel moves a link out of fail.txt/offline.txt/later.txt and into
+        # the queue from a second process. Those sets were built at startup, so
+        # a pass that trusts them plans the just-requeued link as "failed
+        # before" and drops it silently. Read the queue first, then re-read the
+        # sets: a line already in the queue means its source file no longer
+        # holds it, so the refresh cannot still see the link and drop it.
+        state.update_failed_set(runtime, knowledge)
 
-    plan = build_plan(
-        urls,
-        seen=runtime.seen,
-        failed=runtime.failed,
-        skip_always=runtime.skip_always,
-        knowledge=knowledge,
-        archive_check=runtime.archive_check,
-        retry_failed=settings.retry_failed,
-        failed_specs=runtime.failed_specs,
-    )
-    if plan.unusable:
-        out(_line(
-            stamp,
-            f"{plan.unusable} unusable queue line(s) dropped (not an http(s) URL).",
-            "yellow",
-        ))
-    if plan.skipped:
-        out(_line(stamp, plan.summary(), "darkgray"))
-        if not settings.dry_run:
-            # Keep lines written after the snapshot above (the panel's requeue
-            # or an edit of queue.txt) so the catch-up can adopt them instead of
-            # this rewrite erasing them.
-            _save_queue(paths, plan.urls, urls)
+        if state.archive_signature(paths.archive) != runtime.arc_sig:
+            state.update_archive_sets(runtime, knowledge)
+        # _fold, not merge_pending: an editor holding downloads.tsv open makes
+        # the replace fail, and that used to end the whole run
+        # (crash-20261208-113943).
+        merged = _fold(paths, runtime, knowledge, out, stamp)
+        if merged:
+            out(_line(
+                stamp,
+                f"archive: {merged} row(s) left pending by the last run were merged.",
+                "darkgray",
+            ))
 
-    ordered, primary, secondary = order_by_destination(
-        plan.urls, settings=settings, knowledge=knowledge
-    )
-    if primary and secondary:
+        plan = build_plan(
+            urls,
+            seen=runtime.seen,
+            failed=runtime.failed,
+            skip_always=runtime.skip_always,
+            knowledge=knowledge,
+            # A URL in queue.txt was queued deliberately (and clipboard
+            # queueing already applied the records check). The pass must not
+            # drop it again because of downloads.tsv, fail/offline or later.txt.
+            archive_check=False,
+            retry_failed=settings.retry_failed,
+            failed_specs=runtime.failed_specs,
+            dedupe=False,
+        )
+        _log_line(
+            plan_log,
+            f"[{_local_now():%Y-%m-%d %H:%M:%S}] "
+            f"dredge run - {len(plan.urls)} links queued",
+        )
+        if plan.dropped:
+            # Make every queued line this pass removes visible, including in
+            # the panel's run-log pane. The run log exists even when no links
+            # are left to download, so removal is never silent on a restart.
+            for dropped_url, reason in plan.dropped:
+                message = f"Removed from queue: {dropped_url} ({reason})."
+                out(_line(stamp, message, "red"))
+                _log_line(plan_log, f"[{stamp()}] {message}")
+        if plan.unusable:
+            out(_line(
+                stamp,
+                f"{plan.unusable} unusable queue line(s) dropped (not an http(s) URL).",
+                "yellow",
+            ))
+        if plan.skipped:
+            out(_line(stamp, plan.summary(), "darkgray"))
+            if not settings.dry_run:
+                # Keep lines written after the snapshot above (the panel's
+                # requeue or an edit of queue.txt) so the catch-up can adopt
+                # them instead of this rewrite erasing them.
+                _save_queue(paths, plan.urls, urls)
+
+        ordered, primary, secondary = order_by_destination(
+            plan.urls, settings=settings, knowledge=knowledge
+        )
+        if primary and secondary:
+            out(_line(
+                stamp,
+                f"{primary} link(s) to the default destination first, "
+                f"then {secondary} to the others.",
+                "darkgray",
+            ))
+        planning_elapsed = time.perf_counter() - planning_clock
+        _log_line(
+            plan_log,
+            f"[{_local_now():%Y-%m-%d %H:%M:%S}] "
+            f"planning finished in {planning_elapsed:.2f} s",
+        )
         out(_line(
-            stamp,
-            f"{primary} link(s) to the default destination first, "
-            f"then {secondary} to the others.",
-            "darkgray",
+            stamp, f"planning finished in {planning_elapsed:.2f} s.", "darkgray"
         ))
-    if not ordered:
-        return None
+        if not ordered:
+            _log_line(
+                plan_log,
+                f"[{_local_now():%Y-%m-%d %H:%M:%S}] Finished in 0:00:00. "
+                "OK=0 [] FAILED=0 OFFLINE=0 PARKED=0",
+            )
+            return None
+    finally:
+        _end_planning(paths)
 
     out(paint.cyan("dredge v8 - multi-engine downloader"))
     out(_line(stamp, f"{len(ordered)} links queued."))
 
     stats = PassStats(total=len(ordered))
-    stats.log = paths.logs / time.strftime("run-%Y%m%d-%H%M%S.log")
-    _log_line(stats.log, f"[{stats.started:%Y-%m-%d %H:%M:%S}] dredge run - {len(ordered)} links queued")
+    stats.log = plan_log
     out(_line(stamp, f"Run log: {stats.log}", "darkgray"))
 
     remaining = list(ordered)
@@ -282,6 +365,7 @@ def run_pass(
     # Set when a pause is seen: the queue is written once more, then the four
     # text files are left alone for the rest of the pass (see the loop below).
     records_frozen = False
+    resume_announced = False
     # Set when no destination drive has the configured free space left: no new
     # link starts, and the pass ends once the running lanes are done.
     stop_space = False
@@ -300,12 +384,66 @@ def run_pass(
         out(_line(stamp, message, "red"))
         _log_line(stats.log, f"[{stamp()}] {message}")
 
+    def stop_low_lanes() -> None:
+        """Stop lanes writing to a drive below the free-space floor.
+
+        They are marked for requeue: once fallback has moved the destinations,
+        the finished-lane branch puts the link back in the queue so it runs
+        again on the fallback drive instead of filling the old one.
+        """
+        threshold = settings.dest_fallback_below_gb
+        for slot, lane in active.items():
+            if lane.cancel.is_set() or not lane.dest_root:
+                continue
+            if free_gb(lane.dest_root) >= threshold:
+                continue
+            lane.requeue = True
+            lane.cancel.set()
+            kill_lane_proc(lane.thread)
+            drive = str(Path(lane.dest_root).anchor).lower() or lane.dest_root
+            message = (
+                f"Stopping: lane {slot} on {drive} is below "
+                f"{threshold:.0f} GB free - its link stays queued."
+            )
+            out(_line(stamp, message, "yellow"))
+            _log_line(stats.log, f"[{stamp()}] {message}")
+
     board = _make_board(out)
     if board:
         board.set_pending(bool(records.read_lines(paths.clipboard)))
         board.start()
     try:
         while pending or active:
+            # The panel's Lanes delete/skip writes state/cancel-lane-<slot>
+            # with the row's URL. Consume it here, kill only that lane's
+            # running engine, and let the finished-lane branch drop its queue
+            # line without recording a failure.
+            for marker in paths.state.glob("cancel-lane-*"):
+                suffix = marker.name.removeprefix("cancel-lane-")
+                if not suffix.isdigit():
+                    continue
+                try:
+                    wanted = marker.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    wanted = ""
+                try:
+                    marker.unlink()
+                except OSError:
+                    pass
+                lane = active.get(int(suffix))
+                if lane is None:
+                    continue
+                if wanted and wanted not in (lane.url, lane.line):
+                    wanted_keys = knowledge.keys(split_line(wanted)[0])
+                    lane_keys = set(knowledge.keys(split_line(lane.url)[0]))
+                    lane_keys.update(
+                        knowledge.keys(split_line(lane.line)[0])
+                    )
+                    if not (wanted_keys & lane_keys):
+                        continue
+                lane.requeue = False
+                lane.cancel.set()
+                kill_lane_proc(lane.thread)
             paused = paths.paused.exists()
             if paused and not records_frozen:
                 # A pause settles the four text files once and then leaves them
@@ -319,7 +457,18 @@ def run_pass(
                     # before the files are edited; the pause may last hours.
                     _fold(paths, runtime, knowledge, out, stamp)
                 records_frozen = True
+                resume_announced = False
                 out(_line(stamp, PAUSED_MESSAGE, "yellow"))
+            elif records_frozen and not paused and not resume_announced and active:
+                # The panel lifts its own pause after a record edit; say so, or
+                # the last console line stays "downloads paused" while the
+                # webview (reading state/paused) already shows it running.
+                resume_announced = True
+                message = (
+                    f"downloads resumed - waiting for {len(active)} active "
+                    "lane(s) to finish before the next pass."
+                )
+                out(_line(stamp, message, "green"))
             if records_frozen and not active:
                 # A pause always ends the pass: resuming re-reads the files, so
                 # whatever was edited in the meantime is what gets downloaded.
@@ -356,46 +505,74 @@ def run_pass(
                         message = f"{name}: its waiting links are free to download again."
                         out(_line(stamp, message, "green"))
                         _log_line(stats.log, f"[{stamp()}] {message}")
-            if not settings.dry_run and dest_roots:
+            if not settings.dry_run and (dest_roots or active):
                 now_space = time.monotonic()
                 if now_space - space_at >= SPACE_RECHECK_SECONDS:
                     space_at = now_space
-                    low = sorted(
-                        root for root in dest_roots
-                        if 0 <= free_gb(root) < SPACE_STOP_GB
+                    threshold = settings.dest_fallback_below_gb
+                    roots_now = set(dest_roots)
+                    roots_now.update(
+                        str(dest.path).lower()
+                        for dest in settings.destinations.values()
                     )
-                    # Use the config threshold (dest_fallback_below_gb) rather
-                    # than SPACE_STOP_GB so the stop condition matches the
-                    # "minimum free disk space" configured for fallback. An
-                    # unmounted drive reports -1 and counts as full: nothing can
-                    # be written there anyway.
-                    all_below = all(
-                        free_gb(root) < settings.dest_fallback_below_gb
-                        for root in dest_roots
+                    roots_now.update(
+                        lane.dest_root.lower()
+                        for lane in active.values() if lane.dest_root
+                    )
+                    low = sorted(
+                        root for root in roots_now
+                        if free_gb(root) < threshold
                     )
                     fresh = [root for root in low if root not in full_dests]
-                    if fresh:
-                        root = fresh[0]
+                    for root in fresh:
                         full_dests.add(root)
                         free = free_gb(root)
                         drive = str(Path(root).anchor).lower() or root
-                        if drive not in space_warned:
-                            space_warned.add(drive)
+                        if drive in space_warned:
+                            continue
+                        space_warned.add(drive)
+                        if free < 0:
+                            message = (
+                                f"Stopping: drive {Path(root).anchor} is not "
+                                "mounted - its links stay queued."
+                            )
+                        else:
                             message = (
                                 f"Stopping: only {free:.0f} GB free on "
                                 f"{Path(root).anchor} - its links stay queued."
                             )
-                            out(_line(stamp, message, "yellow"))
-                            _log_line(stats.log, f"[{stamp()}] {message}")
-                        refreshed = _fallback(runtime, settings, out, stamp)
+                        out(_line(stamp, message, "yellow"))
+                        _log_line(stats.log, f"[{stamp()}] {message}")
+                    if fresh:
+                        refreshed = _fallback(
+                            runtime, settings, out, stamp, log=stats.log
+                        )
                         if refreshed is not settings:
                             settings = refreshed
                             full_dests.clear()
                             space_checked.clear()
-                            dest_roots.clear()
-                    if all_below:
-                        # Lanes already running finish; no new link starts, and
-                        # the loop below ends the pass once the last one is done.
+                    # Keep drives already below the floor marked full after a
+                    # fallback switch; only the newly chosen drive is usable.
+                    full_dests.update(low)
+                    stop_low_lanes()
+                    # Re-check after fallback moved destinations: the old
+                    # primary may be below the floor while the fallback drive
+                    # has room, which must not stop the whole pass.
+                    roots_now = set(dest_roots)
+                    roots_now.update(
+                        str(dest.path).lower()
+                        for dest in settings.destinations.values()
+                    )
+                    roots_now.update(
+                        lane.dest_root.lower()
+                        for lane in active.values() if lane.dest_root
+                    )
+                    if roots_now and all(
+                        free_gb(root) < settings.dest_fallback_below_gb
+                        for root in roots_now
+                    ):
+                        # Lanes already running are stopped and requeued; no
+                        # new link starts, and the loop ends once they exit.
                         stop_for_space()
             queued_before = len(pending)
             while (
@@ -408,7 +585,8 @@ def run_pass(
                 # is running; apply it to the next link this pass starts.
                 state.refresh_live_options(runtime)
                 index = _take_next(
-                    pending, ordered, active, knowledge, quota_until, deferred
+                    pending, ordered, active, knowledge, quota_until, deferred,
+                    per_site=int(settings.max_per_site or 0),
                 )
                 if index < 0:
                     break
@@ -425,28 +603,42 @@ def run_pass(
                     str(override / settings.tpl_flat) if override else target.tpl
                 )
                 if not settings.dry_run:
-                    if str(dest_root).lower() in full_dests:
+                    key = str(dest_root).lower()
+                    if key in full_dests:
                         continue        # leave it in queue.txt; this pass skips it
-                    last = space_checked.get(str(dest_root).lower(), 0.0)
+                    last = space_checked.get(key, 0.0)
                     if (time.monotonic() - last) >= SPACE_RECHECK_SECONDS:
-                        space_checked[str(dest_root).lower()] = time.monotonic()
+                        space_checked[key] = time.monotonic()
                         free = free_gb(dest_root)
-                        if 0 <= free < SPACE_STOP_GB:
-                            full_dests.add(str(dest_root).lower())
-                            drive = str(dest_root.anchor).lower() or str(dest_root).lower()
+                        if free < settings.dest_fallback_below_gb:
+                            full_dests.add(key)
+                            drive = str(dest_root.anchor).lower() or key
                             if drive not in space_warned:
                                 space_warned.add(drive)
-                                message = (
-                                    f"Stopping: only {free:.0f} GB free on "
-                                    f"{dest_root.anchor} ({target.name}) - its links stay queued."
-                                )
+                                if free < 0:
+                                    message = (
+                                        f"Stopping: drive {dest_root.anchor} is not "
+                                        "mounted - its links stay queued."
+                                    )
+                                else:
+                                    message = (
+                                        f"Stopping: only {free:.0f} GB free on "
+                                        f"{dest_root.anchor} ({target.name}) - "
+                                        "its links stay queued."
+                                    )
                                 out(_line(stamp, message, "yellow"))
                                 _log_line(stats.log, f"[{stamp()}] {message}")
-                            refreshed = _fallback(runtime, settings, out, stamp)
+                            refreshed = _fallback(
+                                runtime, settings, out, stamp, log=stats.log
+                            )
                             if refreshed is not settings:
                                 settings = refreshed
                                 full_dests.clear()
                                 space_checked.clear()
+                                full_dests.add(key)
+                                # Retry this link on the fallback destination.
+                                pending.append(index)
+                            stop_low_lanes()
                             continue
                 slot = _free_slot(active, runtime.max_downloads)
                 if slot is None:
@@ -463,6 +655,7 @@ def run_pass(
                         stale.unlink()
                     except OSError:
                         pass
+                cancel = threading.Event()
                 worker = Worker(
                     paths, settings, engines, knowledge,
                     filehosts=filehosts,
@@ -470,12 +663,13 @@ def run_pass(
                     strict_generic=runtime.strict_generic,
                     seen=runtime.seen,
                     skip_always=runtime.skip_always,
+                    cancel=cancel,
                 )
                 thread = threading.Thread(
                     target=_run_worker,
                     args=(worker, url, dest_root, target.layout == "flat" or bool(override),
                           dest_tpl,
-                          not runtime.archive_check, lane_log, lane_result, lane_archive, slot),
+                          False, lane_log, lane_result, lane_archive, slot),
                     kwargs={
                         "spec": spec,
                         "base_dest": target.path,
@@ -486,8 +680,10 @@ def run_pass(
                     },
                     daemon=True,
                 )
-                active[slot] = Lane(slot, url, thread, lane_result, lane_archive,
-                                    index + 1, line)
+                active[slot] = Lane(
+                    slot, url, thread, lane_result, lane_archive,
+                    index + 1, line, cancel=cancel, dest_root=str(dest_root),
+                )
                 thread.start()
                 if board:
                     board.set_url(slot, index + 1, len(ordered), url)
@@ -577,6 +773,29 @@ def run_pass(
             for slot in finished:
                 lane = active.pop(slot)
                 progress_last.pop(slot, None)
+                if lane.cancel.is_set() and lane.requeue:
+                    # Stopped because its drive fell below the space floor.
+                    # Keep the queue line and retry it with the destination
+                    # settings after fallback moved to a drive with room.
+                    record_line = lane.line or lane.url
+                    if record_line not in remaining:
+                        remaining.append(record_line)
+                    queued_canon.update(
+                        knowledge.keys(split_line(record_line)[0])
+                    )
+                    pending.append(lane.index - 1)   # lane.index is 1-based
+                    if not settings.dry_run and not records_frozen:
+                        _save_queue(paths, remaining, ordered)
+                    message = (
+                        f"lane {slot}: stopped for space - "
+                        f"{lane.url} stays queued."
+                    )
+                    out(_line(stamp, message, "yellow"))
+                    _log_line(stats.log, f"[{stamp()}] {message}")
+                    if board:
+                        board.idle(slot)
+                        board.refresh()
+                    continue
                 verdict = _verdict(lane.result)
                 rows = _archive_rows(lane.archive)
                 if rows:
@@ -603,7 +822,19 @@ def run_pass(
                     remaining.remove(record_line)
                 if not settings.dry_run and not records_frozen:
                     _save_queue(paths, remaining, ordered)
-                _settle(queued_canon, runtime, knowledge, record_line, verdict, rows)
+                if lane.cancel.is_set():
+                    for key in knowledge.keys(split_line(record_line)[0]):
+                        queued_canon.discard(key)
+                    out(_line(stamp, f"cancelled: {paint.yellow(lane.url)}"))
+                    _log_line(stats.log, f"[{stamp()}] CANCELLED  {lane.url}")
+                    if board:
+                        board.idle(slot)
+                        board.refresh()
+                    continue
+                _settle(
+                    queued_canon, runtime, knowledge, record_line, verdict, rows,
+                    remaining=remaining,
+                )
                 if verdict.startswith("AUTH|"):
                     # The site is pinned to gallery-dl and it has no token yet.
                     # Run its login flow now (interactive), then retry the link:
@@ -737,16 +968,24 @@ def run_pass(
                         records.append_lines(paths.offline, [record_line])
                     stats.offline += 1
                     _mark_failed(runtime, knowledge, lane.url)
+                elif verdict.startswith("INVALID|"):
+                    # The link itself is malformed/incomplete (e.g. a MEGA URL
+                    # missing its #key). It is retryable if the full link is
+                    # found later, so it belongs in fail.txt, not offline.txt.
+                    if not records_frozen:
+                        records.append_lines(paths.fail, [record_line])
+                    stats.failed += 1
+                    _mark_failed(runtime, knowledge, lane.url)
                 elif verdict.startswith((
-                    "PARTIAL|", "PREVIEW|", "PRIVATE|", "PENDING|", "INVALID|", "EMPTY|"
+                    "PARTIAL|", "PREVIEW|", "PRIVATE|", "PENDING|", "EMPTY|"
                 )):
                     # Not complete yet: some files were saved with the rest
                     # still owed (PARTIAL), the archive kept only previews
                     # (PREVIEW), the video is private (PRIVATE), the archive has
-                    # not imported the files yet (PENDING), the link itself is
-                    # incomplete (INVALID), or an older run parked an empty post
-                    # as EMPTY. Park them in later.txt: later.txt is the list of
-                    # links to return to when conditions are met.
+                    # not imported the files yet (PENDING), or an older run
+                    # parked an empty post as EMPTY. Park them in later.txt:
+                    # later.txt is the list of links to return to when
+                    # conditions are met.
                     if not records_frozen:
                         records.append_unique_lines(paths.skip, [record_line])
                     stats.parked += 1
@@ -785,7 +1024,10 @@ def run_pass(
                 else:
                     log_files = files
                 detail = f"{verdict}  {lane.url}{log_files}"
-                _log_line(stats.log, f"[{stamp()}] {detail}")
+                reason = (
+                    "" if verdict.startswith(("OK|", "PARTIAL|"))
+                    else _engine_error(paths.lane_log(slot))
+                )
                 label = (
                     paint.link(f"lane {slot}", folder_uri) if folder_uri
                     else f"lane {slot}"
@@ -794,6 +1036,11 @@ def run_pass(
                     paint.link(files, target_uri or folder_uri)
                     if files and (target_uri or folder_uri) else files
                 )
+                if reason:
+                    suffix = f"  | {reason}" if log_files else f"  -> {reason}"
+                    detail += suffix
+                    shown += suffix
+                _log_line(stats.log, f"[{stamp()}] {detail}")
                 url_text = (
                     paint.lightgreen(lane.url)
                     if verdict.startswith("OK|")
@@ -886,6 +1133,26 @@ def _verdict(path: Path) -> str:
     return text or "FAILED"
 
 
+def _engine_error(path: Path, tail_bytes: int = 65536) -> str:
+    """The last engine error line in a lane log, for the run log line."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - tail_bytes))
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    detail = ""
+    for raw in text.splitlines():
+        line = " ".join(raw.replace("\r", " ").split())
+        if line and _ENGINE_ERROR_LINE.search(line):
+            detail = line
+    if len(detail) > 500:
+        detail = detail[:497].rstrip() + "..."
+    return detail
+
+
 def _archive_rows(path: Path) -> list[str]:
     try:
         return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -913,12 +1180,16 @@ def _files_summary(rows: list[str]) -> str:
 
 
 def _lane_files(path: Path) -> list[Path]:
-    """Absolute paths the lane wrote, from its ``laneN.files`` manifest."""
+    """Absolute paths the lane wrote, from its ``laneN.files`` manifest.
+
+    A fallback engine tier can append the same path again (yt-dlp then
+    yt-dlp-native); duplicates must not make one file look like a batch.
+    """
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
-    return [Path(line.strip()) for line in lines if line.strip()]
+    return list(dict.fromkeys(Path(line.strip()) for line in lines if line.strip()))
 
 
 def _read_path(path: Path, tail: int = 4096) -> Path | None:
@@ -960,14 +1231,15 @@ def _lane_folder_uri(paths: Paths, slot: int) -> str:
 
 def _warn_pages(rows: list[str], out, stamp, settings: Settings) -> None:
     """Warn when one URL wrote a pile of files - usually a page listing a rule
-    mistook for a single post. ``warn_page_listing = off`` silences it."""
-    if settings.warn_page_listing.strip().lower() in ("off", "no", "false", "0"):
+    mistook for a single post. ``warn_page_listing = N`` sets the count; 0 is off."""
+    threshold = int(settings.warn_page_listing or 0)
+    if threshold <= 0:
         return
     for row in rows:
         fields = row.split("\t")
         if len(fields) >= 3 and fields[2]:
             count = len([n for n in fields[2].split(";") if n])
-            if count > 8:
+            if count >= threshold:
                 out(_line(
                     stamp,
                     f"WARNING: one URL produced {count} files (looks like a page "
@@ -1015,6 +1287,7 @@ def _settle(
     line: str,
     verdict: str,
     rows: list[str],
+    remaining: list[str] | None = None,
 ) -> None:
     """A finished link leaves the queue; a successful one counts as downloaded.
 
@@ -1025,7 +1298,15 @@ def _settle(
     """
     url = split_line(line)[0]
     keys = knowledge.keys(url)
-    queued.difference_update(keys)
+    # Duplicate queue lines are allowed. While another copy of the same link
+    # is still waiting, its keys stay in ``queued`` so the catch-up read does
+    # not mistake the remaining queue line for a newly added URL and re-add it.
+    duplicate_waiting = bool(remaining) and any(
+        set(keys).intersection(knowledge.keys(split_line(other)[0]))
+        for other in remaining
+    )
+    if not duplicate_waiting:
+        queued.difference_update(keys)
     if verdict.startswith("OK|"):
         # A retried pending/locked post that finally completed is no longer
         # parked; drop it from later.txt exactly when the row is recorded.
@@ -1134,11 +1415,19 @@ def _save_queue(paths: Paths, remaining: list[str], ordered: list[str]) -> None:
     resurrected because they are still in ``ordered``.
     """
     known = set(ordered)
+    planned_urls = {split_line(line)[0] for line in known}
     try:
         on_disk = records.read_lines(paths.queue)
     except OSError:
         on_disk = []
-    extra = [line for line in on_disk if line not in known]
+    # A plan line can gain a destination from fail.txt (a plain queued URL
+    # retried with the failed line's author folder), so the raw line left on
+    # disk is the link this pass just finished, not an external edit. Matching
+    # only the whole line kept it queued and resurrected it every pass.
+    extra = [
+        line for line in on_disk
+        if line not in known and split_line(line)[0] not in planned_urls
+    ]
     records.write_lines(paths.queue, remaining + extra if extra else remaining)
 
 
@@ -1159,7 +1448,9 @@ def _catch_up_queue(
     The pass takes its plan once, but the menu's retry-failed action (and an
     edit of queue.txt) can add URLs while lanes are busy. Without this, the
     next completion rewrites queue.txt from ``remaining`` and the new lines
-    would be dropped.
+    would be dropped. Queue lines added by the user are always adopted; only
+    auto-expanded staged listings still skip bodies the archive already holds,
+    unless they are parked for a partial retry.
 
     An expanded listing is staged in ``queue-requeue.txt`` by the worker
     thread, which cannot append to queue.txt while the pass rewrites it. Those
@@ -1206,10 +1497,6 @@ def _catch_up_queue(
         keys = knowledge.keys(split_line(url)[0])
         if not keys or any(key in queued_canon for key in keys):
             continue
-        if any(key in seen for key in keys) and not (
-            skip_always and any(key in skip_always for key in keys)
-        ):
-            continue
         queued_canon.update(keys)
         ordered.append(url)
         pending.append(len(ordered) - 1)
@@ -1238,13 +1525,15 @@ def _take_next(
     knowledge: Knowledge,
     blocked: dict[str, float] | None = None,
     deferred: dict[str, float] | None = None,
+    per_site: int = 0,
 ) -> int:
     # Lanes already running on a capped host ("serial", "serial=N"). Two hosts
     # that share one account quota ("e-hentai.org" / "exhentai.org") count as
-    # one site everywhere else, so they do here too.
+    # one site everywhere else, so they do here too. per_site > 0 caps every
+    # host at that many lanes (0 = no global cap); all running lanes count.
     running: dict[str, int] = {}
     for lane in active.values():
-        if _lane_cap(lane.url, knowledge):
+        if per_site > 0 or _lane_cap(lane.url, knowledge):
             name = knowledge.quota_host(lane.url)
             running[name] = running.get(name, 0) + 1
     now = time.time()
@@ -1252,7 +1541,11 @@ def _take_next(
         line = urls[index]
         url = split_line(line)[0]
         name = knowledge.quota_host(url)
-        cap = _lane_cap(url, knowledge)
+        rule_cap = _lane_cap(url, knowledge)
+        cap = (
+            min(rule_cap, per_site) if rule_cap and per_site > 0
+            else rule_cap or per_site
+        )
         if cap and running.get(name, 0) >= cap:
             continue
         if blocked and blocked.get(name, 0.0) > now:
@@ -1321,3 +1614,7 @@ def _sleep(
         say(f"{stamp_text} {color(message)}", runtime.paths)
 
     menu.wait(seconds, open_menu, on_pause=toggle)
+    # Pick up live switches (scan_links, clipboard_monitor, records/strict)
+    # every tick, not only when the next link is dispatched, so a panel toggle
+    # takes effect during a pass.
+    state.refresh_live_options(runtime)

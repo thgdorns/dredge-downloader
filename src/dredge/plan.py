@@ -27,6 +27,8 @@ class Plan:
     failed_skip: int = 0
     duplicates: int = 0
     unusable: int = 0
+    # (URL, reason) for every queued line this pass removes.
+    dropped: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def skipped(self) -> int:
@@ -77,12 +79,16 @@ def build_plan(
     archive_check: bool = True,
     retry_failed: bool = False,
     failed_specs: dict[str, str] | None = None,
+    dedupe: bool = True,
 ) -> Plan:
     """Drop unusable, downloaded, skipped, known-failed and duplicate lines.
 
     Order is preserved. ``archive_check=False`` (menu 1 -> 1) ignores every
     record: nothing is skipped, and the caller is expected to tell the engines
-    to ignore their own archives as well.
+    to ignore their own archives as well. ``dedupe=False`` leaves duplicate
+    queue lines and links already recorded in downloads.tsv alone (the pass
+    start no longer checks for duplicates; that happens when queueing or from
+    the panel's remove-duplicates button).
     """
     plan = Plan()
     unique: set[str] = set()
@@ -123,6 +129,7 @@ def build_plan(
             continue
         if not _HTTP.match(url) or _UNUSABLE.search(url):
             plan.unusable += 1
+            plan.dropped.append((url or raw.strip(), "not a usable http(s) URL"))
             continue
         parts = urllib.parse.urlsplit(url)
         if parts.path in ("", "/") and not parts.query and not parts.fragment:
@@ -131,9 +138,11 @@ def build_plan(
             # stray "youtu.be" line queued the whole home page). A fragment
             # (mega.nz/#!KEY) or a query (?p=123) can still carry the identity.
             plan.unusable += 1
+            plan.dropped.append((url, "bare host / front page"))
             continue
         keys = knowledge.keys(url)
         if not keys:
+            plan.dropped.append((url, "URL not recognized"))
             continue
         ident = knowledge.seen_id(keys[0])
         failed_match = (
@@ -151,13 +160,7 @@ def build_plan(
             or any(key in skip_always for key in keys)
             or bool(ident and ident in skip_always)
         )
-        rule = knowledge.rule(url)
-        expandable = False
-        if rule and rule.expand:
-            try:
-                expandable = bool(re.search(rule.expand, urllib.parse.urlsplit(url).path))
-            except re.error:
-                expandable = False
+        expandable = knowledge.expandable(url)
         # A post recorded AND failed/parked is incomplete: some attachments were
         # saved (the row) and the rest is waiting in fail.txt / later.txt.
         # Retrying it with skip=true fetches only the missing files, so it must
@@ -174,32 +177,43 @@ def build_plan(
         # An expandable creator/listing URL is always re-listed: it stages new
         # and parked posts and skips the complete post rows itself. An old
         # aggregate row for the creator URL must not stop that update.
-        if archive_check and not partial and not expandable and recorded:
+        if dedupe and archive_check and not partial and not expandable and recorded:
             plan.downloaded += 1
+            plan.dropped.append((url, "already downloaded"))
             continue
         if archive_check and skipped_match and not partial:
             plan.marked_skip += 1
+            plan.dropped.append((url, "parked in later.txt"))
             continue
         if archive_check and not retry_failed and not partial and failed_match:
             plan.failed_skip += 1
+            plan.dropped.append((url, "known failed (Retry failed retries it)"))
             continue
-        if any(key in unique for key in keys):
+        if dedupe and any(key in unique for key in keys):
             keep_spec(keys, spec, ident)
             plan.duplicates += 1
+            plan.dropped.append((url, "duplicate queue line"))
             continue
-        if ident and ident in idents:
+        if dedupe and ident and ident in idents:
             keep_spec(keys, spec, ident)
             plan.duplicates += 1
+            plan.dropped.append((url, "duplicate queue line"))
             continue
-        unique.update(keys)
-        if ident:
-            idents.add(ident)
+        if dedupe:
+            unique.update(keys)
+            if ident:
+                idents.add(ident)
         index = len(kept)
         kept.append((with_spec(url, spec), keys, knowledge.whole_post_keys(url)))
-        for key in keys:
-            kept_by_key.setdefault(key, index)
-        if ident:
-            kept_by_ident.setdefault(ident, index)
+        if dedupe:
+            for key in keys:
+                kept_by_key.setdefault(key, index)
+            if ident:
+                kept_by_ident.setdefault(ident, index)
+
+    if not dedupe:
+        plan.urls.extend(line for line, _, _ in kept)
+        return plan
 
     # A whole post queued in this same plan fetches every attachment, so a page
     # link of that post is the same download. A recorded whole-post row is not
@@ -217,9 +231,74 @@ def build_plan(
             and any(base in whole_posts for base in bases)
         ):
             plan.duplicates += 1
+            plan.dropped.append(
+                (split_line(line)[0], "duplicate of a whole-post link")
+            )
             continue
         plan.urls.append(line)
     return plan
+
+
+def prefilter_duplicates(
+    urls: list[str], knowledge: Knowledge
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Drop duplicate queue lines before the archive is loaded.
+
+    Uses the same canonical keys and site ids as :func:`build_plan`, including
+    a later destination upgrading an earlier plain copy. Only duplicates are
+    handled here; every other check stays in ``build_plan`` so its drop reasons
+    and partial-record rules are unchanged. Running this first lets the queue
+    rewrite remove a duplicate while the large archive is still loading.
+    """
+    unique: set[str] = set()
+    idents: set[str] = set()
+    kept: list[str] = []
+    kept_by_key: dict[str, int] = {}
+    kept_by_ident: dict[str, int] = {}
+    dropped: list[tuple[str, str]] = []
+
+    def keep_spec(keys: tuple[str, ...], spec: str, ident: str) -> None:
+        if not spec:
+            return
+        index = next((kept_by_key[key] for key in keys if key in kept_by_key), None)
+        if index is None and ident:
+            index = kept_by_ident.get(ident)
+        if index is None:
+            return
+        old_url, old_spec = split_line(kept[index])
+        if not old_spec:
+            kept[index] = with_spec(old_url, spec)
+
+    for raw in urls:
+        url, spec = split_line(raw)
+        if not url or url.startswith("#"):
+            continue
+        if not _HTTP.match(url) or _UNUSABLE.search(url):
+            kept.append(raw)
+            continue
+        parts = urllib.parse.urlsplit(url)
+        if parts.path in ("", "/") and not parts.query and not parts.fragment:
+            kept.append(raw)
+            continue
+        keys = knowledge.keys(url)
+        if not keys:
+            kept.append(raw)
+            continue
+        ident = knowledge.seen_id(keys[0])
+        if any(key in unique for key in keys) or (ident and ident in idents):
+            keep_spec(keys, spec, ident)
+            dropped.append((url, "duplicate queue line"))
+            continue
+        unique.update(keys)
+        if ident:
+            idents.add(ident)
+        index = len(kept)
+        kept.append(with_spec(url, spec))
+        for key in keys:
+            kept_by_key.setdefault(key, index)
+        if ident:
+            kept_by_ident.setdefault(ident, index)
+    return kept, dropped
 
 
 def order_by_destination(

@@ -215,3 +215,61 @@ def test_run_gives_child_processes_a_utf8_stdio(tmp_path, monkeypatch):
 
     assert rc == 0
     assert out.strip() == "utf-8"
+
+
+def test_kill_process_tree_reaches_an_orphaned_child(tmp_path):
+    """The launcher dying must not leave the engine running uncancellable."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    import subprocess
+    import time
+
+    from dredge import engines
+
+    pidfile = tmp_path / "child.pid"
+    parent_code = (
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "'import time; time.sleep(60)'])\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='ascii')\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", parent_code, str(pidfile)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+
+    def alive(pid: int) -> bool:
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return True
+
+    child_pid = 0
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == b"ready"
+        deadline = time.monotonic() + 5
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        child_pid = int(pidfile.read_text(encoding="ascii"))
+        proc.kill()
+        proc.wait(timeout=5)
+        assert alive(child_pid)
+
+        assert engines._kill_process_tree(proc) is True
+        deadline = time.monotonic() + 5
+        while alive(child_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not alive(child_pid)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        if child_pid and alive(child_pid):
+            subprocess.run(
+                ["taskkill", "/PID", str(child_pid), "/T", "/F"],
+                capture_output=True, check=False,
+            )

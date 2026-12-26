@@ -6,7 +6,17 @@ import pytest
 
 from dredge import destinations
 from dredge.config import Destination, Paths, Settings
-from dredge.destinations import destination_for, destination_override, filehost_folder
+from dredge.destinations import (
+    destination_for,
+    destination_override,
+    filehost_folder,
+    is_mega_folder_link,
+    mega_folder_dir,
+    mega_folder_name,
+    mega_folder_path,
+    mega_link_parts,
+    mega_listing_entries,
+)
 from dredge.sites import MirrorTable, SiteRule, parse_rule
 from dredge.urls import Knowledge
 
@@ -85,6 +95,99 @@ def test_folder_rule_that_does_not_match_means_single_file():
 def test_a_mega_folder_is_left_to_megatools_default():
     url = "https://mega.nz/folder/AbCdEf12#KeyPart"
     assert filehost_folder(url, knowledge(), FILEHOSTS) == ""
+
+
+MEGA_KEY = "0123456789abcdefghijkl"
+
+
+def test_mega_listing_reads_the_root_folder_name_and_handle():
+    text = (
+        "NOTICE: Using the configuration in ./mega.ini\n"
+        f"https://mega.nz/folder/AbCdEf12#{MEGA_KEY} who is she/\n"
+        f"https://mega.nz/folder/AbCdEf12#{MEGA_KEY}/folder/Sub12345 Extras/\n"
+        f"https://mega.nz/folder/AbCdEf12#{MEGA_KEY}/file/JoMmDbwD "
+        "who is she/clip.mp4\n"
+    )
+    assert mega_folder_name(text) == ("who is she", "AbCdEf12")
+
+
+def test_mega_listing_uses_the_selected_subfolder_and_handle():
+    text = (
+        f"https://mega.nz/folder/AbCdEf12#{MEGA_KEY}/folder/Sub12345 Extras/\n"
+        f"https://mega.nz/folder/AbCdEf12#{MEGA_KEY}/file/JoMmDbwD Extras/a.png\n"
+    )
+    assert mega_folder_name(text) == ("Extras", "Sub12345")
+
+
+def test_mega_folder_path_goes_inside_the_queue_destination(tmp_path):
+    base = tmp_path / "dest"
+    folder = "who is she [AbCdEf12]"
+
+    assert mega_folder_path(base / "Hurry-Workshop" / "176199106", base,
+                            "who is she", "AbCdEf12") == (
+        base / "Hurry-Workshop" / "176199106" / folder
+    )
+    assert mega_folder_path(base / "Ademar440", base,
+                            "who is she", "AbCdEf12") == (
+        base / "Ademar440" / folder
+    )
+    assert mega_folder_path(base, base, "who is she", "AbCdEf12") == base / folder
+    explicit = tmp_path / "Elsewhere"
+    assert mega_folder_path(explicit, base, "who is she", "AbCdEf12") == (
+        explicit / folder
+    )
+
+
+def test_mega_folder_path_appends_a_subpath_and_does_not_duplicate_it(tmp_path):
+    base = tmp_path / "dest"
+    full = base / "Hurry-Workshop" / "who is she [AbCdEf12]" / "2022_04"
+
+    assert mega_folder_path(
+        base / "Hurry-Workshop", base, "who is she", "AbCdEf12", "2022_04"
+    ) == full
+    assert mega_folder_path(full, base, "who is she", "AbCdEf12", "2022_04/") == full
+    assert mega_folder_path(
+        full, base, "who is she", "AbCdEf12", "2022_04/nested/2023_01"
+    ) == full / "nested" / "2023_01"
+
+
+def test_mega_folder_name_is_windows_safe_and_refuses_empty(tmp_path):
+    assert mega_folder_dir("A/B: C?", "AbCdEf12") == "A_B_ C_ [AbCdEf12]"
+    assert mega_folder_dir("CON", "AbCdEf12") == "_CON [AbCdEf12]"
+    assert mega_folder_dir("..", "AbCdEf12") == ""
+    assert mega_folder_path(tmp_path, None, "..", "AbCdEf12") is None
+
+
+def test_mega_folder_link_detection_needs_the_full_folder_key():
+    url = f"https://mega.nz/folder/AbCdEf12#{MEGA_KEY}"
+    assert is_mega_folder_link(url)
+    assert is_mega_folder_link(
+        f"https://mega.co.nz/#F!AbCdEf12!{MEGA_KEY}"
+    )
+    assert is_mega_folder_link(f"{url}/folder/Sub12345")
+    assert not is_mega_folder_link("https://mega.nz/file/AbCdEf12#short")
+    assert not is_mega_folder_link(f"{url}/file/JoMmDbwD")
+    assert mega_link_parts(f"{url}/folder/Sub12345") == (
+        "AbCdEf12", MEGA_KEY, "folder", "Sub12345"
+    )
+    assert mega_link_parts(f"{url}/file/JoMmDbwD") == (
+        "AbCdEf12", MEGA_KEY, "file", "JoMmDbwD"
+    )
+    assert mega_link_parts("https://mega.nz/file/JoMmDbwD#short") is None
+
+
+def test_mega_listing_entries_read_links_and_paths_with_spaces():
+    text = (
+        "NOTICE: Using the configuration in ./mega.ini\n"
+        f"https://mega.nz/folder/AbCdEf12#{MEGA_KEY} who is she/\n"
+        f"https://mega.nz/folder/AbCdEf12#{MEGA_KEY}/file/JoMmDbwD "
+        "who is she/clip name.mp4\n"
+    )
+    assert mega_listing_entries(text) == [
+        (f"https://mega.nz/folder/AbCdEf12#{MEGA_KEY}", "who is she/"),
+        (f"https://mega.nz/folder/AbCdEf12#{MEGA_KEY}/file/JoMmDbwD",
+         "who is she/clip name.mp4"),
+    ]
 
 
 def test_path_traversal_in_a_folder_name_is_neutralised():

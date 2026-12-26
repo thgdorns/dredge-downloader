@@ -134,7 +134,7 @@ def show_checks_menu(
             menu.MenuItem(
                 "1",
                 f"records check   [{'ON' if runtime.archive_check else 'OFF'}]  "
-                "skip anything already downloaded, failed or skipped",
+                "check clipboard links for duplicates when queueing them",
                 color="gray" if runtime.archive_check else "yellow",
             ),
             menu.MenuItem(
@@ -155,7 +155,8 @@ def show_checks_menu(
             ),
             menu.MenuItem(
                 "8", f"strict mode     [{'ON' if runtime.strict_generic else 'OFF'}]  "
-                     "the generic tier only runs on hosts in generic-sites.txt"
+                     "filter unsupported clipboard links and limit the generic tier "
+                     "to generic-sites.txt"
             ),
             menu.MenuItem(
                 "9", f"when done       [{_WHEN_DONE_SHORT[when_done]}]  "
@@ -176,13 +177,19 @@ def show_checks_menu(
             return
         if choice == "1":
             runtime.archive_check = not runtime.archive_check
-            state.write_runtime_options(runtime)
+            runtime.settings.records_check = runtime.archive_check
+            state.save_setting(
+                runtime.paths.settings, "records_check",
+                "on" if runtime.archive_check else "off",
+            )
             if runtime.archive_check:
-                _say("records check ON - downloads.tsv, fail.txt, later.txt and the engine "
-                     "archives are honoured.", "green")
+                _say("records check ON - clipboard links are checked for duplicates in "
+                     "queue.txt, fail/offline/later and downloads.tsv when queueing; "
+                     "saved across restarts.", "green")
             else:
-                _say("records check OFF - every previous record is ignored: queued links are "
-                     "fetched again from scratch.", "yellow")
+                _say("records check OFF - no duplicate checking when queueing clipboard "
+                     "links (clipboard.txt still dedupes itself); saved across restarts.",
+                     "yellow")
         elif choice == "2":
             retry_failed(runtime, knowledge)
         elif choice == "3":
@@ -215,12 +222,19 @@ def show_checks_menu(
             _say(message, "yellow" if paused else "green")
         elif choice == "8":
             runtime.strict_generic = not runtime.strict_generic
-            state.write_runtime_options(runtime)
+            runtime.settings.strict_generic = runtime.strict_generic
+            state.save_setting(
+                runtime.paths.settings, "strict_generic",
+                "on" if runtime.strict_generic else "off",
+            )
             if runtime.strict_generic:
-                _say("strict mode ON - a yt-dlp tier that falls back to the generic "
-                     "extractor only counts on hosts in generic-sites.txt.")
+                _say("strict mode ON - unsupported hosts are filtered when clipboard "
+                     "links are queued, and a yt-dlp tier that falls back to the "
+                     "generic extractor only counts on hosts in generic-sites.txt; "
+                     "saved across restarts.")
             else:
-                _say("strict mode OFF - the generic tier may handle any host.")
+                _say("strict mode OFF - unsupported hosts are not filtered and the "
+                     "generic tier may handle any host; saved across restarts.")
         elif choice == "9":
             _show_when_done_menu(runtime)
         elif choice == "S":

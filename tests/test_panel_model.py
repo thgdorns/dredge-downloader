@@ -142,6 +142,26 @@ def test_a_megadl_lane_shows_progress_and_speed(tmp_path):
     assert lane.active is True
 
 
+def test_an_onedrive_lane_shows_progress_target_and_speed(tmp_path):
+    paths = Paths(tmp_path)
+    paths.ensure()
+    paths.lane_log(1).write_text(
+        "[19:06:49] [onedrive] https://1drv.ms/f/c/abc\n"
+        "To: E:\\Downloads\\Preview\\clip.mp4\n"
+        "dredge-od 1048576 4194304 524288\n",
+        encoding="utf-8",
+    )
+
+    lane = model.read_lane(paths, 1)
+
+    assert lane is not None
+    assert lane.engine == "onedrive"
+    assert lane.target == "clip.mp4"
+    assert lane.done == 1048576
+    assert lane.total == 4194304
+    assert lane.speed == 524288
+
+
 def test_a_gdown_lane_shows_progress_target_and_speed(tmp_path):
     """gdown prints To: and a tqdm bar; the lane panel used to show neither."""
     import time
@@ -295,6 +315,23 @@ def test_read_run_keeps_warnings_and_drops_clipboard_noise(tmp_path):
     assert "clipboard:" not in joined
 
 
+def test_read_run_keeps_the_whole_log(tmp_path):
+    paths = root(tmp_path)
+    run = paths.logs / "run-20261210-120000.log"
+    body = [f"[12:00:{i % 60:02d}] line {i}" for i in range(40)]
+    run.write_text(
+        "[2026-12-10 12:00:00] dredge run - 40 links queued\n"
+        + "\n".join(body) + "\n",
+        encoding="utf-8",
+    )
+
+    info = model.read_run(run)
+
+    assert len(info.tail) == 40
+    assert info.tail[0].endswith("line 0")
+    assert info.tail[-1].endswith("line 39")
+
+
 def test_newest_run_is_the_last_written(tmp_path):
     paths = root(tmp_path)
     first = paths.logs / "run-20261210-100000.log"
@@ -346,6 +383,74 @@ def test_load_archive_keeps_raw_lines_until_a_page_is_shown(tmp_path):
     assert model.archive_fields(rows[1])[4] == ""
 
 
+def test_archive_page_streams_a_page_and_counts_matches(tmp_path):
+    paths = root(tmp_path)
+    paths.archive.write_text(
+        "2026-12-10 10:00:00\turl-a\ta.mp4\t10\tAuthor\n"
+        "bad line without tabs\n"
+        "2026-12-10 09:00:00\t\tmissing-url.mp4\t20\n"
+        "2026-12-10 08:00:00\turl-b\tb.mp4\t20\tOther\n"
+        "2026-12-10 07:00:00\turl-c\tc.mp4\t30\tAuthor\n",
+        encoding="utf-8",
+    )
+
+    assert model.archive_page(paths, "", 0, 2) == (
+        3,
+        3,
+        [
+            "2026-12-10 10:00:00\turl-a\ta.mp4\t10\tAuthor",
+            "2026-12-10 08:00:00\turl-b\tb.mp4\t20\tOther",
+        ],
+    )
+    assert model.archive_page(paths, "", 1, 2) == (
+        3,
+        3,
+        ["2026-12-10 07:00:00\turl-c\tc.mp4\t30\tAuthor"],
+    )
+    assert model.archive_page(paths, "author", 0, 30) == (
+        3,
+        2,
+        [
+            "2026-12-10 10:00:00\turl-a\ta.mp4\t10\tAuthor",
+            "2026-12-10 07:00:00\turl-c\tc.mp4\t30\tAuthor",
+        ],
+    )
+    assert model.archive_page(paths, "nothing", 0, 30) == (3, 0, [])
+
+
+def test_archive_page_index_is_reused_invalidated_and_stays_in_file_order(tmp_path):
+    paths = root(tmp_path)
+    paths.archive.write_text(
+        "2026-12-10 10:00:00\turl-a\ta.mp4\t10\tAuthor\n"
+        "2026-12-10 09:00:00\turl-b\tb.mp4\t20\tOther\n",
+        encoding="utf-8",
+    )
+
+    first = model.archive_index(paths)
+    assert len(first) == 2
+    assert model.archive_page(paths, "", 0, 1) == (
+        2, 2, ["2026-12-10 10:00:00\turl-a\ta.mp4\t10\tAuthor"],
+    )
+    assert model.archive_index(paths) is first
+
+    with paths.archive.open("a", encoding="utf-8", newline="") as handle:
+        handle.write("2026-12-10 11:00:00\turl-c\tc.mp4\t30\tNew\n")
+    assert model.archive_page(paths, "", 0, 2) == (
+        3,
+        3,
+        [
+            "2026-12-10 10:00:00\turl-a\ta.mp4\t10\tAuthor",
+            "2026-12-10 09:00:00\turl-b\tb.mp4\t20\tOther",
+        ],
+    )
+    assert model.archive_page(paths, "", 1, 2) == (
+        3, 3, ["2026-12-10 11:00:00\turl-c\tc.mp4\t30\tNew"],
+    )
+    # The index obeys the file's physical order; it does not sort or reverse.
+    assert model.archive_page(paths, "", 0, 3)[2][0].startswith("2026-12-10 10:00:00")
+    assert model.archive_page(paths, "", 1, 30) == (3, 3, [])
+
+
 def test_snapshot_collects_the_records_lanes_and_run(tmp_path):
     paths = root(tmp_path)
     paths.queue.write_text("https://example.com/q1\n", encoding="utf-8")
@@ -372,6 +477,70 @@ def test_snapshot_collects_the_records_lanes_and_run(tmp_path):
     assert snap.offline == ("https://example.com/o1",)
     assert [lane.slot for lane in snap.lanes] == [1]
     assert snap.run is not None and snap.run.counts == {"OK": 1}
+
+
+def test_snapshot_reports_planning_only_while_the_engine_runs(tmp_path, monkeypatch):
+    paths = root(tmp_path)
+    paths.planning.write_text("2026-12-16 01:00:00\n", encoding="utf-8")
+    monkeypatch.setattr(model, "running", lambda paths: True)
+    assert model.snapshot(paths).planning is True
+    monkeypatch.setattr(model, "running", lambda paths: False)
+    assert model.snapshot(paths).planning is False
+
+
+def test_search_reads_every_record_and_log_case_insensitively(tmp_path):
+    paths = root(tmp_path)
+    paths.archive.write_text(
+        "2026-12-10 10:00:00\thttps://example.com/needle\ta.mp4\t10\tAuthor\n"
+        "2026-12-10 09:00:00\thttps://example.com/other\tb.mp4\t20\tOther\n",
+        encoding="utf-8",
+    )
+    paths.fail.write_text("https://example.com/fail-NEEDLE\n", encoding="utf-8")
+    paths.skip.write_text("https://example.com/later-needle\n", encoding="utf-8")
+    paths.offline.write_text("https://example.com/offline-needle\n", encoding="utf-8")
+    paths.queue.write_text(
+        "https://example.com/queue-needle\tFolder\n", encoding="utf-8"
+    )
+    run_log = paths.logs / "run-20261210-120000.log"
+    lane_log = paths.logs / "lane1.log"
+    run_log.write_text(
+        "[12:00:00] OK|yt-dlp  https://example.com/queue-needle -> a.mp4\n",
+        encoding="utf-8",
+    )
+    lane_log.write_text("needle in a lane log\n", encoding="utf-8")
+    os.utime(run_log, (100, 100))
+    os.utime(lane_log, (200, 200))
+
+    matches, counts = model.search_all(paths, "NEEDLE")
+
+    assert counts == {
+        "downloads.tsv": 1, "fail.txt": 1, "later.txt": 1,
+        "offline.txt": 1, "queue.txt": 1, "logs": 2,
+    }
+    assert [(match.source, match.line) for match in matches] == [
+        ("downloads.tsv", 1),
+        ("fail.txt", 1),
+        ("later.txt", 1),
+        ("offline.txt", 1),
+        ("queue.txt", 1),
+        ("logs/lane1.log", 1),
+        ("logs/run-20261210-120000.log", 1),
+    ]
+    assert matches[0].text == (
+        "2026-12-10 10:00:00\thttps://example.com/needle\ta.mp4\t10\tAuthor"
+    )
+
+
+def test_search_of_a_blank_query_or_missing_files_finds_nothing(tmp_path):
+    paths = root(tmp_path)
+
+    blank, blank_counts = model.search_all(paths, "   ")
+    missing, missing_counts = model.search_all(paths, "anything")
+
+    assert blank == []
+    assert all(count == 0 for count in blank_counts.values())
+    assert missing == []
+    assert all(count == 0 for count in missing_counts.values())
 
 
 def settings_for(tmp_path: Path) -> Settings:

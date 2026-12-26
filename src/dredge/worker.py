@@ -32,7 +32,15 @@ from pathlib import Path
 from . import records, scan
 from .archive import format_row
 from .config import AV_EXT, MEDIA_EXT, OFFLINE_RE, RATE_RE, Paths, Settings
-from .destinations import destination_for, filehost_folder
+from .destinations import (
+    destination_for,
+    filehost_folder,
+    is_mega_folder_link,
+    mega_folder_name,
+    mega_folder_path,
+    mega_link_parts,
+    mega_listing_entries,
+)
 from .engines import Engines, dir_signature, probe_down, produced, run
 from .sites import SiteRule
 from .urls import Knowledge, Playlist, resolve_short_url
@@ -41,7 +49,7 @@ _PATH_CHARS = r'[^\r\n"<>|]+'
 # The engines that fetch one file (or one folder) from a file host. What they
 # write is the download whatever it is called: Drive keeps names as uploaded,
 # and plenty of uploads carry no extension at all.
-FILEHOST_ENGINES = ("megadl", "mdrs", "gdown")
+FILEHOST_ENGINES = ("megadl", "mdrs", "gdown", "onedrive")
 _SKIP_LINE = re.compile(r"(?m)^#\s+(.+?)\s*$")
 # yt-dlp prints this when the file is still on disk and it refuses to fetch it
 # again. With no download archive that is the normal way a repeat is skipped, and
@@ -71,13 +79,47 @@ _PENDING_LINE = re.compile(r"(?i)incomplete/missing file import")
 # name. The link waits with the host instead of being marked failed.
 _STALL_LINE = re.compile(r"\[dredge\] engine (?:stopped: no output|timed out)")
 # Pause between listing-page requests during expansion; gentle on the site.
-_LISTING_DELAY = 1.0
+_LISTING_DELAY = 0.25
+# gdown 6.5.1 defaults to a Chrome 39 user agent, and Google now answers that
+# with a 403 "Sorry..." page on file links. Give it a current browser agent so
+# the anonymous folder download works without cookies.
+_GDOWN_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
 # gallery-dl names the URL that got a status: '429 Too Many Requests' for 'URL'.
 # The kemono family answers a missing file with 429 and then 404 for that same
 # URL (upstream #9904), so a 429 that is followed by its 404 is a dead file, not
 # a rate limit.
 _TOO_MANY_URL = re.compile(r"429 Too Many Requests'? for '([^']+)'")
 _NOT_FOUND_URL = re.compile(r"404 Not Found'? for '([^']+)'")
+
+
+def _json_path_value(data: object, path: str) -> object:
+    """Walk a dotted JSON path (``user.id``); ``None`` when a step is missing."""
+    current = data
+    for part in path.split(".") if path else ():
+        if not isinstance(current, dict):
+            return None
+        current = current.get(part)
+    return current
+
+
+def _api_extra_headers(value: str) -> dict[str, str]:
+    """``Name:Value,Name:Value`` from a rule's ``apiheaders=`` as a header dict."""
+    headers: dict[str, str] = {}
+    for part in (value or "").split(","):
+        name, sep, header_value = part.partition(":")
+        if sep and name.strip():
+            headers[name.strip()] = header_value.strip()
+    return headers
+
+
+def _fill_template(template: str, values: dict[str, str]) -> str:
+    out = template
+    for key, value in values.items():
+        out = out.replace("{" + key + "}", value)
+    return out
 
 # Conditions an engine retries forever instead of failing. megatools sleeps for
 # minutes per chunk on a MEGA "509 over quota", so the lane would stay busy
@@ -583,6 +625,38 @@ def unique_path(path: str | Path) -> Path:
     return p
 
 
+# megatools refuses to write over a file that is already there:
+#   ERROR: Download failed for '<url>': Local file already exists: <path>
+#   ERROR: Download failed for '<url>': File already exists: <path>
+# and in 1.12.x:
+#   ERROR: File already exists at <path>
+# Dredge either picks a free output filename (single-file links) or moves the old
+# file aside and retries (folder links).
+_EXISTING_FILE_CONFLICT = re.compile(
+    r"(?i)(?:Local )?file already exists(?::|\s+at)\s*(.+?)\s*$"
+)
+# Watchdog: a single-file collision may be retried under a free name a few
+# times; a repeated loop must stop instead of minting (1), (2), ...
+_AUTO_RENAME_WATCHDOG = 3
+
+
+def _existing_file_conflicts(text: str, root: Path) -> list[Path]:
+    """Existing local files named by megatools' collision error, under ``root``."""
+    found: list[Path] = []
+    for line in text.splitlines():
+        match = _EXISTING_FILE_CONFLICT.search(line)
+        if not match:
+            continue
+        path = Path(match.group(1).strip().strip("\"'"))
+        try:
+            path.resolve().relative_to(root.resolve())
+        except (OSError, ValueError):
+            continue
+        if path.is_file() and path not in found:
+            found.append(path)
+    return found
+
+
 class Worker:
     """Runs the tier chain for exactly one URL."""
 
@@ -598,11 +672,13 @@ class Worker:
         strict_generic: bool | None = None,
         seen: set[str] | None = None,
         skip_always: set[str] | None = None,
+        cancel: threading.Event | None = None,
     ) -> None:
         self.paths = paths
         self.settings = settings
         self.engines = engines
         self.knowledge = knowledge
+        self._cancel = cancel
         self.filehosts = filehosts
         self.shorteners = shorteners
         # The pass's record sets, so a creator-page listing can skip posts that
@@ -643,6 +719,11 @@ class Worker:
         # folders are relative to this, not to the override itself.
         self._scan_root: Path | None = None
         self._sidecars_collected = False
+        self._sidecar_scan_at = 0.0
+        # True once this URL's sidecars or post text have been read for links.
+        # _finish() scans every queued URL that reaches the worker when this is
+        # still false, including failed/offline/locked links.
+        self._scan_checked = False
         # Sidecars older than this predate the download and are left alone by
         # the folder sweep; exact pairs next to a written file are still read.
         self._started = 0.0
@@ -656,11 +737,15 @@ class Worker:
         blocked IP, a dead socket) cannot hold a lane forever. A host with
         ``stall=`` in sites.txt gets its own, longer limit.
         """
+        if self._cancel is not None and self._cancel.is_set():
+            return 130, "[dredge] lane cancelled"
         kwargs.setdefault("cwd", self.paths.root)
         kwargs.setdefault(
             "stall", _stall_seconds(self._site_rule, self.settings.stall_seconds)
         )
         rc, out = run(args, **kwargs)
+        if self._cancel is not None and self._cancel.is_set():
+            return 130, out or "[dredge] lane cancelled"
         if _STALL_LINE.search(out):
             # Remember it for the verdict: whichever tier ends the link, a host
             # that stopped answering must not be retried at once.
@@ -731,8 +816,11 @@ class Worker:
         self._dest_root = Path()
         self._scan_root = None
         self._sidecars_collected = False
+        self._scan_checked = False
+        self._sidecar_scan_at = 0.0
         # A couple of seconds of slack for filesystem timestamp granularity.
         self._started = time.time() - 2.0
+        self._sidecar_scan_at = time.monotonic()
         self.paths.ensure()
         self._log_path = Path(lane_log) if lane_log else self.paths.lane_log(slot)
         try:
@@ -754,7 +842,6 @@ class Worker:
             dest_tpl = target.tpl
         else:
             dest_root = Path(dest)
-        self._dest_root = dest_root
         # A queue-line folder is an override the worker writes into directly;
         # the staged links stay relative to the destination it overrides, so a
         # video under <dest>\madrush stages its description links as "madrush".
@@ -768,12 +855,6 @@ class Worker:
             else:
                 scan_root = base
         self._scan_root = scan_root
-        folder = filehost_folder(
-            resolved, self.knowledge, self.filehosts,
-        )
-        final_dest = dest_root / folder if folder else dest_root
-        if folder:
-            self._lane(f"[filehost] writing into {folder}\\")
 
         dl = self.knowledge.dl_url(resolved)
         self._dl_url = dl
@@ -784,6 +865,30 @@ class Worker:
                 self._lane(f"[mirror] {url_host(resolved)} -> {url_host(dl)}")
             else:
                 self._lane(f"[url] tracking stripped: {dl}")
+
+        dry = self.settings.dry_run
+        rule = self.knowledge.rule(resolved)
+        dl_rule = self.knowledge.rule(dl) or rule
+        self._site_rule = dl_rule
+
+        folder = filehost_folder(
+            resolved, self.knowledge, self.filehosts,
+        )
+        final_dest = dest_root / folder if folder else dest_root
+        if folder:
+            self._lane(f"[filehost] writing into {folder}\\")
+        mega_dest = None
+        if (
+            not dry
+            and self.engines.megadl
+            and dl_rule
+            and dl_rule.engine == "megadl"
+            and is_mega_folder_link(dl)
+        ):
+            mega_dest = self._mega_folder_destination(dl, dest_root, base_dest)
+        if mega_dest is not None:
+            final_dest = mega_dest
+        self._dest_root = final_dest if mega_dest is not None else dest_root
 
         wait = self._gp_peak_wait(dl)
         if wait:
@@ -805,15 +910,11 @@ class Worker:
         except OSError:
             pass
 
-        dry = self.settings.dry_run
         sim = ["--simulate"] if dry else []
         ignore = bool(ignore_records) or self.settings.ignore_records
         ignore_args = ["--no-download-archive"] if ignore else []
         refresh_args = ["--force-overwrites"] if refresh else []
 
-        rule = self.knowledge.rule(resolved)
-        dl_rule = self.knowledge.rule(dl) or rule
-        self._site_rule = dl_rule
         offline_re = _offline_pattern(dl_rule)
         site_yt = list((dl_rule or rule).yt) if (dl_rule or rule) else []
         if dl_rule or rule:
@@ -855,16 +956,20 @@ class Worker:
                 return self._finish(verdict, result)
 
         if dl_rule and dl_rule.expand and not dry:
-            # A creator page whose items live on paginated HTML pages (Fantia
-            # fanclubs): expand to per-item URLs so every post gets its own row
-            # and a later update only revisits new or parked posts.
+            # A creator page whose items live on paginated pages (Fantia
+            # fanclubs) or behind a JSON API (iwara.ai profiles): expand to
+            # per-item URLs so every post gets its own row and a later update
+            # only revisits new or parked posts.
             path = _url_path(dl)
             try:
                 match = re.search(dl_rule.expand, path) if path else None
             except re.error:
                 match = None
             if match:
-                verdict = self._expand_listing(dl, dl_rule, queue_spec, match)
+                if dl_rule.profileurl or dl_rule.listurl:
+                    verdict = self._expand_api(dl, dl_rule, queue_spec, match)
+                else:
+                    verdict = self._expand_listing(dl, dl_rule, queue_spec, match)
                 if verdict:
                     return self._finish(verdict, result)
 
@@ -907,6 +1012,7 @@ class Worker:
         pin_yt = pinned in ("yt-dlp", "ytdlp")
         pin_gdl = pinned in ("gdl", "gallery-dl")
         pin_filehost = bool(pinned) and not pin_yt and not pin_gdl
+        gdown_only = pinned.lower() == "gdown"
 
         # --- tier 1: gallery-dl -----------------------------------------
         gallery_locked = False
@@ -1153,7 +1259,10 @@ class Worker:
             # The link itself is unusable (a MEGA folder without its #key), so
             # there is nothing to retry; the pass parks it in later.txt.
             verdict = "INVALID|megadl"
-        elif self._gone or OFFLINE_RE.search(self.text):
+        elif self._gone or (not gdown_only and OFFLINE_RE.search(self.text)):
+            # gdown's transient folder-listing errors say "status code 404" /
+            # "not found" too; only a probe-confirmed deletion (self._gone) may
+            # park a Drive link as offline. Everything else stays FAILED.
             verdict = "OFFLINE"
         elif (
             not dry and not self._redirected
@@ -1204,10 +1313,24 @@ class Worker:
 
     # -- helpers ---------------------------------------------------------
     def _finish(self, verdict: str, result: str | Path | None) -> str:
+        if self._cancel is not None and self._cancel.is_set():
+            verdict = "CANCELLED"
         # Before the verdict line: the lane model treats "verdict:" in the last
         # line as "finished", so a [scan] line after it would make a finished
         # lane look active.
         self._collect_sidecars()
+        if (
+            scan.enabled(self.settings)
+            and not self.settings.dry_run
+            and not self._scan_checked
+            and verdict != "CANCELLED"
+            and not verdict.endswith("|expanded")
+        ):
+            url = self._dl_url or self._url
+            rule = self.knowledge.rule(url) or self._site_rule
+            self._scan_post_content(
+                url, rule, self._scan_folder(self._dest_root)
+            )
         self._lane(f"verdict: {verdict}")
         for temp in self._temps:
             try:
@@ -1275,7 +1398,8 @@ class Worker:
                 folder = parent
         return list(folders)
 
-    def _collect_sidecars(self) -> None:
+    def _collect_sidecars(self, *, final: bool = True,
+                          min_age: float = 0.0) -> None:
         """Scan the sidecars this download wrote; recycle all but the kept ones.
 
         The manifest names the media the engine wrote; the sidecars sit next to
@@ -1283,10 +1407,15 @@ class Worker:
         folders it touched, which catches a playlist-level ``.description``
         that has no media of its own. A sidecar fault is reported in the lane
         but never changes the verdict: the files are still downloaded.
+
+        ``final=False`` is the periodic sweep during a long gallery-dl run:
+        every call rescans folders from the current manifest, and ``min_age``
+        skips sidecars young enough that the engine may still be writing them.
         """
-        if self._sidecars_collected:
-            return
-        self._sidecars_collected = True
+        if final:
+            if self._sidecars_collected:
+                return
+            self._sidecars_collected = True
         if self.settings.dry_run or not scan.enabled(self.settings):
             return
 
@@ -1304,6 +1433,22 @@ class Worker:
             exact.setdefault(path.parent, set()).update(
                 sidecar.name for sidecar in scan.sidecar_candidates([path])
             )
+        now = time.time()
+
+        def usable(entry: Path, *, exact_match: bool = False) -> bool:
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                return False
+            if min_age > 0:
+                # Periodic sweep: only sidecars this download wrote and old
+                # enough that the engine is not still writing the JSON.
+                if mtime < self._started or (now - mtime) < min_age:
+                    return False
+            elif not exact_match and mtime < self._started:
+                return False
+            return entry.is_file()
+
         candidates: dict[Path, bool] = {}
         for folder in self._scan_folders(files):
             try:
@@ -1315,19 +1460,15 @@ class Worker:
             present = set(entries)
             for name in exact.get(folder, ()):
                 entry = entries.get(name.lower())
-                if entry is not None and entry.is_file() and entry not in downloaded:
+                if (entry is not None and entry not in downloaded
+                        and usable(entry, exact_match=True)):
                     candidates.setdefault(entry, False)
             for entry in entries.values():
                 # A file the engine downloaded is the download, even when its
                 # name looks like a sidecar (.description, data.json).
                 if entry in downloaded or not scan.is_sidecar(entry, present):
                     continue
-                try:
-                    if entry.stat().st_mtime < self._started:
-                        continue
-                except OSError:
-                    continue
-                if entry.is_file():
+                if usable(entry):
                     candidates.setdefault(entry, False)
         sidecars = [
             (path, keep) for path, keep in candidates.items() if path.is_file()
@@ -1344,6 +1485,8 @@ class Worker:
         except Exception as exc:  # noqa: BLE001 - a scan fault must not fail the download
             self._lane(f"[scan] could not scan the sidecars: {exc}")
             return
+        if result.scanned:
+            self._scan_checked = True
         message = (
             f"[scan] {result.links} link(s) from {result.scanned} sidecar(s) "
             "-> clipboard.txt"
@@ -1362,13 +1505,15 @@ class Worker:
         A post with no downloaded files leaves no sidecar beside a file, so
         ``--write-metadata`` has nothing to attach to. gallery-dl can print the
         post metadata as JSON without saving a .description or info.json; the
-        content in that dump goes to clipboard.txt exactly like a sidecar.
+        content in that dump goes to clipboard.txt exactly like a sidecar. A
+        parked post retried after an older run left an ``info.json``/``post.json``
+        beside it still scans and recycles that file.
         ``folder`` is the post's folder relative to the scan root.
         """
-        if (
-            self.settings.dry_run or not scan.enabled(self.settings)
-            or not self.engines.gdl
-        ):
+        if self.settings.dry_run or not scan.enabled(self.settings):
+            return
+        self._scan_checked = True
+        if not self.engines.gdl:
             return
         args = self._gdl_base_args(rule)
         if rule and rule.gdl:
@@ -1381,7 +1526,14 @@ class Worker:
             self._lane(f"[scan] could not read the post text: {exc}")
             return
         bodies = scan.json_dump_bodies(out)
-        if rc != 0 or not bodies:
+        if rc != 0:
+            bodies = []
+        if not folder:
+            # Nothing was downloaded, so no sidecar carried a folder; the
+            # dump's creator/post metadata names the one the post belongs in.
+            folder = scan.json_dump_folder(out)
+        self._scan_post_sidecars(folder)
+        if not bodies:
             self._lane("[scan] the engine gave no post text to scan")
             return
         try:
@@ -1396,6 +1548,39 @@ class Worker:
             f"[scan] {result.links} link(s) from the post text "
             "-> clipboard.txt"
         )
+
+    def _scan_post_sidecars(self, folder: str) -> None:
+        """Scan and recycle ``info.json``/``post.json`` in a post folder.
+
+        A no-file retry writes nothing, so the manifest sweep has no folder;
+        metadata an older run left beside the parked post is read here and
+        removed instead of staying on disk forever.
+        """
+        if not folder:
+            return
+        root = self._scan_root or self._dest_root
+        post_dir = root / folder
+        sidecars = [
+            path for path in (post_dir / "info.json", post_dir / "post.json")
+            if path.is_file()
+        ]
+        if not sidecars:
+            return
+        try:
+            result = scan.consume(
+                self.paths, [(path, False) for path in sidecars],
+                dest_root=root, referrer=self._url, exclude=(self._dl_url,),
+            )
+        except Exception as exc:  # noqa: BLE001 - a scan fault must not change the verdict
+            self._lane(f"[scan] could not scan the sidecars: {exc}")
+            return
+        message = (
+            f"[scan] {result.links} link(s) from {result.scanned} sidecar(s) "
+            "-> clipboard.txt"
+        )
+        if result.failed:
+            message += f"; {result.failed} could not be read or removed"
+        self._lane(message)
 
     def _gp_peak_wait(self, url: str) -> float:
         """Epoch a gallery's original stops costing GP, or ``0`` to run now."""
@@ -1505,9 +1690,13 @@ class Worker:
         """One gallery-dl attempt; used first or as the yt-dlp fallback."""
         result = GalleryResult()
         self._lane(f"[gallery-dl] {url}")
+        retry_filter = (
+            self._retry_filter(url, dl_rule) if retry_partial else None
+        )
         args = self._gdl_args(
             dl, final_dest, flat or bool(folder), dl_rule, playlist,
             files_manifest, sim, ignore, target_file,
+            retry_filter=retry_filter,
         )
         if retry_partial:
             # The attachments saved last time are on disk under their names:
@@ -1557,7 +1746,16 @@ class Worker:
                 pass
             args = ["--Print-to-file", "after:{id}", str(result.pages_manifest)] + args
 
-        rc, _ = self._engine_run([self.engines.gdl, *args], cwd=self.paths.root, sink=self._sink)
+        def gdl_sink(line: str) -> None:
+            self._sink(line)
+            now = time.monotonic()
+            if now - self._sidecar_scan_at >= 30.0:
+                self._sidecar_scan_at = now
+                self._collect_sidecars(final=False, min_age=3.0)
+
+        rc, _ = self._engine_run(
+            [self.engines.gdl, *args], cwd=self.paths.root, sink=gdl_sink
+        )
         if ignore:
             self._auto_rename(args, files_manifest)
         out = self.text
@@ -1686,6 +1884,15 @@ class Worker:
             result.preview = True
             result.handled = True
         elif (
+            retry_filter and exit_ok and not gdl_err and not playlist
+            and not media and not result.engine
+        ):
+            # Every file on the post is already in its archive row and was
+            # excluded by the retry filter: nothing new to fetch.
+            self._lane("[gallery-dl] all files already recorded - nothing new to fetch")
+            result.noop = True
+            result.handled = True
+        elif (
             exit_ok and not gdl_err and not playlist and not media and not skipped
             and not result.engine
             and not _PENDING_LINE.search(out)
@@ -1741,6 +1948,41 @@ class Worker:
         args += ["-o", "archive=null"]
         return args
 
+    def _retry_filter(self, url: str, rule: SiteRule | None) -> str | None:
+        """gallery-dl --filter expression excluding the files in the URL's row.
+
+        A partial retry uses ``skip=true``, which only skips files still on
+        disk. For ``retryfilter=post_file`` (Fantia: the filename is
+        ``{post_id}_{file_id}.{ext}``), recorded stems are excluded by the
+        extractor filter, so deleted files stay skipped too; only files the
+        record does not know are fetched.
+        """
+        if not rule or rule.retryfilter != "post_file":
+            return None
+        stored = self.knowledge.archive_url(url)
+        names: list[str] = []
+        try:
+            with self.paths.archive.open(encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    fields = line.split("\t", 3)
+                    if len(fields) >= 3 and fields[1] == stored:
+                        names = [n for n in fields[2].split(";") if n]
+                        break
+        except OSError:
+            return None
+        stems: list[str] = []
+        for name in names:
+            suffix = Path(name).suffix.lower()
+            if suffix in (".json", ".description"):
+                continue
+            stem = name.rsplit(".", 1)[0] if "." in name else name
+            if stem not in stems:
+                stems.append(stem)
+        if not stems:
+            return None
+        keys = ", ".join(json.dumps(stem) for stem in sorted(stems))
+        return f"str(post_id) + '_' + str(file_id) not in {{{keys}}}"
+
     def _gdl_args(
         self,
         dl: str,
@@ -1752,6 +1994,7 @@ class Worker:
         sim: list[str],
         ignore: bool,
         target_file: Path | None = None,
+        retry_filter: str | None = None,
     ) -> list[str]:
         args = self._gdl_base_args(rule)
         if rule and rule.min_size > 0:
@@ -1786,6 +2029,8 @@ class Worker:
             temp = Path(_temp_archive())
             self._temps.append(temp)
             args = ["--download-archive", str(temp)] + args
+        if retry_filter:
+            args += ["--filter", retry_filter]
         args += sim
         args.append(dl)
         return args
@@ -2018,6 +2263,147 @@ class Worker:
         )
         return "OK|expanded"
 
+    def _expand_api(
+        self, dl: str, rule: SiteRule, spec: str, match: re.Match,
+    ) -> str | None:
+        """List a creator page through a JSON API (profile lookup + paged items).
+
+        Config keys on the site rule:
+          expand=REGEX      path regex; group 1 is the creator/user name
+          profileurl=URL    profile lookup template: {host} {user}
+          profilekey=KEY    dotted JSON path in the profile to the user id
+          listurl=URL       items template: {host} {user} {id} {page} (page starts at 0)
+          listkey=KEY       dotted JSON path to the items list (empty = top-level list)
+          idkey=KEY         key on each item holding its id (default "id")
+          itemurl=URL       item URL template: {host} {service} {user} {id} {slug}
+          apiheaders=HDRS   extra request headers, Name:Value comma separated
+        """
+        if not (rule.profileurl and rule.profilekey and rule.listurl and rule.itemurl):
+            self._lane(
+                "[expand] API rule lacks profileurl=/profilekey=/listurl=/itemurl= - "
+                "crawling the page instead"
+            )
+            return None
+        host = urllib.parse.urlsplit(dl).netloc.lower()
+        user = urllib.parse.unquote(match.group(1)) if match.groups() else ""
+        if not user:
+            return None
+        quoted_user = urllib.parse.quote(user, safe="")
+        headers = _api_extra_headers(rule.apiheaders)
+        profile_url = _fill_template(
+            rule.profileurl, {"host": host, "user": quoted_user}
+        )
+        profile = self._get_json(profile_url, ipv4=rule.ipv4, headers=headers)
+        if profile is None:
+            self._lane("[expand] profile lookup failed - crawling the page instead")
+            return None
+        profile_id = _json_path_value(profile, rule.profilekey)
+        if profile_id is None or str(profile_id) == "":
+            self._lane("[expand] profile lookup gave no user id - crawling the page instead")
+            return None
+        self._lane(f"[expand] listing {host}/profile/{user} through the API")
+        limit_match = re.search(r"[?&]limit=(\d+)", rule.listurl)
+        limit = int(limit_match.group(1)) if limit_match else 50
+        id_key = rule.idkey or "id"
+        rows: list[tuple[str, dict]] = []
+        seen_ids: set[str] = set()
+        page_no = 0
+        while page_no < 10000:
+            if page_no > 0:
+                time.sleep(_LISTING_DELAY)
+            url = _fill_template(rule.listurl, {
+                "host": host,
+                "user": quoted_user,
+                "id": urllib.parse.quote(str(profile_id), safe=""),
+                "page": str(page_no),
+            })
+            page = self._get_json(url, ipv4=rule.ipv4, headers=headers)
+            if page is None:
+                self._lane(
+                    f"[expand] API list page {page_no} failed - "
+                    "crawling the page instead"
+                )
+                return None
+            page_items = (
+                _json_path_value(page, rule.listkey) if rule.listkey else page
+            )
+            if not isinstance(page_items, list):
+                self._lane("[expand] API list had no item array - crawling the page instead")
+                return None
+            if not page_items:
+                break
+            fresh = 0
+            for row in page_items:
+                if not isinstance(row, dict):
+                    continue
+                item_id = _json_path_value(row, id_key)
+                if item_id is None:
+                    continue
+                text = str(item_id)
+                if not text or text in seen_ids:
+                    continue
+                seen_ids.add(text)
+                rows.append((text, row))
+                fresh += 1
+            if not fresh or len(page_items) < limit or "{page}" not in rule.listurl:
+                break
+            page_no += 1
+        self._lane(f"[expand] {len(rows)} item(s) listed from {host}/profile/{user}")
+        item_urls: list[str] = []
+        for item_id, row in rows:
+            item_urls.append(_fill_template(rule.itemurl, {
+                "host": host,
+                "service": "",
+                "user": quoted_user,
+                "id": urllib.parse.quote(item_id, safe=""),
+                "slug": str(row.get("slug") or ""),
+            }))
+        items: list[str] = []
+        unmark: set[str] = set()
+        for item in item_urls:
+            keys = records.line_keys(item, self.knowledge)
+            recorded = any(key in self.seen for key in keys)
+            parked = any(key in self.skip_always for key in keys)
+            if recorded and not parked:
+                continue        # complete post already recorded
+            if parked and not recorded:
+                # parked and unrecorded: release its skip line before queueing,
+                # like the HTML listing expansion
+                unmark.update(keys)
+            items.append(item)
+        if not items:
+            self._lane(f"[expand] {len(rows)} item(s) listed - nothing new")
+            return "OK|expanded"
+        staged = self.paths.staged_queue
+        payload = "".join(
+            (f"{item}\t{spec}" if spec else item) + "\r\n" for item in items
+        )
+        for _ in range(5):
+            try:
+                with staged.open("a", encoding="utf-8", newline="") as fh:
+                    fh.write(payload)
+                break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            self._lane("[expand] could not write queue-requeue.txt - crawling the page instead")
+            return None
+        if unmark:
+            skip_lines = records.read_lines(self.paths.skip)
+            doomed = [
+                line for line in skip_lines
+                if records.line_keys(line.partition("\t")[0].strip(), self.knowledge)
+                & unmark
+            ]
+            if doomed:
+                records.remove_lines(self.paths.skip, doomed)
+            self.skip_always.difference_update(unmark)
+        self._lane(
+            f"[expand] {len(items)} item URL(s) of {len(rows)} staged "
+            "for the next pass"
+        )
+        return "OK|expanded"
+
     def _expand_kemono(self, dl: str, spec: str = "") -> str | None:
         """List a creator page through its rule's ``api=`` instead of crawling it.
 
@@ -2092,7 +2478,7 @@ class Worker:
                 .replace("{offset}", str(offset))
             )
             page = self._get_json(f"{base}{path}", ipv4=ipv4)
-            if page is None:
+            if not isinstance(page, list):
                 return None
             if not page:
                 break
@@ -2120,20 +2506,105 @@ class Worker:
                 return None
         return final if final and final != url else None
 
-    def _get_json(self, url: str, *, ipv4: bool = False) -> list | None:
-        """GET a JSON list; ``ipv4`` skips AAAA answers that black-hole."""
+    def _get_json(
+        self, url: str, *, ipv4: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> list | dict | None:
+        """GET a JSON list or object; ``ipv4`` skips AAAA answers that black-hole."""
         import json
 
+        request_headers = {"User-Agent": "dredge", "Accept": "application/json"}
+        if headers:
+            request_headers.update(headers)
         with _force_ipv4(ipv4):
             try:
-                request = urllib.request.Request(
-                    url, headers={"User-Agent": "dredge", "Accept": "application/json"}
-                )
+                request = urllib.request.Request(url, headers=request_headers)
                 with urllib.request.urlopen(request, timeout=30) as response:
                     data = json.loads(response.read().decode("utf-8", "replace"))
-                return data if isinstance(data, list) else None
+                return data if isinstance(data, (list, dict)) else None
             except (OSError, ValueError):
                 return None
+
+    def _mega_folder_destination(
+        self, dl: str, dest_root: Path, base_dest: str | Path | None,
+    ) -> Path | None:
+        """Ask megatools for the folder's server name before downloading.
+
+        ``dl --list`` is metadata-only and reads mega.ini from the same working
+        directory as the download. It names the opened folder and its handle;
+        the folder becomes ``<queue destination>\\<root name> [<handle>]`` so
+        two MEGA folders with the same name cannot collide, while a sidecar's
+        post folder stays the parent. A subfolder link keeps that full root
+        directory and appends its path below the root (``MMD_upload [handle]\\
+        2022_04``), using the root listing for the root name and path. Any
+        failure falls back to the queue line's current destination and leaves
+        classification to the real download.
+        """
+        exe = self.engines.megadl
+        if not exe:
+            return None
+        rc, out = self._engine_run([exe, "dl", "--list", "--no-ask-password", dl])
+        if rc != 0:
+            self._lane(
+                f"[mega-name] dl --list failed (exit {rc}) - keeping current destination"
+            )
+            return None
+        named = mega_folder_name(out)
+        if not named:
+            self._lane("[mega-name] no root folder name in listing - keeping current destination")
+            return None
+        parts = mega_link_parts(dl)
+        subpath = ""
+        if parts and parts[2] == "folder" and parts[3] and parts[0] and parts[1]:
+            root_url = f"https://mega.nz/folder/{parts[0]}#{parts[1]}"
+            rc2, out2 = self._engine_run(
+                [exe, "dl", "--list", "--no-ask-password", root_url]
+            )
+            if rc2 == 0:
+                rows = mega_listing_entries(out2)
+                root_name = ""
+                sub_path = ""
+                child = parts[3].casefold()
+                for link, path in rows:
+                    row_parts = mega_link_parts(link)
+                    if not row_parts:
+                        continue
+                    if (
+                        row_parts[2] == ""
+                        and path.endswith("/")
+                        and "/" not in path.strip("/")
+                        and not root_name
+                    ):
+                        root_name = path.strip("/")
+                    elif (
+                        row_parts[2] == "folder"
+                        and row_parts[3].casefold() == child
+                        and path.endswith("/")
+                    ):
+                        sub_path = path
+                    if root_name and sub_path:
+                        break
+                if root_name and sub_path:
+                    prefix = root_name + "/"
+                    relative = sub_path.removeprefix(prefix)
+                    named = (root_name, parts[0])
+                    subpath = relative
+                else:
+                    self._lane(
+                        "[mega-name] subfolder path not found in root listing - "
+                        "using the selected folder name"
+                    )
+            else:
+                self._lane(
+                    f"[mega-name] root listing failed (exit {rc2}) - "
+                    "using the selected folder name"
+                )
+        path = mega_folder_path(dest_root, base_dest, *named, subpath)
+        if path is None:
+            self._lane("[mega-name] root folder name is unusable - keeping current destination")
+            return None
+        self._lane(f"[mega-name] {path.name}")
+        return path
 
     def _filehost_engine(
         self,
@@ -2163,10 +2634,10 @@ class Worker:
         # lives inside Drive, not in the link): the first "To:" line names the
         # folder before the first byte is written, so the snapshot taken there
         # still only holds what an earlier run left for resume.
-        folder_link = "/folders/" in dl or "folderview" in dl
+        folder_link = "/folders/" in dl or "folderview" in dl or is_mega_folder_link(dl)
         watch = dest
         before: set[str] | None = None
-        if not (name == "gdown" and folder_link):
+        if not ((name == "gdown" and folder_link) or name == "onedrive"):
             before = _file_snapshot(watch)
 
         def sink(line: str) -> None:
@@ -2179,13 +2650,21 @@ class Worker:
             self._sink(line)
 
         if name == "megadl":
-            args = [exe, "dl", "--path", str(dest), "--no-ask-password",
-                    "--ignore-config-file", dl]
+            # No --ignore-config-file: megatools reads mega.ini from its
+            # working directory (paths.root) when the Options tab saved a MEGA
+            # login; without that file public links stay anonymous.
+            # --no-ask-password keeps a missing login from prompting in a lane.
+            args = [exe, "dl", "--path", str(dest), "--no-ask-password", dl]
         elif name == "gdown":
             # Drive is used for public folders. Asking as the logged-in account
             # turns "public but not shared with me" into an empty listing, so
             # anonymous is the default and the jar is only a fallback.
             args = self._gdown_args(exe, dl, dest, cookies=False)
+        elif name == "onedrive":
+            args = [
+                exe, str(Path(__file__).with_name("onedrive.py")),
+                "--url", dl, "--dest", str(dest),
+            ]
         else:
             args = [exe, "-o", str(dest), "-m", "4", "-t", "2", dl]
 
@@ -2221,8 +2700,59 @@ class Worker:
         if access_watch is not None:
             engine_kwargs["watch"] = access_watch
         rc, out = self._engine_run(args, **engine_kwargs)
+        parts = mega_link_parts(dl)
+        nested_file = bool(parts and parts[2] == "file")
+        mega_folder = ("/folder/" in dl or "#F!" in dl) and not nested_file
+        folder_conflicts: list[Path] = []
+        if name == "megadl" and rc != 0 and mega_folder:
+            # megatools 1.12 continues after an existing file: it skips that
+            # file and downloads the rest, then exits 1 because of the
+            # conflict. That IS the engine's skip-existing behaviour; moving
+            # files aside and retrying here made the previous retry's fresh
+            # files the next conflicts, filling the folder with "(n)" copies.
+            conflicts = _existing_file_conflicts(out, watch)
+            other_errors = [
+                line for line in out.splitlines()
+                if re.match(r"(?i)^\s*ERROR:", line)
+                and not _EXISTING_FILE_CONFLICT.search(line)
+            ]
+            if conflicts and not other_errors:
+                folder_conflicts = conflicts
+                rc = 0
+                self._lane(
+                    f"[megadl] {len(conflicts)} existing file(s) skipped by "
+                    "megatools - keeping them (no rename/retry)"
+                )
+        elif name == "megadl" and rc != 0:
+            # A single-file megatools link refuses an existing target; direct
+            # the retry at the first free name, with a watchdog so a
+            # misbehaving engine cannot fill the folder with copies.
+            attempts = 0
+            while attempts < _AUTO_RENAME_WATCHDOG:
+                conflicts = _existing_file_conflicts(out, watch)
+                if not conflicts:
+                    break
+                new_path = unique_path(conflicts[0])
+                if new_path == conflicts[0]:
+                    break
+                attempts += 1
+                retry_args = list(args)
+                retry_args[retry_args.index("--path") + 1] = str(new_path)
+                self._lane(
+                    f"[auto-rename] new copy will be saved as {new_path.name}"
+                )
+                rc, out = self._engine_run(retry_args, **engine_kwargs)
+                if rc == 0:
+                    break
+            if rc != 0 and attempts >= _AUTO_RENAME_WATCHDOG:
+                self._lane(
+                    f"[auto-rename watchdog] stopped after {attempts} retries "
+                    "- existing files were left untouched"
+                )
         moved = sorted(_file_snapshot(watch) - before) if before is not None else []
-        if not collection and not folder_link:
+        if folder_conflicts:
+            moved = sorted(set(moved) | {str(path) for path in folder_conflicts})
+        if not collection and not folder_link and watch == dest:
             # A single-file link lands straight in the destination root, next to
             # the creator folders: only a file written there itself is this
             # link's. The other lanes are writing the same root at the same
@@ -2243,7 +2773,7 @@ class Worker:
                 **engine_kwargs,
             )
             moved = sorted(_file_snapshot(watch) - before) if before is not None else []
-            if not collection and not folder_link:
+            if not collection and not folder_link and watch == dest:
                 moved = [p for p in moved if Path(p).parent == watch]
         if moved:
             try:
@@ -2253,23 +2783,43 @@ class Worker:
             except OSError:
                 pass
         if name == "megadl":
-            if re.search(r"(?i)invalid mega download link", out):
+            multiple_toplevel = bool(re.search(
+                r"(?i)multiple toplevel nodes", out
+            ))
+            wrong_key = bool(re.search(
+                r"(?i)malformed attributes"
+                r"|wrong key in the link|nothing in the folder"
+                r"|invalid key\b|can't retrieve remote file name",
+                out,
+            ))
+            if multiple_toplevel:
+                # megatools 1.12.3 also warns "malformed attributes" for the
+                # skipped nodes, but the trailing "multiple toplevel nodes"
+                # error means the folder cannot be read: it is offline.
+                self._gone = True
+                self._lane(
+                    "[megadl] EXP folder fs has multiple toplevel nodes - "
+                    "the folder is offline; recorded in offline.txt"
+                )
+            elif wrong_key:
+                # The folder/file answered but the #key in the link does not
+                # decrypt it. megatools 1.12.3 says "multiple toplevel nodes"
+                # when the folder's key is wrong, and for files "Invalid key".
+                # This is never offline: fix the link's key and retry failed.
+                self._invalid = True
+                self._lane(
+                    "[megadl] wrong key or unreadable folder key - not offline; "
+                    "fix the link's #key and retry failed"
+                )
+            elif re.search(r"(?i)invalid mega download link", out):
                 # megatools refuses the URL before it ever talks to MEGA: a
                 # folder link needs its "#<key>", so nothing can be known about
                 # the folder - not even whether it still exists. Park it.
                 self._invalid = True
                 self._lane(
                     "[megadl] the link is incomplete (a MEGA folder link needs "
-                    "its #key) - parked; paste the full link and retry skipped"
-                )
-            elif re.search(r"(?i)malformed attributes", out):
-                # The folder answered, but its attributes do not decrypt: the
-                # key is wrong (a 22-character key from another link does this).
-                # Retrying with the same link cannot help either.
-                self._invalid = True
-                self._lane(
-                    "[megadl] the #key does not decrypt this folder - wrong key, "
-                    "not a dead link; parked, retry skipped with the right link"
+                    "its #key) - recorded in fail.txt; paste the full link and "
+                    "retry failed"
                 )
         if rc == 0 and moved:
             return name
@@ -2284,19 +2834,59 @@ class Worker:
                 self._lane(f"[{name}] partial data kept - the next run resumes it")
             if re.search(r"(?i)over ?quota|transfer quota|quota exceeded", out):
                 self._lane(f"[{name}] MEGA transfer quota for this IP is spent - retry on a later run")
-            if re.search(r"(?i)EBLOCKED|IP (?:is )?blocked", out):
-                # EBLOCKED names the link, not the IP: on 2026-12-08 two links
-                # of three answered it while the third downloaded from the same
-                # IP over IPv4 and IPv6. The link fails; the host keeps going.
-                self._lane(
-                    f"[{name}] MEGA blocked this link (the file or its uploader) - "
-                    "it goes to fail.txt; other MEGA links are unaffected"
-                )
             if re.search(_QUOTA_STOP, out):
                 # The quota is per IP, so this answer applies to every link on
                 # the host, not just this one: the pass parks the rest.
                 self._quota_host = self.knowledge.quota_host(dl)
-            if name == "megadl" and re.search(r"(?i)server returned error ENOENT", out):
+            mega_login_failed = bool(re.search(
+                r"(?i)can't login to mega\.nz|must specify your mega\.nz username",
+                out,
+            ))
+            if name == "megadl" and mega_login_failed:
+                # A wrong mega.ini login fails before the link is even looked
+                # at; that is retryable, never a dead file (the ENOENT branch
+                # below used to park a whole queue as OFFLINE on a typo).
+                self._lane(
+                    "[megadl] MEGA rejected the login from mega.ini - fix it in "
+                    "Options -> Site-specific -> MEGA; the link stays retryable"
+                )
+            elif name == "megadl" and re.search(r"(?i)EBLOCKED|IP (?:is )?blocked", out):
+                # EBLOCKED on the public 'g' call is the resource being blocked,
+                # not the whole IP: the link is dead, other MEGA links keep
+                # going. (Login EBLOCKED is caught above and stays retryable.)
+                self._gone = True
+                self._lane(
+                    "[megadl] MEGA blocked this link (EBLOCKED) - the file is "
+                    "unavailable; other MEGA links are unaffected, recorded in "
+                    "offline.txt"
+                )
+            elif name == "megadl" and re.search(
+                r"(?i)can't determine file size", out
+            ):
+                # megatools 1.12.3 turns MEGA's object-form ETOOMANY (-6) on a
+                # public 'g' call into a missing-size error. With the extra
+                # info MEGA sends, download-context ETOOMANY is the permanent
+                # blocked/removed answer (the SDK words it "Terms of Service
+                # breached"), so it belongs in offline.txt.
+                self._gone = True
+                self._lane(
+                    "[megadl] MEGA rejected this link (ETOOMANY / ToS block, "
+                    "shown as missing size) - recorded in offline.txt"
+                )
+            elif name == "megadl" and re.search(
+                r"(?i)api call 'f' failed: unexpected response", out
+            ):
+                # MEGA's public folder fetch ('f') returned no usable object:
+                # megatools reports "Unexpected response" for a deleted or
+                # blocked folder, so no retry can open it.
+                self._gone = True
+                self._lane(
+                    "[megadl] MEGA folder lookup failed with Unexpected response - "
+                    "the folder is offline; recorded in offline.txt"
+                )
+            elif name == "megadl" and re.search(
+                r"(?i)server returned error ENOENT", out
+            ):
                 # ENOENT from MEGA's 'g' call means the node is not there at
                 # all: deleted, or the link is wrong. No retry can fix it.
                 self._gone = True
@@ -2335,7 +2925,7 @@ class Worker:
         """
         args = [exe, "-c", "--retries", "3", "-O", str(dest) + os.sep]
         args += self._gdown_cookies() if cookies else ["--no-cookies"]
-        args.append(url)
+        args += ["--user-agent", _GDOWN_USER_AGENT, url]
         return args
 
     def _gdown_cookies(self) -> list[str]:
@@ -2377,6 +2967,9 @@ class Worker:
         )
         if rule and records:
             records = self._apply_site_rules(rule, records)
+        # The folder is the first folder below the base destination, not below
+        # a queue-line override (e.g. Hurry-Workshop\135891758\Nico robin).
+        author_root = self._scan_root or self._dest_root or dest
         lines: list[str] = []
         if playlist:
             by_post: dict[str, list[FileRecord]] = {}
@@ -2390,11 +2983,15 @@ class Worker:
                 page = playlist.rule.posturl
                 page = page.replace("{host}", playlist.host).replace("{service}", playlist.service)
                 page = page.replace("{user}", playlist.user).replace("{id}", post_id)
-                lines.append(format_row(_row(self.knowledge.archive_url(page), hit, dest)))
+                lines.append(format_row(
+                    _row(self.knowledge.archive_url(page), hit, author_root)
+                ))
         elif records and self._page_urls and engine == "gallery-dl":
-            lines.extend(self._page_rows(records, url, dest))
+            lines.extend(self._page_rows(records, url, author_root))
         elif records:
-            lines.append(format_row(_row(self.knowledge.archive_url(url), records, dest)))
+            lines.append(format_row(
+                _row(self.knowledge.archive_url(url), records, author_root)
+            ))
         if lines:
             try:
                 Path(archive).write_text(
@@ -2451,30 +3048,31 @@ class Worker:
         return [r for r in records if id(r) not in doomed]
 
 
-def _author_of(path: Path, dest: Path) -> str:
-    """The creator folder a file sits in, relative to the destination root."""
+def _folder_of(path: Path, dest: Path) -> str:
+    """The folder a file sits in, relative to the destination root."""
     try:
-        parts = path.relative_to(dest).parts
+        relative = path.parent.relative_to(dest)
     except ValueError:
         return ""
-    return parts[0] if len(parts) > 1 else ""
+    text = str(relative)
+    return "" if text in ("", ".") else text
 
 
 def _row(url: str, records: list[FileRecord], dest: Path | None = None):
     from .archive import Row
 
-    author = ""
+    folder = ""
     if dest is not None:
         for record in records:
-            author = _author_of(record.path, dest)
-            if author:
+            folder = _folder_of(record.path, dest)
+            if folder:
                 break
     return Row(
         timestamp=_now(),
         url=url,
         names=tuple(r.name for r in records),
         sizes=tuple(r.size for r in records),
-        author=author,
+        folder=folder,
     )
 
 

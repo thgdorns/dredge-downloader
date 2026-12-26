@@ -18,7 +18,7 @@ Checked against: gallery-dl **1.32.22**, yt-dlp **2026.12.12.235104**, gdown
 
 | id | verdict | problem | workaround / why it stays |
 | --- | --- | --- | --- |
-| `gdl-flat` | `config+helper` | gallery-dl has no list-only mode; a creator page is a full per-post crawl | iwara: `yt-dlp --flat-playlist`; kemono family: the site's JSON `api=`. `gallery-dl --help` still has no `--list`/`--flat` |
+| `gdl-flat` | `config+helper` | gallery-dl has no list-only mode; a creator page is a full per-post crawl | iwara: `yt-dlp --flat-playlist` (`list=`); iwara.ai: the site's JSON API (`profileurl=`/`listurl=`); kemono family: the site's JSON `api=`. `gallery-dl --help` still has no `--list`/`--flat` |
 | `yt-iwara-ai` | `config` | yt-dlp's Iwara extractor only matches iwara.tv | `engine=gdl` pin. Re-checked today: yt-dlp still answers `Unsupported URL` for iwara.ai |
 | `gdl-ecchi-iwara` | `config` | gallery-dl routes `/videos/<id>` to `IwaraTagExtractor` and crawls the feed | `rewrite=` to `iwara.tv/video/<id>`. Re-checked on 1.32.22: still `IwaraTagExtractor` |
 | `yt-locale` | `config` | locale tube hosts fall to the generic extractor | `lang` entries in `mirrors.txt` + the two-letter-subdomain regex in `urls.lang_host`. Re-checked: `br.youporn.com` still extracts as `generic` |

@@ -1,3 +1,5 @@
+import re
+
 from dredge.sites import find_rule, parse_rule
 
 
@@ -75,3 +77,86 @@ def test_locked_and_paginated_listing_keys_are_parsed():
     assert rule.pageurl == "https://{host}/fanclubs/{id}/posts?page={page}"
     assert rule.itemlink == r"/posts/(\d+)"
     assert rule.posturl == "https://{host}/posts/{id}"
+
+
+def test_save_site_destination_updates_rule_and_adds_new_host(tmp_path):
+    from dredge.sites import load_rules, save_site_destination
+
+    path = tmp_path / "sites.txt"
+    path.write_text(
+        "example.com keep=all dest=porn # keep this comment\n"
+        "other.com\n",
+        encoding="utf-8",
+    )
+    assert save_site_destination(path, "example.com", "music") is True
+    line = path.read_text(encoding="utf-8").splitlines()[0]
+    assert line == "example.com keep=all dest=music # keep this comment"
+    assert save_site_destination(path, "example.com", "music") is False
+    assert save_site_destination(path, "example.com", "default") is True
+    assert path.read_text(encoding="utf-8").splitlines()[0] == (
+        "example.com keep=all # keep this comment"
+    )
+    assert save_site_destination(path, "new.example", "porn") is False
+    assert save_site_destination(path, "new.example", "porn", create=True) is True
+    rules = load_rules(path)
+    assert rules["new.example"].dest == "porn"
+    assert rules["other.com"].dest == ""
+    # A site-named destination (n.sfw.video) keeps its dots in sites.txt.
+    assert save_site_destination(path, "new.example", "n.sfw.video") is True
+    assert load_rules(path)["new.example"].dest == "n.sfw.video"
+
+
+def test_retry_filter_key_is_parsed():
+    rule = parse_rule("fantia.jp retryfilter=post_file")
+    assert rule is not None
+    assert rule.retryfilter == "post_file"
+
+
+def test_json_api_expansion_keys_are_parsed():
+    rule = parse_rule(
+        r"iwara.ai keep=all min=0 engine=gdl id=[A-Za-z0-9]{14} "
+        r"expand=^/profile/([^/]+)(?:/videos)?/?$ "
+        r"profileurl=https://apiq.iwara.tv/profile/{user} profilekey=user.id "
+        r"listurl=https://apiq.iwara.tv/videos?user={id}&rating=all&page={page}&limit=50 "
+        r"listkey=results idkey=id itemurl=https://{host}/video/{id} "
+        r"apiheaders=X-Site:www.iwara.ai,Referer:https://www.iwara.ai/"
+    )
+    assert rule is not None
+    assert rule.expand == r"^/profile/([^/]+)(?:/videos)?/?$"
+    assert rule.profileurl == "https://apiq.iwara.tv/profile/{user}"
+    assert rule.profilekey == "user.id"
+    assert rule.listurl == (
+        "https://apiq.iwara.tv/videos?user={id}&rating=all&page={page}&limit=50"
+    )
+    assert rule.listkey == "results"
+    assert rule.idkey == "id"
+    assert rule.itemurl == "https://{host}/video/{id}"
+    assert rule.apiheaders == "X-Site:www.iwara.ai,Referer:https://www.iwara.ai/"
+
+
+def test_youtube_list_pattern_matches_playlists_and_channels_only():
+    rule = parse_rule(
+        "youtube.com keep=all min=0 key=v also=youtu.be native "
+        r"list=^/(?:playlist|(?:@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)"
+        r"(?:/(?:videos|shorts|streams|live|playlists))?)/?$"
+    )
+    assert rule is not None
+    for path in (
+        "/playlist",
+        "/@rkmmd39",
+        "/@rkmmd39/videos",
+        "/@rkmmd39/shorts",
+        "/channel/UCBX0mP3d_JtPQnTKK75ii6g",
+        "/channel/UCBX0mP3d_JtPQnTKK75ii6g/videos",
+        "/c/name/videos",
+        "/user/name",
+    ):
+        assert re.search(rule.list, path), path
+    for path in (
+        "/watch",
+        "/shorts/nmXmtYZFp1k",
+        "/live/abcdefghijk",
+        "/embed/abcdefghijk",
+        "/",
+    ):
+        assert not re.search(rule.list, path), path

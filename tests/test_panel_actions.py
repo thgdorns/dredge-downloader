@@ -955,6 +955,60 @@ def test_delete_all_clipboard_clears_without_queueing(tmp_path):
     assert actions.delete_all_clipboard(paths) == 0
 
 
+def test_delete_all_waits_for_a_clipboard_line_being_checked(tmp_path, monkeypatch):
+    import threading
+
+    paths = root(tmp_path)
+    paths.clipboard.write_text(
+        "https://example.com/a\nhttps://example.com/b\n", encoding="utf-8"
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowKnown:
+        @classmethod
+        def load(cls, *_args, **_kwargs):
+            entered.set()
+            assert release.wait(2)
+            return cls()
+
+        def status(self, _url):
+            return ""
+
+    monkeypatch.setattr(actions, "records_check_on", lambda _paths: True)
+    monkeypatch.setattr(actions, "KnownLinks", SlowKnown)
+
+    queued: dict[str, str] = {}
+
+    def queue_one() -> None:
+        queued["a"] = actions.queue_clipboard(paths, "https://example.com/a")
+
+    checker = threading.Thread(target=queue_one)
+    checker.start()
+    assert entered.wait(2)
+
+    deleted: dict[str, int] = {}
+
+    def clear() -> None:
+        deleted["n"] = actions.delete_all_clipboard(paths)
+
+    clearer = threading.Thread(target=clear)
+    clearer.start()
+    clearer.join(0.1)
+    assert clearer.is_alive()                       # waits behind the check
+    assert "https://example.com/a" in paths.clipboard.read_text(encoding="utf-8")
+
+    release.set()
+    checker.join(2)
+    clearer.join(2)
+    assert queued["a"] == "queued"
+    assert paths.queue.read_text(encoding="utf-8").splitlines() == [
+        "https://example.com/a",
+    ]
+    assert paths.clipboard.read_text(encoding="utf-8") == ""
+    assert deleted["n"] == 1                        # only b was still waiting
+
+
 def test_restart_panel_spawns_the_detached_relauncher(tmp_path, monkeypatch):
     paths = root(tmp_path)
     calls: dict[str, object] = {}

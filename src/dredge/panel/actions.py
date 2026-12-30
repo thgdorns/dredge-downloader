@@ -456,12 +456,20 @@ def sort_clipboard(paths: Paths) -> int:
 
 
 def delete_all_clipboard(paths: Paths) -> int:
-    """Clear the clipboard file without queueing anything."""
-    lines = read_lines(paths.clipboard)
-    if not lines:
-        return 0
-    remove_lines(paths.clipboard, lines)
-    return len(lines)
+    """Clear the clipboard file without queueing anything.
+
+    Takes the same lock as the clipboard queue checks: a line being checked is
+    still in clipboard.txt until its check finishes, so clearing the file
+    concurrently would remove that line and make queue_clipboard report it
+    "missing" after the check. Waiting here lets the in-flight line queue (or
+    be skipped) first, then removes only what is still waiting.
+    """
+    with _CHECK_LOCK:
+        lines = read_lines(paths.clipboard)
+        if not lines:
+            return 0
+        remove_lines(paths.clipboard, lines)
+        return len(lines)
 
 
 def set_paused(paths: Paths, paused: bool) -> None:

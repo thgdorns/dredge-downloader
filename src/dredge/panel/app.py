@@ -638,6 +638,10 @@ def build(paths: Paths, port: int = 8765) -> None:
                         result = await nicegui_run.io_bound(
                             actions.queue_clipboard_batch, paths, line
                         )
+                    elif kind == "delete_all":
+                        result = await nicegui_run.io_bound(
+                            actions.delete_all_clipboard, paths
+                        )
                     else:
                         result = await nicegui_run.io_bound(
                             actions.queue_all_clipboard, paths
@@ -825,16 +829,14 @@ def build(paths: Paths, port: int = 8765) -> None:
                 clear_pending_queue()
                 queue_jobs.put_nowait(("all", ""))
                 return
-            clear_pending_queue()
-            moved = actions.delete_all_clipboard(paths)
-            if not moved:
-                ui.notify("the clipboard is empty", type="warning")
-            else:
-                ui.notify(
-                    f"{moved} link(s) removed from clipboard.txt", type="positive"
-                )
-            clear_table(clipboard_table)
-            refresh_soon()
+            # A row clicked for queueing is hidden in the webview while its
+            # duplicate check runs, but it is still in clipboard.txt until the
+            # check finishes. Flush those queued rows to the same FIFO worker
+            # first, then let delete-all run after them under the check lock;
+            # clearing the file directly here deleted the in-flight rows too.
+            flush_pending_queue()
+            show_checking_toast()
+            queue_jobs.put_nowait(("delete_all", ""))
 
         async def queue_remove_duplicates() -> None:
             """Remove duplicate/already-downloaded lines from queue.txt (background)."""
@@ -2878,14 +2880,25 @@ def build(paths: Paths, port: int = 8765) -> None:
             """Show the outcome of finished background clipboard checks."""
             while queue_results:
                 kind, payload = queue_results.pop(0)
-                if kind in ("pending_line", "lines"):
+                if kind in ("pending_line", "lines", "delete_all"):
                     dismiss_checking_toast()
                 if isinstance(payload, Exception):
+                    dismiss_checking_toast()
                     ui.run_javascript(_RESTORE_ROWS_JS)
                     ui.notify(
                         f"clipboard duplicate check failed: {payload}",
                         type="negative",
                     )
+                    continue
+                if kind == "delete_all":
+                    ui.run_javascript(_RESTORE_ROWS_JS)
+                    if not payload:
+                        ui.notify("the clipboard is empty", type="warning")
+                    else:
+                        ui.notify(
+                            f"{payload} link(s) removed from clipboard.txt",
+                            type="positive",
+                        )
                     continue
                 if kind == "pending_line":
                     ui.run_javascript(_RESTORE_ROWS_JS)

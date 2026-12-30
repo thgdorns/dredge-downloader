@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import gc
 import hmac
 import inspect
@@ -51,6 +50,8 @@ from ..state import (
 from ..support import start_archive_warm
 from ..urls import Knowledge
 from . import actions, model
+from .clipboard_queue import ClipboardQueue
+from .history_page import HistorySearchPanel
 from .options_page import OptionsPanel, saved_flag
 from .render import (
     _ACTIONS_COLUMN,
@@ -60,27 +61,19 @@ from .render import (
     _OPEN_TOKEN,
     _PAGE_CSS,
     _REFERRER_COLUMN,
-    _REFERRER_SLOT,
     _RESTORE_ROWS_JS,
-    _TEXT_SLOT,
     _URL_COLUMN,
-    _URL_SLOT,
     _clipboard_rows,
     _lane_rows,
     _render_log,
     _size,
     _url_rows,
 )
+from .tables import TableManager
 
 _REFRESH = 1.0
-# The selected "records per page" is a preference for this panel session, not a
-# saved setting: every table starts from the last value chosen anywhere.
-_ROWS_PER_PAGE = {"value": 30}
 # The hard stop: pause, give the running extractors five seconds, then kill.
 _STOP_TIMEOUT = 5.0
-# Clipboard rows clicked one after another join one batch; the check starts
-# after this quiet window with no new queued row.
-_QUEUE_DEBOUNCE_SECONDS = 20.0
 
 def build(paths: Paths, port: int = 8765) -> None:
     """Define the page; ``ui.run`` is the caller's job (:func:`main`)."""
@@ -136,96 +129,9 @@ def build(paths: Paths, port: int = 8765) -> None:
         shown: dict[str, object] = {"tail": ()}
         notice_seen = read_clipboard_notice(paths)
         refresh_scheduled = {"value": False}
-        # Clipboard duplicate checks can load the whole downloads.tsv. One
-        # background worker drains this queue, so rapid clicks are checked one
-        # link at a time and every UI event handler returns immediately.
-        queue_jobs: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
-        queue_results: list[tuple[str, object]] = []
-        client_closed = {"value": False}
-        pending_queue_lines: list[str] = []
-        pending_queue_timer: dict[str, object] = {"handle": None}
-        checking_toast: dict[str, object] = {"element": None}
+        clipboard_queue = ClipboardQueue(paths, ui, nicegui_run)
         options = OptionsPanel(paths, refresh=lambda: refresh())
-
-        def show_checking_toast() -> None:
-            if checking_toast["element"] is None:
-                checking_toast["element"] = ui.notification(
-                    "checking records...", spinner=True, timeout=None
-                )
-
-        def dismiss_checking_toast() -> None:
-            toast = checking_toast["element"]
-            checking_toast["element"] = None
-            if toast is not None:
-                with contextlib.suppress(Exception):
-                    toast.dismiss()  # type: ignore[union-attr]
-
-        def clear_pending_queue() -> None:
-            handle = pending_queue_timer.get("handle")
-            if handle is not None:
-                handle.cancel()  # type: ignore[union-attr]
-                pending_queue_timer["handle"] = None
-            pending_queue_lines.clear()
-            dismiss_checking_toast()
-
-        def flush_pending_queue() -> None:
-            handle = pending_queue_timer.get("handle")
-            if handle is not None:
-                handle.cancel()  # type: ignore[union-attr]
-                pending_queue_timer["handle"] = None
-            if not pending_queue_lines:
-                dismiss_checking_toast()
-                return
-            lines = pending_queue_lines[:]
-            pending_queue_lines.clear()
-            if len(lines) == 1:
-                queue_jobs.put_nowait(("pending_line", lines[0]))
-            else:
-                queue_jobs.put_nowait(("lines", lines))
-
-        def schedule_pending_queue(line: str) -> None:
-            if line not in pending_queue_lines:
-                pending_queue_lines.append(line)
-            handle = pending_queue_timer.get("handle")
-            if handle is not None:
-                handle.cancel()  # type: ignore[union-attr]
-            show_checking_toast()
-            pending_queue_timer["handle"] = asyncio.get_running_loop().call_later(
-                _QUEUE_DEBOUNCE_SECONDS, flush_pending_queue
-            )
-
-        async def clipboard_queue_worker() -> None:
-            while True:
-                if client_closed["value"] and queue_jobs.empty():
-                    return
-                try:
-                    kind, line = await asyncio.wait_for(
-                        queue_jobs.get(), timeout=0.5
-                    )
-                except TimeoutError:
-                    continue
-                try:
-                    if kind in ("line", "pending_line"):
-                        result = await nicegui_run.io_bound(
-                            actions.queue_clipboard, paths, line
-                        )
-                    elif kind == "lines":
-                        result = await nicegui_run.io_bound(
-                            actions.queue_clipboard_batch, paths, line
-                        )
-                    elif kind == "delete_all":
-                        result = await nicegui_run.io_bound(
-                            actions.delete_all_clipboard, paths
-                        )
-                    else:
-                        result = await nicegui_run.io_bound(
-                            actions.queue_all_clipboard, paths
-                        )
-                except Exception as exc:  # noqa: BLE001 - report, keep worker alive
-                    result = exc
-                if not client_closed["value"]:
-                    queue_results.append((kind, result))
-                queue_jobs.task_done()
+        history_panel = HistorySearchPanel(paths, nicegui_run)
 
         async def edit_records(action):
             """Run a queue edit without making the user pause Dredge.
@@ -293,19 +199,13 @@ def build(paths: Paths, port: int = 8765) -> None:
                     )
                 return
             if tab == "clipboard" and key == "queue":
-                if records_check_on(paths):
-                    schedule_pending_queue(line)
-                else:
-                    queue_jobs.put_nowait(("line", line))
+                clipboard_queue.queue_line(line)
                 return
             drop_row = False
             try:
                 if key == "delete":
                     if tab == "clipboard":
-                        if line in pending_queue_lines:
-                            pending_queue_lines.remove(line)
-                            if not pending_queue_lines:
-                                clear_pending_queue()
+                        clipboard_queue.drop_pending(line)
                         removed = actions.delete_clipboard(paths, line)
                     else:
                         source = {
@@ -377,9 +277,9 @@ def build(paths: Paths, port: int = 8765) -> None:
             # lane actually ends. Every list tab removes its row locally.
             if tab != "lanes":
                 if drop_row:
-                    view = tab_tables.get(tab)
+                    view = table_mgr.view_for(tab)
                     if view is not None:
-                        remove_table_line(view, line)
+                        table_mgr.remove_line(view, line)
                 else:
                     ui.run_javascript(_RESTORE_ROWS_JS)
             ui.notify(done, type=kind)
@@ -388,6 +288,8 @@ def build(paths: Paths, port: int = 8765) -> None:
             else:
                 refresh_soon()
 
+        table_mgr = TableManager(ui, handle_row)
+
         def clipboard_sort() -> None:
             """Sort clipboard.txt alphabetically (writer lock keeps new adds)."""
             count = actions.sort_clipboard(paths)
@@ -395,23 +297,8 @@ def build(paths: Paths, port: int = 8765) -> None:
                 ui.notify("the clipboard is empty", type="warning")
             else:
                 ui.notify(f"{count} link(s) sorted in clipboard.txt", type="positive")
-            clear_table(clipboard_table)
+            table_mgr.clear_table(clipboard_table)
             refresh_soon()
-
-        async def clipboard_all(key: str) -> None:
-            """Queue or drop every staged line (the Clipboard tab's all buttons)."""
-            if key == "queue":
-                clear_pending_queue()
-                queue_jobs.put_nowait(("all", ""))
-                return
-            # A row clicked for queueing is hidden in the webview while its
-            # duplicate check runs, but it is still in clipboard.txt until the
-            # check finishes. Flush those queued rows to the same FIFO worker
-            # first, then let delete-all run after them under the check lock;
-            # clearing the file directly here deleted the in-flight rows too.
-            flush_pending_queue()
-            show_checking_toast()
-            queue_jobs.put_nowait(("delete_all", ""))
 
         async def queue_remove_duplicates() -> None:
             """Remove duplicate/already-downloaded lines from queue.txt (background)."""
@@ -494,115 +381,6 @@ def build(paths: Paths, port: int = 8765) -> None:
                 ui.notify(f"that line is no longer in {label}", type="warning")
             refresh_soon()
 
-        tables: list[ui.table] = []
-        tab_tables: dict[str, ui.table] = {}
-        # The full rows stay here; only one page is serialized to the browser.
-        # Sending queue/skip in full made the webview parse thousands of rows on
-        # every one-second refresh.
-        table_data: dict[ui.table, list[dict]] = {}
-
-        def show_page(view: ui.table, page: int, rows_per_page: int) -> None:
-            """Serialize only the visible page; total stays in ``rowsNumber``."""
-            data = table_data.get(view, [])
-            previous = view.pagination or {}
-            total = len(data)
-            size = max(1, int(rows_per_page or _ROWS_PER_PAGE["value"]))
-            pages = max(1, (total + size - 1) // size)
-            page = max(1, min(int(page or 1), pages))
-            start = (page - 1) * size
-            chunk = data[start:start + size]
-            wanted = {
-                **previous,
-                "page": page,
-                "rowsPerPage": size,
-                "rowsNumber": total,
-            }
-            changed = False
-            if view.rows != chunk:
-                view.rows = chunk
-                changed = True
-            if view.pagination != wanted:
-                view.pagination = wanted
-                changed = True
-            if changed:
-                view.update()
-                if previous.get("page") not in (None, page) or (
-                    previous.get("rowsPerPage") not in (None, size)
-                ):
-                    ui.run_javascript(
-                        "setTimeout(() => {"
-                        f" const el = document.querySelector('#{view.html_id} .q-table__middle');"
-                        " if (el) el.scrollTop = 0;"
-                        " }, 0);"
-                    )
-
-        def remove_table_line(view: ui.table, line: str) -> None:
-            """Drop a row locally so the click feels instant; refresh confirms."""
-            data = table_data.get(view, [])
-            kept = [row for row in data if row.get("line") != line]
-            if len(kept) == len(data):
-                return
-            table_data[view] = kept
-            current = view.pagination or {}
-            show_page(
-                view,
-                current.get("page") or 1,
-                current.get("rowsPerPage") or _ROWS_PER_PAGE["value"],
-            )
-
-        def clear_table(view: ui.table) -> None:
-            table_data[view] = []
-            current = view.pagination or {}
-            show_page(
-                view,
-                current.get("page") or 1,
-                current.get("rowsPerPage") or _ROWS_PER_PAGE["value"],
-            )
-
-        def request_page(view: ui.table, event) -> None:
-            """Quasar's ``@request`` for server-side pagination."""
-            payload = event.args if isinstance(event.args, dict) else {}
-            page_info = payload.get("pagination") or payload
-            page = page_info.get("page") or 1
-            size = page_info.get("rowsPerPage") or _ROWS_PER_PAGE["value"]
-            if isinstance(size, int) and size > 0 and size != _ROWS_PER_PAGE["value"]:
-                _ROWS_PER_PAGE["value"] = size
-                for other in tables:
-                    if other is not view:
-                        show_page(other, 1, size)
-            show_page(view, page, size)
-
-        def pagination_changed(event) -> None:
-            """Keep one records-per-page value for the session; jump to the top.
-
-            NiceGUI 4.x forwards Quasar's ``update:pagination`` here. A real size
-            change has ``rowsPerPage`` different from ``previous_value``; a mount
-            repeats the table's initial value (possibly stale), so it adopts the
-            session value instead of overwriting it. The chosen size is written
-            to every other table now and to every table built later. The table
-            only holds the current page, hence ``show_page`` rather than a raw
-            pagination assignment.
-            """
-            value = event.value or {}
-            previous = event.previous_value or {}
-            rows = value.get("rowsPerPage")
-            previous_rows = previous.get("rowsPerPage")
-            page = value.get("page") or 1
-            prev_page = previous.get("page") or 1
-            if isinstance(rows, int) and rows != previous_rows:
-                _ROWS_PER_PAGE["value"] = rows
-                for other in tables:
-                    show_page(other, 1 if other is not event.sender else page, rows)
-            elif isinstance(rows, int) and rows != _ROWS_PER_PAGE["value"]:
-                # Mounted from a stale prop (its tab was not shown yet): catch up.
-                show_page(event.sender, 1, _ROWS_PER_PAGE["value"])
-            else:
-                show_page(event.sender, page, rows or _ROWS_PER_PAGE["value"])
-            if previous and (page != prev_page or rows != previous_rows):
-                ui.run_javascript(
-                    "window.scrollTo({top: 0, behavior: 'smooth'})"
-                )
-
         def fail_all(key: str) -> None:
             """Retry, skip or delete every line in fail.txt."""
             try:
@@ -622,7 +400,7 @@ def build(paths: Paths, port: int = 8765) -> None:
                 ui.notify("fail.txt is empty", type="warning")
             else:
                 ui.notify(done, type="positive")
-            clear_table(fail_table)
+            table_mgr.clear_table(fail_table)
             refresh_soon()
 
         def skipped_all(key: str) -> None:
@@ -641,68 +419,8 @@ def build(paths: Paths, port: int = 8765) -> None:
                 ui.notify("later.txt is empty", type="warning")
             else:
                 ui.notify(done, type="positive")
-            clear_table(skip_table)
+            table_mgr.clear_table(skip_table)
             refresh_soon()
-
-        def table(columns: list[dict], *, key: str, tab: str,
-                  buttons: list[tuple[str, str, str]], per_page: int | None = None,
-                  pager: bool = True) -> ui.table:
-            size = _ROWS_PER_PAGE["value"] if per_page is None else per_page
-            view = ui.table(
-                columns=columns, rows=[], row_key=key,
-                pagination={"rowsPerPage": size},
-                on_pagination_change=pagination_changed if pager else None,
-            ).props(
-                'dense flat :rows-per-page-options="[10,20,30,50,100]"'
-            ).classes(f"w-full tbl-{tab}")
-            table_data[view] = []
-            tab_tables[tab] = view
-            if pager:
-                tables.append(view)
-                view.on("request", lambda event, v=view: request_page(v, event))
-            if any(column["name"] == "url" for column in columns):
-                view.add_slot("body-cell-url", _URL_SLOT)
-            if any(column["name"] == "referrer" for column in columns):
-                view.add_slot("body-cell-referrer", _REFERRER_SLOT)
-            for column in columns:
-                if column["name"] not in ("url", "referrer", "actions"):
-                    view.add_slot(f"body-cell-{column['name']}", _TEXT_SLOT)
-            if buttons:
-                with (
-                    view.add_slot("body-cell-actions"),
-                    view.cell("actions").classes("cell-actions"),
-                    ui.row().classes("gap-0 flex-nowrap"),
-                ):
-                    for action_key, label, icon in buttons:
-                        # Clipboard edits get a browser-side optimistic hide:
-                        # the server round-trip can take a tick, and the row
-                        # should leave the list at once. A failed action is
-                        # restored by the deferred refresh.
-                        js = "() => emit(props.row)"
-                        if tab != "lanes" and action_key not in ("edit", "redownload"):
-                            # Every list-tab action removes or moves this row.
-                            # Paint that at once; the deferred refresh confirms
-                            # (or restores it if the action changed nothing).
-                            # Editing leaves the row visible behind the dialog.
-                            js = (
-                                "(e) => { emit(props.row);"
-                                " const tr = e?.target?.closest('tr');"
-                                " if (tr) { tr.setAttribute('data-dredge-hidden', '1');"
-                                " tr.style.display = 'none'; } }"
-                            )
-                        button = ui.button(label, icon=icon).props(
-                            "dense flat size=sm no-caps"
-                        )
-                        if action_key == "delete":
-                            button.classes("btn-delete")
-                        elif action_key == "done":
-                            button.classes("btn-done")
-                        button.on(
-                            "click",
-                            js_handler=js,
-                            handler=lambda event, k=action_key: handle_row(tab, event.args, k),
-                        )
-            return view
 
         with ui.dialog() as edit_dialog, ui.card().classes(
             "w-[900px] max-w-[95vw] bg-grey-9 gap-2"
@@ -809,13 +527,13 @@ def build(paths: Paths, port: int = 8765) -> None:
                     )
                     ui.button(
                         "queue all", icon="playlist_add",
-                        on_click=lambda: clipboard_all("queue"),
+                        on_click=lambda: clipboard_queue.all_action("queue"),
                     ).props("dense flat size=sm no-caps")
                     ui.button(
                         "delete all", icon="delete_sweep",
-                        on_click=lambda: clipboard_all("delete"),
+                        on_click=lambda: clipboard_queue.all_action("delete"),
                     ).props("dense flat size=sm no-caps").classes("btn-delete")
-                clipboard_table = table(
+                clipboard_table = table_mgr.table(
                     [_URL_COLUMN, _FOLDER_COLUMN, _REFERRER_COLUMN, _ACTIONS_COLUMN],
                     key="line", tab="clipboard",
                     buttons=[("edit", "edit", "edit"),
@@ -823,7 +541,7 @@ def build(paths: Paths, port: int = 8765) -> None:
                              ("delete", "delete", "delete")],
                 )
             with ui.tab_panel(lanes_tab).classes("p-0"):
-                lanes_table = table(
+                lanes_table = table_mgr.table(
                     [
                         {"name": "slot", "label": "#", "field": "slot", "align": "left"},
                         _URL_COLUMN,
@@ -859,7 +577,7 @@ def build(paths: Paths, port: int = 8765) -> None:
                 ):
                     ui.html(_BROOM_SVG, sanitize=False).classes("broom-icon")
                     ui.label("remove duplicates")
-                queue_table = table(
+                queue_table = table_mgr.table(
                     [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="line", tab="queue",
                     buttons=[("edit", "edit", "edit"), ("skip", "later", "block"),
                              ("done", "mark as done", "thumb_up"),
@@ -884,7 +602,7 @@ def build(paths: Paths, port: int = 8765) -> None:
                         "delete all", icon="delete_sweep",
                         on_click=lambda: fail_all("delete"),
                     ).props("dense flat size=sm no-caps").classes("btn-delete")
-                fail_table = table(
+                fail_table = table_mgr.table(
                     [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="line", tab="fail",
                     buttons=[("edit", "edit", "edit"), ("retry", "retry", "refresh"),
                              ("skip", "later", "block"),
@@ -901,143 +619,25 @@ def build(paths: Paths, port: int = 8765) -> None:
                         "delete all", icon="delete_sweep",
                         on_click=lambda: skipped_all("delete"),
                     ).props("dense flat size=sm no-caps").classes("btn-delete")
-                skip_table = table(
+                skip_table = table_mgr.table(
                     [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="line", tab="skip",
                     buttons=[("edit", "edit", "edit"), ("retry", "retry", "refresh"),
                              ("done", "mark as done", "thumb_up"),
                              ("delete", "delete", "delete")],
                 )
             with ui.tab_panel(offline_tab).classes("p-0"):
-                offline_table = table(
+                offline_table = table_mgr.table(
                     [_URL_COLUMN, _FOLDER_COLUMN, _ACTIONS_COLUMN], key="line", tab="offline",
                     buttons=[("retry", "retry", "refresh"),
                              ("done", "mark as done", "thumb_up"),
                              ("delete", "delete", "delete")],
                 )
             with ui.tab_panel(history_tab).classes("p-0"):
-                with ui.row().classes("w-full items-center gap-2 p-2"):
-                    history_search = ui.input(
-                        placeholder="filter URL, file, folder or date",
-                        on_change=lambda _: history_search_changed(),
-                    ).props("dense outlined clearable").classes("w-96")
-                    history_status = ui.label("loading archive...").classes("text-xs opacity-70")
-                    history_prev = ui.button("prev", on_click=lambda: history_page(-1)).props(
-                        "dense flat size=sm"
-                    )
-                    history_next = ui.button("next", on_click=lambda: history_page(1)).props(
-                        "dense flat size=sm"
-                    )
-                history_table = table(
-                    [
-                        {"name": "time", "label": "date", "field": "time", "align": "left"},
-                        _URL_COLUMN,
-                        _FOLDER_COLUMN,
-                        {"name": "names", "label": "files", "field": "names", "align": "left"},
-                        _ACTIONS_COLUMN,
-                    ],
-                    key="url", tab="history",
-                    buttons=[("redownload", "redownload", "file_download")],
-                    per_page=0, pager=False,
-                )
+                history_panel.build_history(ui, table_mgr)
             with ui.tab_panel(search_tab).classes("p-0"):
-                with ui.row().classes("w-full items-center gap-2 p-2"):
-                    search_input = ui.input(
-                        placeholder="search all records and logs",
-                    ).props("dense outlined clearable").classes("w-96")
-                    search_input.on(
-                        "keydown.enter", lambda _event: search_now()
-                    )
-                    search_button = ui.button(
-                        "search", icon="search",
-                        on_click=lambda: search_now(),
-                    ).props("dense flat size=sm no-caps")
-                    search_status = ui.label(
-                        "searches downloads.tsv, fail.txt, later.txt, offline.txt, "
-                        "queue.txt and every log"
-                    ).classes("text-xs opacity-70")
-                    search_prev = ui.button(
-                        "prev", on_click=lambda: search_page(-1)
-                    ).props("dense flat size=sm")
-                    search_next = ui.button(
-                        "next", on_click=lambda: search_page(1)
-                    ).props("dense flat size=sm")
-                    search_prev.enabled = False
-                    search_next.enabled = False
-                search_table = table(
-                    [
-                        {"name": "source", "label": "file", "field": "source",
-                         "align": "left"},
-                        {"name": "line", "label": "line", "field": "line",
-                         "align": "right"},
-                        {"name": "text", "label": "matching line", "field": "text",
-                         "align": "left"},
-                    ],
-                    key="id", tab="search", buttons=[], per_page=0, pager=False,
-                )
+                history_panel.build_search(ui, table_mgr)
             with ui.tab_panel(options_tab).classes("p-0"):
                 options.build(ui, nicegui_run)
-        history: dict[str, object] = {
-            "page": 0, "seq": 0, "sig": None, "shown": False,
-        }
-
-        def archive_signature() -> tuple[int, int] | None:
-            """Archive identity so tab selection can skip an unchanged reload."""
-            try:
-                stat = paths.archive.stat()
-            except OSError:
-                return None
-            return stat.st_mtime_ns, stat.st_size
-
-        async def history_slice() -> None:
-            """Stream the requested History page from downloads.tsv.
-
-            The archive is never kept in memory: each page/filter request scans
-            the file in a worker thread and returns only the visible 30 rows.
-            """
-            history["seq"] = int(history["seq"]) + 1
-            seq = int(history["seq"])
-            query = (history_search.value or "").strip()
-            page = max(0, int(history["page"]))
-            per_page = 30
-            history_status.set_text("loading archive...")
-            while True:
-                total, matched, chunk = await nicegui_run.io_bound(
-                    model.archive_page, paths, query, page, per_page
-                )
-                if seq != int(history["seq"]):
-                    return
-                pages = max(1, (matched + per_page - 1) // per_page)
-                clamped = max(0, min(page, pages - 1))
-                if clamped == page:
-                    break
-                page = clamped
-            history["page"] = page
-            history["sig"] = archive_signature()
-            history["shown"] = True
-            history_table.rows = []
-            for line in chunk:
-                row = model.archive_fields(line)
-                history_table.rows.append(
-                    {"time": row[0], "url": row[1], "names": row[2], "folder": row[4]}
-                )
-            history_table.update()
-            history_status.set_text(
-                f"{matched:,} of {total:,} rows · page {page + 1}/{pages}"
-            )
-            history_prev.enabled = page > 0
-            history_next.enabled = page + 1 < pages
-
-        async def history_tab_selected(event) -> None:
-            """Load downloads.tsv when the History tab is picked and it changed."""
-            if event.value != history_tab._props.get("name"):
-                return
-            sig = archive_signature()
-            if history["shown"] and sig == history["sig"]:
-                return
-            await history_slice()
-
-        tabs.on_value_change(history_tab_selected)
-
         def lanes_tab_selected(event) -> None:
             """Show the newest run-log lines when the Lanes tab is picked."""
             if event.value != lanes_tab._props.get("name"):
@@ -1050,87 +650,7 @@ def build(paths: Paths, port: int = 8765) -> None:
             )
 
         tabs.on_value_change(lanes_tab_selected)
-
-        async def history_page(step: int) -> None:
-            history["page"] = max(0, int(history["page"]) + step)
-            await history_slice()
-
-        async def history_search_changed(_event=None) -> None:
-            history["page"] = 0
-            await history_slice()
-
-        search_state: dict[str, object] = {
-            "matches": [], "counts": {}, "page": 0, "seq": 0, "query": "",
-        }
-
-        def search_slice() -> None:
-            matches = search_state["matches"] or []
-            per_page = 50
-            pages = max(1, (len(matches) + per_page - 1) // per_page)
-            page = max(0, min(int(search_state["page"]), pages - 1))
-            search_state["page"] = page
-            start = page * per_page
-            chunk = matches[start:start + per_page]
-            search_table.rows = [
-                {
-                    "id": start + offset,
-                    "source": match.source,
-                    "line": match.line,
-                    "text": match.text,
-                }
-                for offset, match in enumerate(chunk)
-            ]
-            search_table.update()
-            counts = search_state["counts"] or {}
-            breakdown = " · ".join(
-                f"{name} {counts.get(name, 0):,}"
-                for name in (
-                    "downloads.tsv", "fail.txt", "later.txt",
-                    "offline.txt", "queue.txt", "logs",
-                )
-            )
-            query = str(search_state["query"])
-            search_status.set_text(
-                f"{len(matches):,} match(es) for {query!r} · page {page + 1}/{pages} · "
-                f"{breakdown}"
-            )
-            search_prev.enabled = page > 0
-            search_next.enabled = page + 1 < pages
-
-        async def search_now() -> None:
-            query = (search_input.value or "").strip()
-            search_state["seq"] = int(search_state["seq"]) + 1
-            seq = search_state["seq"]
-            if not query:
-                search_state["matches"] = []
-                search_state["counts"] = {}
-                search_state["query"] = ""
-                search_state["page"] = 0
-                search_table.rows = []
-                search_table.update()
-                search_status.set_text("type a string to search the records and logs")
-                search_prev.enabled = False
-                search_next.enabled = False
-                search_button.enabled = True
-                return
-            search_state["query"] = query
-            search_status.set_text(f"searching every record file and log for {query!r}...")
-            search_button.enabled = False
-            try:
-                matches, counts = await nicegui_run.io_bound(model.search_all, paths, query)
-            finally:
-                if seq == search_state["seq"]:
-                    search_button.enabled = True
-            if seq != search_state["seq"]:
-                return
-            search_state["matches"] = matches
-            search_state["counts"] = counts
-            search_state["page"] = 0
-            search_slice()
-
-        def search_page(step: int) -> None:
-            search_state["page"] = int(search_state["page"]) + step
-            search_slice()
+        history_panel.bind_tabs(tabs, history_tab)
 
         with ui.dialog() as close_dialog, ui.card().classes("bg-grey-9"):
             ui.label("Stop Dredge?").classes("text-sm font-bold")
@@ -1261,126 +781,11 @@ def build(paths: Paths, port: int = 8765) -> None:
             ui.notify(f"{moved} link(s) moved to offline", type="positive")
             refresh()
 
-        def set_rows(view: ui.table, rows: list[dict]) -> None:
-            """Replace the full data; the browser receives only the current page."""
-            table_data[view] = rows
-            current = view.pagination or {}
-            show_page(
-                view,
-                current.get("page") or 1,
-                current.get("rowsPerPage") or _ROWS_PER_PAGE["value"],
-            )
-
-        row_cache: dict[str, tuple[object, tuple[str, ...], list[dict]]] = {}
-
-        def cached_rows(name: str, key: object, lines: tuple[str, ...], builder):
-            """Reuse a record table's row dicts while its lines and config last."""
-            cached = row_cache.get(name)
-            if cached is not None and cached[0] == key and cached[1] == lines:
-                return cached[2]
-            rows = builder()
-            row_cache[name] = (key, lines, rows)
-            return rows
-
-        def drain_queue_results() -> None:
-            """Show the outcome of finished background clipboard checks."""
-            while queue_results:
-                kind, payload = queue_results.pop(0)
-                if kind in ("pending_line", "lines", "delete_all"):
-                    dismiss_checking_toast()
-                if isinstance(payload, Exception):
-                    dismiss_checking_toast()
-                    ui.run_javascript(_RESTORE_ROWS_JS)
-                    ui.notify(
-                        f"clipboard duplicate check failed: {payload}",
-                        type="negative",
-                    )
-                    continue
-                if kind == "delete_all":
-                    ui.run_javascript(_RESTORE_ROWS_JS)
-                    if not payload:
-                        ui.notify("the clipboard is empty", type="warning")
-                    else:
-                        ui.notify(
-                            f"{payload} link(s) removed from clipboard.txt",
-                            type="positive",
-                        )
-                    continue
-                if kind == "pending_line":
-                    ui.run_javascript(_RESTORE_ROWS_JS)
-                    if payload == "unsupported":
-                        ui.notify(
-                            "filtered: unsupported host (strict mode); left in clipboard",
-                            type="warning",
-                        )
-                    elif payload == "expanded":
-                        ui.notify(
-                            "URL expanded in clipboard.txt - review the new rows",
-                            type="positive",
-                        )
-                    else:
-                        ui.notify("URLs checked and queued!", type="positive")
-                    continue
-                if kind == "lines":
-                    ui.run_javascript(_RESTORE_ROWS_JS)
-                    if isinstance(payload, tuple) and len(payload) == 3:
-                        moved, skipped, expanded = payload
-                        text = f"{moved} link(s) moved to queue.txt"
-                        if expanded:
-                            text += f"; {expanded} expanded in clipboard.txt for review"
-                        if skipped:
-                            text += f"; {skipped} not queued"
-                        ui.notify(text, type="positive" if moved or expanded else "warning")
-                    else:
-                        ui.notify("URLs checked and queued!", type="positive")
-                    continue
-                if kind == "all":
-                    moved, skipped, expanded = payload
-                    ui.run_javascript(_RESTORE_ROWS_JS)
-                    if not moved and not skipped and not expanded:
-                        ui.notify("the clipboard is empty", type="warning")
-                        continue
-                    parts = [f"{moved} link(s) moved from clipboard.txt to queue.txt"]
-                    if expanded:
-                        parts.append(
-                            f"{expanded} expanded in clipboard.txt for review"
-                        )
-                    if skipped:
-                        parts.append(
-                            f"{skipped} not queued "
-                            "(duplicate, failed, parked or unsupported; unsupported "
-                            "stay in clipboard)"
-                        )
-                    ui.notify(
-                        "; ".join(parts),
-                        type="positive" if moved or expanded else "warning",
-                    )
-                    continue
-                result = payload
-                done, kind_color = {
-                    "queued": ("moved from clipboard.txt to queue.txt", "positive"),
-                    "expanded": (
-                        "URL expanded in clipboard.txt - review the new rows",
-                        "positive",
-                    ),
-                    "already queued": ("already in queue.txt", "warning"),
-                    "already downloaded": ("already in downloads.tsv", "warning"),
-                    "known failed": ("not queued: already in fail.txt/offline.txt", "warning"),
-                    "parked": ("saved for later: already in later.txt", "warning"),
-                    "unsupported": (
-                        "filtered: unsupported host (strict mode); left in clipboard",
-                        "warning",
-                    ),
-                }.get(result, ("not in the clipboard any more", "warning"))
-                if result == "unsupported":
-                    ui.run_javascript(_RESTORE_ROWS_JS)
-                ui.notify(done, type=kind_color)
-
         worker_ref: dict[str, object] = {"task": None}
 
         def refresh() -> None:
             nonlocal notice_seen
-            drain_queue_results()
+            clipboard_queue.drain_results()
             snap = model.snapshot(paths)
             if snap.clipboard:
                 start_archive_warm(paths)
@@ -1427,7 +832,7 @@ def build(paths: Paths, port: int = 8765) -> None:
             current_saved = Settings.load(paths, dest_default=None, dest_flat=None)
             row_key = (files, file_signature(paths.settings))
             lane_count = max(1, min(16, int(current_saved.max_downloads or 1)))
-            set_rows(lanes_table, _lane_rows(snap, settings, lane_count))
+            table_mgr.set_rows(lanes_table, _lane_rows(snap, settings, lane_count))
             active_lanes = any(lane.active for lane in snap.lanes)
             lanes_hint.set_text(
                 "planning queue - no lanes started yet"
@@ -1435,23 +840,23 @@ def build(paths: Paths, port: int = 8765) -> None:
                 else "nothing downloading right now"
             )
             lanes_hint.set_visibility(not active_lanes)
-            set_rows(clipboard_table, cached_rows(
+            table_mgr.set_rows(clipboard_table, table_mgr.cached_rows(
                 "clipboard", row_key, snap.clipboard,
                 lambda: _clipboard_rows(snap.clipboard, knowledge, settings),
             ))
-            set_rows(queue_table, cached_rows(
+            table_mgr.set_rows(queue_table, table_mgr.cached_rows(
                 "queue", row_key, snap.queue,
                 lambda: _url_rows(snap.queue, knowledge, settings),
             ))
-            set_rows(fail_table, cached_rows(
+            table_mgr.set_rows(fail_table, table_mgr.cached_rows(
                 "fail", row_key, snap.fail,
                 lambda: _url_rows(snap.fail, knowledge, settings),
             ))
-            set_rows(skip_table, cached_rows(
+            table_mgr.set_rows(skip_table, table_mgr.cached_rows(
                 "skip", row_key, snap.skip,
                 lambda: _url_rows(snap.skip, knowledge, settings),
             ))
-            set_rows(offline_table, cached_rows(
+            table_mgr.set_rows(offline_table, table_mgr.cached_rows(
                 "offline", row_key, snap.offline,
                 lambda: _url_rows(snap.offline, knowledge, settings),
             ))
@@ -1495,14 +900,9 @@ def build(paths: Paths, port: int = 8765) -> None:
 
         def release_client_memory(_client=None) -> None:
             """Drop the page's rows now; collect cycles once delete() finishes."""
-            flush_pending_queue()
-            client_closed["value"] = True
-            table_data.clear()
-            tab_tables.clear()
-            tables.clear()
-            row_cache.clear()
-            history.clear()
-            search_state.clear()
+            clipboard_queue.release()
+            table_mgr.clear()
+            history_panel.clear()
             shown.clear()
             try:
                 asyncio.get_running_loop().call_later(0.5, gc.collect)
@@ -1511,7 +911,7 @@ def build(paths: Paths, port: int = 8765) -> None:
 
         ui.context.client.on_delete(release_client_memory)
 
-        worker_ref["task"] = asyncio.create_task(clipboard_queue_worker())
+        worker_ref["task"] = asyncio.create_task(clipboard_queue.worker())
         refresh()
         ui.timer(_REFRESH, refresh)
 

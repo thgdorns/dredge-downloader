@@ -8,13 +8,11 @@ from dredge.panel.app import (
     _BROOM_SVG,
     _EDIT_TAB_JS,
     _PAGE_CSS,
-    _REFERRER_SLOT,
     _RESTORE_ROWS_JS,
-    _TEXT_SLOT,
-    _URL_SLOT,
     _lane_rows,
     _render_log,
 )
+from dredge.panel.render import _REFERRER_SLOT, _TEXT_SLOT, _URL_SLOT
 
 
 def _lane(**overrides):

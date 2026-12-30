@@ -84,7 +84,12 @@ _NOISE = re.compile(r"clipboard:|Run log:")
 _UNITS = {"k": 1024.0, "m": 1024.0**2, "g": 1024.0**3, "t": 1024.0**4}
 
 # Reading the 170k-row archive is only worth it when the file changes.
-_ROW_CACHE: dict[str, tuple[float, int]] = {}
+_ROW_CACHE: dict[str, tuple[tuple[int, int], int]] = {}
+_LAST_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
+# Parsed newest run log, keyed by path/tail and invalidated by size/mtime.
+_RUN_INFO_CACHE: dict[tuple[str, int | None], tuple[tuple[int, int], RunInfo]] = {}
+# Record files are small but re-read every second; cache each until it changes.
+_LINES_CACHE: dict[str, tuple[tuple[int, int], tuple[str, ...]]] = {}
 # Compact byte offsets of valid archive rows, rebuilt only when the file changes.
 # 190k offsets take ~1.5 MB in array('Q'), not a list of Python ints.
 _INDEX_CACHE: dict[str, tuple[tuple[int, int], array]] = {}
@@ -414,8 +419,36 @@ def newest_run(paths: Paths) -> Path | None:
     return best[1]
 
 
+def _file_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _record_lines(path: Path) -> tuple[str, ...]:
+    """``read_lines`` cached by file signature for the one-second snapshot."""
+    sig = _file_sig(path)
+    if sig is None:
+        return ()
+    key = str(path)
+    cached = _LINES_CACHE.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    lines = tuple(read_lines(path))
+    _LINES_CACHE[key] = (sig, lines)
+    return lines
+
+
 def read_run(path: Path, tail: int | None = None) -> RunInfo:
     """Parse a run log: header, verdict counts and the whole meaningful log."""
+    sig = _file_sig(path)
+    cache_key = (str(path), tail)
+    if sig is not None:
+        cached = _RUN_INFO_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
     counts: dict[str, int] = {}
     started = ""
     queued = 0
@@ -437,22 +470,24 @@ def read_run(path: Path, tail: int | None = None) -> RunInfo:
             finished = True
         if not _NOISE.search(text):
             lines.append(text)
-    return RunInfo(
+    info = RunInfo(
         name=path.name, started=started, queued=queued, counts=counts,
         finished=finished,
         tail=tuple(lines if tail is None else lines[-tail:]),
     )
+    if sig is not None:
+        _RUN_INFO_CACHE[cache_key] = (sig, info)
+    return info
 
 
 def archive_rows(paths: Paths) -> int:
-    """Rows in ``downloads.tsv``, cached by mtime (the file is ~26 MB)."""
+    """Rows in ``downloads.tsv``, cached by size/mtime (the file is ~26 MB)."""
     path = paths.archive
-    try:
-        stamp = path.stat().st_mtime
-    except OSError:
+    sig = _file_sig(path)
+    if sig is None:
         return 0
     cached = _ROW_CACHE.get(str(path))
-    if cached and cached[0] == stamp:
+    if cached and cached[0] == sig:
         return cached[1]
     rows = 0
     try:
@@ -467,21 +502,30 @@ def archive_rows(paths: Paths) -> int:
             rows += 1
     except OSError:
         return 0
-    _ROW_CACHE[str(path)] = (stamp, rows)
+    _ROW_CACHE[str(path)] = (sig, rows)
     return rows
 
 
 def archive_last_row(paths: Paths) -> str:
     """The timestamp of the newest archive row: ``downloads.tsv`` is newest-first."""
+    sig = _file_sig(paths.archive)
+    if sig is None:
+        return ""
+    cached = _LAST_CACHE.get(str(paths.archive))
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    value = ""
     try:
         with paths.archive.open("r", encoding="utf-8-sig", errors="replace") as handle:
             for line in handle:
                 fields = line.split("\t")
                 if len(fields) > 1 and fields[0].strip():
-                    return fields[0].strip()
+                    value = fields[0].strip()
+                    break
     except OSError:
         return ""
-    return ""
+    _LAST_CACHE[str(paths.archive)] = (sig, value)
+    return value
 
 
 def load_archive(paths: Paths) -> list[str]:
@@ -777,11 +821,11 @@ def snapshot(paths: Paths) -> Snapshot:
         running=running_now,
         planning=planning_now,
         pid=lock_pid(paths),
-        queue=tuple(read_lines(paths.queue)),
-        clipboard=tuple(read_lines(paths.clipboard)),
-        fail=tuple(read_lines(paths.fail)),
-        skip=tuple(read_lines(paths.skip)),
-        offline=tuple(read_lines(paths.offline)),
+        queue=_record_lines(paths.queue),
+        clipboard=_record_lines(paths.clipboard),
+        fail=_record_lines(paths.fail),
+        skip=_record_lines(paths.skip),
+        offline=_record_lines(paths.offline),
         lanes=lanes,
         run=read_run(run_path) if run_path else None,
         archive_rows=archive_rows(paths),

@@ -5,8 +5,11 @@ from rich.console import Console
 from dredge.lanes import LaneBoard
 
 
-def test_board_renders_a_live_frame():
+def test_board_renders_a_live_frame(monkeypatch):
     stream = io.StringIO()
+    # A dumb TERM (some CI and agent shells set TERM=dumb) makes rich's Live
+    # suppress its frame, which is an environment artefact, not a board bug.
+    monkeypatch.delenv("TERM", raising=False)
     console = Console(file=stream, force_terminal=True, width=100, highlight=False)
     board = LaneBoard(console=console)
     board.start()

@@ -2247,7 +2247,7 @@ def build(paths: Paths, port: int = 8765) -> None:
                                     )
                                     for host, rule in rules.items()
                                 )
-                                counts = {name: 0 for name in options}
+                                counts = dict.fromkeys(options, 0)
                                 for _, dest in rows:
                                     counts[dest] = counts.get(dest, 0) + 1
                                 ui.label("Destinations:").classes(

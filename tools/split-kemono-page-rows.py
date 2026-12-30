@@ -107,7 +107,7 @@ def split_row(fields: list[str], ordered: list[str]) -> list[str] | None:
     while len(sizes) < len(names):
         sizes.append("0")
     pages: dict[int, tuple[list[str], list[str]]] = {}
-    for name, size in zip(names, sizes):
+    for name, size in zip(names, sizes, strict=True):
         page = page_for(name, ordered)
         if page is None:
             return None

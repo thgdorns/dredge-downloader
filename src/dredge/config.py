@@ -390,8 +390,8 @@ class Settings:
     # copy and never spends anything. "high" asks for the original and lets the
     # link fail rather than fall back (``gp = "stop"`` in gallery-dl.conf).
     exhentai_quality: str = "low"
-    # Pixiv ugoira quality: ``high`` keeps the original (``-o ugoira=copy``),
-    # ``low`` re‑encodes to a smaller webm/mp4 file.
+    # Pixiv ugoira quality: ``high`` keeps the original frames bit-exact
+    # (``--ugoira vp9-lossless``), ``low`` re-encodes to a smaller webm.
     ugoira_quality: str = "high"
     # A gallery three to twelve months old is free outside peak hours (EHWiki:
     # 14:00-20:00 UTC Monday-Saturday, 05:00-20:00 UTC on Sunday). With this on,

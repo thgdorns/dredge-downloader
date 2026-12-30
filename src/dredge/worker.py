@@ -1393,7 +1393,7 @@ class Worker:
         if links is None:
             self._lane("[gallery-dl] listing did not give every page - using the range")
             return []
-        self._page_urls = dict(zip(pages, links))
+        self._page_urls = dict(zip(pages, links, strict=True))
         return links
 
     def _exhentai_quality(self) -> list[str]:
@@ -1499,7 +1499,7 @@ class Worker:
                 result.pages_manifest.unlink()
             except OSError:
                 pass
-            args = ["--Print-to-file", "after:{id}", str(result.pages_manifest)] + args
+            args = ["--Print-to-file", "after:{id}", str(result.pages_manifest), *args]
 
         def gdl_sink(line: str) -> None:
             self._sink(line)
@@ -1780,7 +1780,7 @@ class Worker:
         if ignore:
             temp = Path(_temp_archive())
             self._temps.append(temp)
-            args = ["--download-archive", str(temp)] + args
+            args = ["--download-archive", str(temp), *args]
         if retry_filter:
             args += ["--filter", retry_filter]
         args += sim

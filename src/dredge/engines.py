@@ -447,6 +447,8 @@ def run(
         lines.append("[dredge] engine timed out")
         rc = 124
     finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
         _unregister_active_proc(proc)
     if watchdog is not None:
         watchdog.join(timeout=1.0)

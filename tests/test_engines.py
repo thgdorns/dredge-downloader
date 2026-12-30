@@ -268,6 +268,10 @@ def test_kill_process_tree_reaches_an_orphaned_child(tmp_path):
     finally:
         if proc.poll() is None:
             proc.kill()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.wait(timeout=5)
         if child_pid and alive(child_pid):
             subprocess.run(
                 ["taskkill", "/PID", str(child_pid), "/T", "/F"],

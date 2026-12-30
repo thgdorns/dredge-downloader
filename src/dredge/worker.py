@@ -80,13 +80,6 @@ _PENDING_LINE = re.compile(r"(?i)incomplete/missing file import")
 _STALL_LINE = re.compile(r"\[dredge\] engine (?:stopped: no output|timed out)")
 # Pause between listing-page requests during expansion; gentle on the site.
 _LISTING_DELAY = 0.25
-# gdown 6.5.1 defaults to a Chrome 39 user agent, and Google now answers that
-# with a 403 "Sorry..." page on file links. Give it a current browser agent so
-# the anonymous folder download works without cookies.
-_GDOWN_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
-)
 # gallery-dl names the URL that got a status: '429 Too Many Requests' for 'URL'.
 # The kemono family answers a missing file with 429 and then 404 for that same
 # URL (upstream #9904), so a 429 that is followed by its 404 is a dead file, not
@@ -131,26 +124,39 @@ _QUOTA_STOP = (
     r"(?i)(?:server returned 509|over ?quota|transfer quota|quota exceeded)"
 )
 
-# e-hentai/exhentai answer "you do not have enough GP" when the account cannot
-# pay for the original images. gallery-dl says so as "Not enough GP" (gp =
-# "stop") and, without that setting, quietly continues with the resized copies
-# ("Falling back to non-original downloads"). The GP balance belongs to the
-# account, so one answer condemns every gallery link, on either domain.
-_GP_STOP = re.compile(r"(?i)not enough GP|falling back to non-original")
+def _rule_regex(
+    rule: SiteRule | None, key: str, flags: int = 0,
+) -> re.Pattern[str] | None:
+    """Compile a regex carried by a site rule's ``key=`` value, or ``None``."""
+    raw = rule.extra.get(key, "") if rule else ""
+    if not raw:
+        return None
+    try:
+        return re.compile(raw, flags)
+    except re.error:
+        return None
 
 
-def drive_file_gone(url: str, timeout: float = 15.0) -> bool:
-    """True when Drive's download endpoint answers 404 for this file.
+def file_gone(
+    url: str, rule: SiteRule | None = None, timeout: float = 15.0,
+) -> bool:
+    """True when a file host's download endpoint answers 404 for this file.
 
     gdown reports "Cannot retrieve the public link ... or have had many
     accesses" for both a deleted file and a temporarily throttled one, so the
     status is asked directly: a live file answers 206 to a one-byte range (and
-    the connection is dropped unread), a deleted one answers 404.
+    the connection is dropped unread), a deleted one answers 404. The rule
+    carries the host's ``goneid=`` and ``goneurl=`` (``{id}`` filled in) so no
+    host shape lives in the worker.
     """
-    match = re.search(r"/file/d/([A-Za-z0-9_-]+)", url)
+    pattern = _rule_regex(rule, "goneid", re.IGNORECASE)
+    template = rule.extra.get("goneurl", "") if rule else ""
+    if pattern is None or not template:
+        return False
+    match = pattern.search(url)
     if not match:
         return False
-    probe = f"https://drive.google.com/uc?id={match.group(1)}&export=download"
+    probe = template.replace("{id}", match.group(1))
     request = urllib.request.Request(probe, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
         "Range": "bytes=0-0",
@@ -164,24 +170,19 @@ def drive_file_gone(url: str, timeout: float = 15.0) -> bool:
         return False
 
 
-# e-hentai answers a burst with a plain-text notice instead of the gallery, and
-# gallery-dl can only report "Failed to extract gallery token" - the notice
-# itself never reaches its output. The ban is per IP and expires by itself, so
-# the pass parks the host exactly like an exhausted quota.
-_BAN_NOTICE = re.compile(
-    r"(?i)temporarily banned|excessive request rate|excessive pageloads"
-)
-
-
 def site_banned(url: str, rule: SiteRule | None = None, timeout: float = 15.0) -> bool:
     """True when the host answers this URL with its rate-limit notice.
 
     A host whose notice cannot be read from the link itself names the page that
-    serves it with ``banprobe=`` in sites.txt (exhentai.org refuses an anonymous
-    request with a redirect loop, while its twin shows the same per-IP notice to
-    anyone), so the probe is configuration, not a hardcoded host.
+    serves it with ``banprobe=`` and words it with ``banregex=`` in sites.txt
+    (exhentai.org refuses an anonymous request with a redirect loop, while its
+    twin shows the same per-IP notice to anyone), so the probe is configuration,
+    not a hardcoded host.
     """
     probe = (rule.extra.get("banprobe", "") if rule else "") or url
+    notice = _rule_regex(rule, "banregex", re.IGNORECASE)
+    if notice is None:
+        return False
     request = urllib.request.Request(probe, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     })
@@ -190,7 +191,7 @@ def site_banned(url: str, rule: SiteRule | None = None, timeout: float = 15.0) -
             page = response.read(4096).decode("utf-8", "replace")
     except Exception:  # noqa: BLE001 - a probe must never break the download
         return False
-    return bool(_BAN_NOTICE.search(page))
+    return bool(notice.search(page))
 
 
 def _stall_seconds(rule: SiteRule | None, default: float) -> float:
@@ -304,13 +305,14 @@ def page_from_fragment(url: str, rule: SiteRule | None = None) -> str | None:
 # twelve month window is free a few hours later: waiting beats paying.
 _GP_YOUNG_DAYS = 90
 _GP_OLD_DAYS = 365
-_GALLERY_KEY = re.compile(r"/(?:g|mpv)/(\d+)/([0-9a-f]{10})", re.IGNORECASE)
-_POSTED = re.compile(r'Posted:</td><td class="gdt2">([^<]+)<')
 
 
-def gallery_key(url: str) -> tuple[str, str] | None:
-    """The gallery id and token of a ``/g/`` link, if the URL is one."""
-    match = _GALLERY_KEY.search(url.partition("#")[0])
+def gallery_key(url: str, rule: SiteRule | None = None) -> tuple[str, str] | None:
+    """The gallery id and token of a ``/g/`` link, from its rule's ``gallerykey=``."""
+    pattern = _rule_regex(rule, "gallerykey", re.IGNORECASE)
+    if pattern is None:
+        return None
+    match = pattern.search(url.partition("#")[0])
     return (match.group(1), match.group(2)) if match else None
 
 
@@ -340,15 +342,22 @@ def gp_peak_until(posted: datetime | None, now: datetime) -> datetime | None:
     return end
 
 
-def gallery_posted(url: str, cookies: Path | None, timeout: float = 15.0) -> datetime | None:
+def gallery_posted(
+    url: str, cookies: Path | None, rule: SiteRule | None = None,
+    timeout: float = 15.0,
+) -> datetime | None:
     """The gallery page's ``Posted:`` time, read from the host the link names.
 
     One page, no images and no GP: the same request a browser makes when the
     gallery is opened. exhentai-only galleries need the login cookies, so the
     jar is handed to the opener; a failure only means "assume it is free now".
     """
-    key = gallery_key(url)
+    key = gallery_key(url, rule)
     if key is None:
+        return None
+    posted_re = _rule_regex(rule, "posted")
+    template = rule.extra.get("galleryurl", "") if rule else ""
+    if posted_re is None or not template:
         return None
     gid, token = key
     jar = http.cookiejar.MozillaCookieJar(str(cookies) if cookies else None)
@@ -358,8 +367,12 @@ def gallery_posted(url: str, cookies: Path | None, timeout: float = 15.0) -> dat
         except (OSError, http.cookiejar.LoadError):
             pass
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    gallery_url = (
+        template.replace("{host}", urllib.parse.urlsplit(url).hostname or "")
+        .replace("{gid}", gid).replace("{token}", token)
+    )
     request = urllib.request.Request(
-        f"https://{urllib.parse.urlsplit(url).hostname}/g/{gid}/{token}/",
+        gallery_url,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
     )
     try:
@@ -367,7 +380,7 @@ def gallery_posted(url: str, cookies: Path | None, timeout: float = 15.0) -> dat
             page = response.read().decode("utf-8", "replace")
     except Exception:  # noqa: BLE001 - a probe must never break the download
         return None
-    match = _POSTED.search(page)
+    match = posted_re.search(page)
     if not match:
         return None
     try:
@@ -381,6 +394,15 @@ def gallery_posted(url: str, cookies: Path | None, timeout: float = 15.0) -> dat
 # A gallery listing page shows this many thumbnails, each linking to its image page.
 _LISTING_SIZE = 20
 _MAX_LISTED_PAGES = 300
+
+
+def _listing_size(rule: SiteRule | None) -> int:
+    raw = rule.extra.get("listingsize", "") if rule else ""
+    try:
+        value = int(raw) if raw else _LISTING_SIZE
+    except ValueError:
+        return _LISTING_SIZE
+    return value if value > 0 else _LISTING_SIZE
 
 
 def expand_pages(selection: str) -> list[int] | None:
@@ -402,7 +424,8 @@ def expand_pages(selection: str) -> list[int] | None:
 
 
 def listing_page_links(
-    url: str, cookies: Path | None, pages: list[int], timeout: float = 20.0,
+    url: str, cookies: Path | None, pages: list[int],
+    rule: SiteRule | None = None, timeout: float = 20.0,
 ) -> list[str] | None:
     """The image-page link of each gallery page, read from the listing pages.
 
@@ -412,11 +435,17 @@ def listing_page_links(
     of the gallery. ``None`` when the listing cannot be read or lacks a wanted page,
     so the caller falls back to gallery-dl's own range.
     """
-    key = gallery_key(url)
+    key = gallery_key(url, rule)
     if key is None:
         return None
     gid, token = key
-    host = urllib.parse.urlsplit(url).hostname
+    host = urllib.parse.urlsplit(url).hostname or ""
+    page_template = rule.extra.get("listpage", "") if rule else ""
+    item_pattern = rule.extra.get("listitem", "") if rule else ""
+    image_template = rule.extra.get("imageurl", "") if rule else ""
+    if not page_template or not item_pattern or not image_template:
+        return None
+    item_re = item_pattern.replace("{gid}", gid)
     jar = http.cookiejar.MozillaCookieJar(str(cookies) if cookies else None)
     if cookies:
         try:
@@ -425,9 +454,15 @@ def listing_page_links(
             pass
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     links: dict[int, str] = {}
-    for index in sorted({(page - 1) // _LISTING_SIZE for page in pages}):
+    listing_size = _listing_size(rule)
+    for index in sorted({(page - 1) // listing_size for page in pages}):
+        page_url = (
+            page_template.replace("{host}", host)
+            .replace("{gid}", gid).replace("{token}", token)
+            .replace("{page}", str(index))
+        )
         request = urllib.request.Request(
-            f"https://{host}/g/{gid}/{token}/?p={index}",
+            page_url,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
         )
         try:
@@ -435,10 +470,13 @@ def listing_page_links(
                 listing = response.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001 - a listing that fails falls back to the range
             return None
-        for image_hash, number in re.findall(
-            rf"https?://[^/\"'\s]+/s/([0-9a-f]+)/{gid}-(\d+)", listing,
-        ):
-            links[int(number)] = f"https://{host}/s/{image_hash}/{gid}-{number}"
+        for image_hash, number in re.findall(item_re, listing):
+            link = (
+                image_template.replace("{host}", host)
+                .replace("{gid}", gid).replace("{hash}", image_hash)
+                .replace("{page}", number)
+            )
+            links[int(number)] = link
     if any(page not in links for page in pages):
         return None
     return [links[page] for page in pages]
@@ -1240,8 +1278,12 @@ class Worker:
             not dry and not self._redirected
             and re.search(r"Unsupported URL|is not a valid URL", self.text)
         ):
-            target = self._redirect_target(
-                dl, ipv4=bool(self._site_rule and self._site_rule.ipv4)
+            target = (
+                self._redirect_target(
+                    dl, ipv4=bool(self._site_rule and self._site_rule.ipv4)
+                )
+                if dl_rule and not _off(dl_rule.extra.get("redirect", ""))
+                else None
             )
             if target:
                 self._redirected = True
@@ -1565,14 +1607,15 @@ class Worker:
         rule = self.knowledge.rule(url)
         if not rule or rule.extra.get("gp", "").lower() != "peak":
             return 0.0             # no other host charges by the clock
-        if gallery_key(url) is None:
+        if gallery_key(url, rule) is None:
             return 0.0             # an image page names no gallery to look up
         until = gp_peak_until(self._gallery_date(url), datetime.now(UTC))
         return until.timestamp() if until else 0.0
 
     def _gallery_date(self, url: str) -> datetime | None:
         """The gallery's posting time, cached per gallery id."""
-        key = gallery_key(url)
+        rule = self.knowledge.rule(url)
+        key = gallery_key(url, rule)
         if key is None:
             return None
         gid = key[0]
@@ -1585,7 +1628,7 @@ class Worker:
                 return datetime.fromisoformat(stamp)
             except ValueError:
                 self._dates.pop(gid, None)
-        posted = gallery_posted(url, self.paths.cookies)
+        posted = gallery_posted(url, self.paths.cookies, rule=rule)
         if posted is not None:
             self._dates[gid] = posted.isoformat()
             _write_dates(path, self._dates)
@@ -1603,7 +1646,7 @@ class Worker:
         pages = expand_pages(selection)
         if pages is None:
             return []
-        links = listing_page_links(dl, self.paths.cookies, pages)
+        links = listing_page_links(dl, self.paths.cookies, pages, rule=rule)
         if links is None:
             self._lane("[gallery-dl] listing did not give every page - using the range")
             return []
@@ -1728,7 +1771,8 @@ class Worker:
         if ignore:
             self._auto_rename(args, files_manifest)
         out = self.text
-        if _GP_STOP.search(out):
+        gp_fail = _rule_regex(dl_rule, "gpfail", re.IGNORECASE)
+        if gp_fail and gp_fail.search(out):
             # gallery-dl.conf sets gp = "stop", so the run ends here instead of
             # saving the 1280px copies. The pass parks the whole host: a retry
             # cannot conjure GP, and every other gallery link would say the same.
@@ -1755,7 +1799,10 @@ class Worker:
         n_file_err = len(re.findall(r"\[download\]\[error\]", out))
         n_404 = len(re.findall(r"404 Not Found", out))
         throttled = bool(re.search(r"(?i)(too many requests|rate limit|too many attempts)", out))
-        if throttled:
+        if (
+            throttled and dl_rule
+            and not _off(dl_rule.extra.get("missing429", ""))
+        ):
             # A 429 that is answered by a 404 for the same URL is the site's way
             # of saying the file is missing, not a rate limit. Parking the host
             # for it stops the whole queue for 15 minutes per missing picture.
@@ -2871,7 +2918,7 @@ class Worker:
                     f"[{name}] Drive refused it: the link is not public any more, "
                     "or the access limit for this file is spent - retry later"
                 )
-                if name == "gdown" and drive_file_gone(dl):
+                if name == "gdown" and file_gone(dl, rule):
                     # The same wording covers a deleted file and a throttled one;
                     # the endpoint itself says which, and only a deleted file is
                     # worth parking in offline.txt.
@@ -2894,7 +2941,7 @@ class Worker:
         """
         args = [exe, "-c", "--retries", "3", "-O", str(dest) + os.sep]
         args += self._gdown_cookies() if cookies else ["--no-cookies"]
-        args += ["--user-agent", _GDOWN_USER_AGENT, url]
+        args.append(url)
         return args
 
     def _gdown_cookies(self) -> list[str]:

@@ -216,6 +216,7 @@
       "engine": "gallery-dl",
       "added": "2026-12-08",
       "where": [
+        "config/sites.txt:pawchive.pw",
         "src/dredge/worker.py:_redirect_target",
         "src/dredge/worker.py:download"
       ],
@@ -341,7 +342,7 @@
         {
           "kind": "manual",
           "recheck_after_days": 365,
-          "last_verified": "2026-12-13"
+          "last_verified": "2026-12-30"
         }
       ]
     },
@@ -351,7 +352,8 @@
       "engine": "gdown",
       "added": "2026-11-07",
       "where": [
-        "src/dredge/worker.py:drive_file_gone",
+        "config/sites.txt:drive.google.com",
+        "src/dredge/worker.py:file_gone",
         "src/dredge/worker.py:_filehost_engine"
       ],
       "retire_when": "gdown tells 'deleted' apart from 'quota/access limit spent' in its own output, so a one-byte range probe is unnecessary",
@@ -360,7 +362,7 @@
         {
           "kind": "manual",
           "recheck_after_days": 365,
-          "last_verified": "2026-12-13"
+          "last_verified": "2026-12-30"
         }
       ]
     },
@@ -378,7 +380,7 @@
         {
           "kind": "manual",
           "recheck_after_days": 365,
-          "last_verified": "2026-12-13"
+          "last_verified": "2026-12-30"
         }
       ]
     },

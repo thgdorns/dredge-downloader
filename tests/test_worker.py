@@ -206,7 +206,7 @@ def test_an_unsupported_url_follows_its_redirect_once(tmp_path, monkeypatch):
     gallery-dl matches the URL it was given, so the short shape came out
     "Unsupported URL" and went to fail.txt although it opens in a browser.
     """
-    rule = parse_rule('pawchive.pw engine=gdl')
+    rule = parse_rule('pawchive.pw engine=gdl redirect=1')
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
     calls: list[list[str]] = []
@@ -241,7 +241,7 @@ def test_an_unsupported_url_follows_its_redirect_once(tmp_path, monkeypatch):
 
 
 def test_no_redirect_means_no_second_attempt(tmp_path, monkeypatch):
-    rule = parse_rule('pawchive.pw engine=gdl')
+    rule = parse_rule('pawchive.pw engine=gdl redirect=1')
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / 'dest', dry_run=False)
     calls: list[list[str]] = []
@@ -533,7 +533,7 @@ def test_a_deleted_drive_file_is_offline_not_failed(tmp_path, monkeypatch):
 
     monkeypatch.setattr(worker_module, "run", fake)
     monkeypatch.setattr(
-        worker_module, "drive_file_gone", lambda url, timeout=15.0: True
+        worker_module, "file_gone", lambda url, rule=None, timeout=15.0: True
     )
     worker = Worker(paths, settings, Engines(gdown="gdown"), knowledge(rule))
 
@@ -562,7 +562,7 @@ def test_a_throttled_drive_file_is_failed_not_offline(tmp_path, monkeypatch):
 
     monkeypatch.setattr(worker_module, "run", fake)
     monkeypatch.setattr(
-        worker_module, "drive_file_gone", lambda url, timeout=15.0: False
+        worker_module, "file_gone", lambda url, rule=None, timeout=15.0: False
     )
     worker = Worker(paths, settings, Engines(gdown="gdown"), knowledge(rule))
 
@@ -575,6 +575,61 @@ def test_a_throttled_drive_file_is_failed_not_offline(tmp_path, monkeypatch):
     )
 
     assert verdict == "FAILED"
+
+
+def test_file_gone_uses_the_rules_range_probe(monkeypatch):
+    from dredge.worker import file_gone
+
+    rule = parse_rule(
+        "drive.google.com goneid=/file/d/([A-Za-z0-9_-]+) "
+        "goneurl=https://drive.google.com/uc?id={id}&export=download"
+    )
+    seen: list[str] = []
+
+    class Response:
+        status = 206
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake(request, timeout=15.0):
+        seen.append(request.full_url)
+        return Response()
+
+    monkeypatch.setattr(worker_module.urllib.request, "urlopen", fake)
+    url = "https://drive.google.com/file/d/ABC123/view"
+    assert file_gone(url, rule) is False
+    assert seen == ["https://drive.google.com/uc?id=ABC123&export=download"]
+    assert file_gone(url, None) is False
+
+
+def test_site_banned_reads_the_notice_regex_from_the_rule(monkeypatch):
+    from dredge.worker import site_banned
+
+    rule = parse_rule(
+        r"exhentai.org banprobe=https://e-hentai.org/ "
+        r"banregex=temporarily\s+banned"
+    )
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, limit=-1):
+            return b"This IP address has been temporarily banned"
+
+    monkeypatch.setattr(
+        worker_module.urllib.request, "urlopen",
+        lambda request, timeout=15.0: Response(),
+    )
+    assert site_banned("https://exhentai.org/g/1/0123456789/", rule) is True
+    assert site_banned("https://exhentai.org/g/1/0123456789/", None) is False
 
 
 def test_a_drive_folder_404_error_is_failed_not_offline(tmp_path, monkeypatch):
@@ -710,7 +765,13 @@ def test_listing_links_take_one_request_per_twenty_pages(tmp_path, monkeypatch):
         worker_module.urllib.request, "build_opener", lambda *handlers: opener,
     )
 
-    links = listing_page_links(gallery, None, [3, 459, 461, 462])
+    rule = parse_rule(
+        r"e-hentai.org gallerykey=/(?:g|mpv)/(\d+)/([0-9a-f]{10}) "
+        r"listpage=https://{host}/g/{gid}/{token}/?p={page} "
+        r"listitem=/s/([0-9a-f]+)/{gid}-(\d+) "
+        r"imageurl=https://{host}/s/{hash}/{gid}-{page}"
+    )
+    links = listing_page_links(gallery, None, [3, 459, 461, 462], rule=rule)
 
     assert links == [
         f"https://e-hentai.org/s/{3:010x}/4291178-3",
@@ -736,7 +797,13 @@ def test_listing_links_give_up_when_a_page_is_missing(tmp_path, monkeypatch):
         worker_module.urllib.request, "build_opener", lambda *handlers: opener,
     )
 
-    assert listing_page_links(gallery, None, [3, 12]) is None
+    rule = parse_rule(
+        r"e-hentai.org gallerykey=/(?:g|mpv)/(\d+)/([0-9a-f]{10}) "
+        r"listpage=https://{host}/g/{gid}/{token}/?p={page} "
+        r"listitem=/s/([0-9a-f]+)/{gid}-(\d+) "
+        r"imageurl=https://{host}/s/{hash}/{gid}-{page}"
+    )
+    assert listing_page_links(gallery, None, [3, 12], rule=rule) is None
 
 
 def test_a_page_list_on_a_gallery_is_fetched_as_image_page_links(tmp_path, monkeypatch):
@@ -753,7 +820,7 @@ def test_a_page_list_on_a_gallery_is_fetched_as_image_page_links(tmp_path, monke
     monkeypatch.setattr(worker_module, "run", fake)
     monkeypatch.setattr(
         worker_module, "listing_page_links",
-        lambda url, cookies, pages, timeout=20.0: [
+        lambda url, cookies, pages, rule=None, timeout=20.0: [
             f"https://e-hentai.org/s/{p:010x}/4291178-{p}" for p in pages
         ],
     )
@@ -803,7 +870,7 @@ def _page_run(tmp_path, monkeypatch, *, write_numbers: bool):
     monkeypatch.setattr(worker_module, "run", fake)
     monkeypatch.setattr(
         worker_module, "listing_page_links",
-        lambda url, cookies, pages, timeout=20.0: [
+        lambda url, cookies, pages, rule=None, timeout=20.0: [
             f"https://e-hentai.org/s/{hashes[p]}/4291178-{p}" for p in pages
         ],
     )
@@ -853,7 +920,8 @@ def test_without_a_listing_the_page_list_is_still_a_range(tmp_path, monkeypatch)
 
     monkeypatch.setattr(worker_module, "run", fake)
     monkeypatch.setattr(
-        worker_module, "listing_page_links", lambda url, cookies, pages, timeout=20.0: None,
+        worker_module, "listing_page_links",
+        lambda url, cookies, pages, rule=None, timeout=20.0: None,
     )
     worker = Worker(paths, settings, Engines(gdl="gallery-dl"), knowledge(rule))
     worker.download(
@@ -2455,9 +2523,8 @@ def test_the_gdown_engine_downloads_into_the_destination(tmp_path, monkeypatch):
     assert argv[0] == "gdown"
     assert argv[1:3] == ["-c", "--retries"]
     assert argv[argv.index("-O") + 1].endswith(os.sep)
-    user_agent = argv[argv.index("--user-agent") + 1]
-    assert user_agent.startswith("Mozilla/5.0")
-    assert "Chrome/39" not in user_agent
+    # gdown 7 ships a current browser User-Agent; Dredge does not override it.
+    assert "--user-agent" not in argv
     assert (tmp_path / "dest" / "clip.mp4").is_file()
 
 
@@ -2694,13 +2761,16 @@ def test_only_the_three_to_twelve_month_window_waits_for_off_peak():
 
 
 def test_gallery_key_reads_gallery_links_only():
+    rule = parse_rule(
+        r"exhentai.org gallerykey=/(?:g|mpv)/(\d+)/([0-9a-f]{10})"
+    )
     assert gallery_key(
-        "https://exhentai.org/g/3342879/0a285f5372/#?page=3"
+        "https://exhentai.org/g/3342879/0a285f5372/#?page=3", rule
     ) == ("3342879", "0a285f5372")
     assert gallery_key(
-        "https://e-hentai.org/g/3342879/0a285f5372/"
+        "https://e-hentai.org/g/3342879/0a285f5372/", rule
     ) == ("3342879", "0a285f5372")
-    assert gallery_key("https://e-hentai.org/s/7265af9aec/3342879-1") is None
+    assert gallery_key("https://e-hentai.org/s/7265af9aec/3342879-1", rule) is None
 
 
 def test_low_quality_asks_gallery_dl_for_the_resized_copy(tmp_path, monkeypatch):
@@ -2830,7 +2900,10 @@ def test_ugoira_high_uses_the_engine_flag_to_keep_quality(tmp_path, monkeypatch)
 
 
 def test_a_peak_gallery_waits_instead_of_paying_gp(tmp_path, monkeypatch):
-    rule = parse_rule("exhentai.org engine=gdl serial=2 also=e-hentai.org quality=exhentai gp=peak")
+    rule = parse_rule(
+        r"exhentai.org engine=gdl serial=2 also=e-hentai.org quality=exhentai "
+        r"gp=peak gallerykey=/(?:g|mpv)/(\d+)/([0-9a-f]{10})"
+    )
     paths = Paths(tmp_path)
     settings = Settings.load(
         paths, dest_default=tmp_path / "dest", dry_run=False,
@@ -3504,7 +3577,7 @@ def test_a_missing_file_is_offline_when_its_url_contains_429(tmp_path, monkeypat
 
 def test_a_429_for_a_missing_file_does_not_park_the_host(tmp_path, monkeypatch):
     """pawchive answers a missing file with 429 and then 404 for that same URL."""
-    rule = parse_rule("pawchive.pw engine=gdl")
+    rule = parse_rule("pawchive.pw engine=gdl missing429=1")
     paths = Paths(tmp_path)
     settings = Settings.load(paths, dest_default=tmp_path / "dest", dry_run=False)
     url = "https://n4.pawchive.pw/data/18b/d7/x.jpg"

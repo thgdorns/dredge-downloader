@@ -80,7 +80,9 @@ engines see it).
   (`serial`), because the mirror rate-limits parallel crawls.
 - `workarounds.json` carries what should expire from this section: `gdl-flat`
   (the API listing instead of a crawl), `pawchive-redirect` (short post URLs),
-  `pawchive-ipv4` and `pawchive-429-404`.
+  `pawchive-ipv4` and `pawchive-429-404`. The pawchive.pw rule enables the
+  redirect follow and the 429-then-404 missing-file treatment with its
+  `redirect=1` and `missing429=1` keys.
 
 ## e-hentai / ex-hentai - e-hentai.org / exhentai.org
 
@@ -154,10 +156,13 @@ engines see it).
   is served to anyone on e-hentai (which is what `site_banned()` probes), while
   exhentai 302-loops anonymously. Before `engine=gdl` the failure cascaded into
   yt-dlp's generic extractor, which saved the notice as a ~230-byte
-  `.unknown_video` per page. Lanes: `serial=2`, because EHWiki publishes no
-  number, only that an IP is banned for downloading "too many images
-  simultaneously" or opening "a huge amount of connections"; gallery-dl already
-  spaces its requests 2-4 s.
+  `.unknown_video` per page. The exhentai.org rule in `sites.txt` carries the
+  probe and wording keys (`banprobe=`/`banregex=`, plus `gpfail=`,
+  `gallerykey=`/`galleryurl=`, `listpage=`/`listitem=`/`imageurl=`/`listingsize=`
+  and `posted=` for the page-list and GP probes). Lanes:
+  `serial=2`, because EHWiki publishes no number, only that an IP is banned for
+  downloading "too many images simultaneously" or opening "a huge amount of
+  connections"; gallery-dl already spaces its requests 2-4 s.
 - **Layout lives in `gallery-dl.conf`, not in `sites.txt`** (`gdl=` splits on
   commas and would shred the list):
 
@@ -373,12 +378,14 @@ engines see it).
   not die on the Windows ANSI code page.
 - Two refusals look alike but are not: `Cannot retrieve the public link` means
   either "deleted" or "this file's access limit is spent". gdown words both the
-  same way, so `drive_file_gone` asks the download endpoint itself (a one-byte
-  range: 206 = alive, 404 = deleted). A deleted file is `OFFLINE`; a throttled
-  one is `FAILED` with a lane note, retried later. The "too many users have
-  viewed" quota is always temporary.
+  same way, so `file_gone()` asks the download endpoint itself (a one-byte
+  range: 206 = alive, 404 = deleted), using the drive rule's `goneid=` and
+  `goneurl=` keys in `sites.txt`. A deleted file is `OFFLINE`; a throttled one
+  is `FAILED` with a lane note, retried later. The "too many users have viewed"
+  quota is always temporary.
 - gdown rewrites the cookie file it is given, so it gets a throwaway copy of
-  `config/cookies.txt`.
+  `config/cookies.txt`. gdown 7.0.1 sends a current Chrome User-Agent by
+  default; Dredge no longer passes `--user-agent` (2026-12-30).
 - **Anonymous first, cookies only as a fallback.** The engine is for public
   folders. Asking Drive as the logged-in account turns "public but not shared
   with me" into an empty listing: exit 0, `Download completed`, nothing on disk,

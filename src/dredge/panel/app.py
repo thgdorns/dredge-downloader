@@ -458,11 +458,11 @@ def build(paths: Paths, port: int = 8765) -> None:
             ui.space()
             counts_label = ui.label("").classes("text-xs opacity-70")
             ui.button(
-                icon="close",
+                "Close", icon="close",
                 on_click=lambda: shutdown_dialog.open(),
-            ).props(
-                "color=negative round unelevated size=lg"
-            ).classes("text-2xl").tooltip("shut down or restart the web interface")
+            ).props("color=negative no-caps").tooltip(
+                "shut down or restart the web interface"
+            )
 
         with ui.row().classes(
             "w-full items-center gap-2 rounded bg-red-100 px-3 py-1 text-red-900"

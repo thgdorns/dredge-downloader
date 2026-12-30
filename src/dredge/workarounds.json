@@ -447,8 +447,7 @@
       "engine": "yt-dlp",
       "added": "2026-10-23",
       "where": [
-        "config/ytdlp.conf:--parse-metadata",
-        "config/ytdlp.conf:--replace-in-metadata"
+        "config/sites.txt:spankbang.com"
       ],
       "retire_when": "yt-dlp's SpankBang extractor reports the real title instead of the video id",
       "issue": "",

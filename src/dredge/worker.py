@@ -1,10 +1,10 @@
 """One URL, the whole tier chain, one verdict.
 
 The worker is deliberately engine-agnostic: gallery-dl first, then yt-dlp with
-its dedicated extractors, then yt-dlp again with its own downloader, then the
-all-extractor pass. The next tier only runs when the previous one exited non-zero
-or produced nothing. A host never picks an engine; the only skip is
-``engine=gdl`` in ``sites.txt`` and "gallery-dl knows this creator page".
+its dedicated extractors, then the all-extractor pass. The next tier only runs
+when the previous one exited non-zero or produced nothing. A host never picks an
+engine; the only skip is ``engine=gdl`` in ``sites.txt`` and "gallery-dl knows
+this creator page".
 
 Verdicts: ``OK|<engine>``, ``OK|expanded`` (a flat listing staged its item URLs
 for the next pass), ``FAILED``, ``OFFLINE`` (a dead post, including one with no
@@ -1006,8 +1006,8 @@ class Worker:
         # engine= in sites.txt names one engine for the host and nothing else:
         # a failed download is retried on a later run instead of being handed to
         # a chain of engines that can only repeat the same answer (an iwara CDN
-        # timeout became yt-dlp -> yt-dlp-native -> yt-dlp-generic -> gallery-dl
-        # for every file). Only hosts with no pin cascade.
+        # timeout became yt-dlp -> yt-dlp-generic -> gallery-dl for every file).
+        # Only hosts with no pin cascade.
         pinned = (dl_rule.engine if dl_rule else "") or ""
         pin_yt = pinned in ("yt-dlp", "ytdlp")
         pin_gdl = pinned in ("gdl", "gallery-dl")
@@ -1110,7 +1110,6 @@ class Worker:
             ("download:dredge-yt %(progress.downloaded_bytes)s "
              "%(progress.total_bytes)s %(progress.speed)s"),
         ]
-        yt_log = ""
 
         if not engine and not gdl_handled and self.engines.yt and (
             not pinned or pin_yt
@@ -1120,7 +1119,6 @@ class Worker:
             if dl_rule and dl_rule.native:
                 yt_args = ["--downloader", "native"]
                 self._lane("[yt-dlp] native downloader (native in sites.txt)")
-            mark = len(self._buffer)
             rc, _ = self._engine_run(
                 [self.engines.yt, "--ignore-config", "--config-locations",
                  str(self.paths.ytdlp_conf), *yt_args, *site_yt, *scan_yt,
@@ -1134,32 +1132,6 @@ class Worker:
                 or _ALREADY_LINE.search(self.text)
             ):
                 engine = "yt-dlp"
-                self._extractor = self._read_extractor(extractor_file)
-                if self._strict_blocks(resolved, self._extractor):
-                    engine = None
-                    blocked = True
-            yt_log = "\n".join(self._buffer[mark:])
-
-        if (
-            not engine and not blocked and not gdl_handled and not dry and yt_log
-            and not pinned
-            and not re.search(r"Unsupported URL|is not a valid URL", yt_log)
-            and self.engines.yt
-        ):
-            self._lane(f"[yt-dlp-native] {resolved} (retry without aria2c)")
-            rc, _ = self._engine_run(
-                [self.engines.yt, "--ignore-config", "--config-locations",
-                 str(self.paths.ytdlp_conf), "--downloader", "native", *site_yt,
-                 *scan_yt, *ignore_args, *refresh_args, *common, *manifest_args,
-                 *target_args,
-                 *progress_args, *extractor_args, dl],
-                cwd=self.paths.root, sink=self._sink,
-            )
-            if rc == 0 and (
-                self._yt_media()
-                or _ALREADY_LINE.search(self.text)
-            ):
-                engine = "yt-dlp-native"
                 self._extractor = self._read_extractor(extractor_file)
                 if self._strict_blocks(resolved, self._extractor):
                     engine = None
@@ -1657,12 +1629,9 @@ class Worker:
         activated on the command line. ``vp9-lossless`` keeps the original
         frames bit-exact in a webm; ``vp9`` re-encodes them smaller.
         """
-        args = ["-o", "extractor.pixiv.postprocessors=null"]
-        # The deployed config may still carry the old entry for the engine that
-        # is running; disabling it keeps the converter from running twice.
         if _high_quality(self.settings.ugoira_quality):
-            return [*args, "--ugoira", "vp9-lossless"]
-        return [*args, "--ugoira", "vp9"]
+            return ["--ugoira", "vp9-lossless"]
+        return ["--ugoira", "vp9"]
 
     def _generic_sites(self) -> tuple[str, ...]:
         from .destinations import load_domains

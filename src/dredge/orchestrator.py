@@ -1183,7 +1183,7 @@ def _lane_files(path: Path) -> list[Path]:
     """Absolute paths the lane wrote, from its ``laneN.files`` manifest.
 
     A fallback engine tier can append the same path again (yt-dlp then
-    yt-dlp-native); duplicates must not make one file look like a batch.
+    yt-dlp-generic); duplicates must not make one file look like a batch.
     """
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()

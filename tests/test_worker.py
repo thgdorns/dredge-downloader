@@ -2259,9 +2259,9 @@ def test_refresh_forces_yt_dlp_to_overwrite(tmp_path, monkeypatch):
 def test_engine_yt_dlp_never_falls_through(tmp_path, monkeypatch):
     """engine= names one engine: a failure is FAILED, not a walk down the chain.
 
-    Without the pin the same failure retries as yt-dlp-native, then the
-    all-extractor pass, then gallery-dl - three attempts that can only repeat
-    the answer, which is what made every iwara file look like it "used" four
+    Without the pin the same failure retries as the all-extractor pass and
+    gallery-dl was already tried first - attempts that can only repeat the
+    answer, which is what made every iwara file look like it "used" several
     engines.
     """
     rule = parse_rule("example.com engine=yt-dlp")
@@ -2793,7 +2793,7 @@ def test_ugoira_low_uses_the_engine_flag_to_reencode(tmp_path, monkeypatch):
 
     assert "--ugoira" in calls[0]
     assert "vp9" in calls[0]
-    assert "extractor.pixiv.postprocessors=null" in calls[0]
+    assert not any("postprocessors=null" in arg for arg in calls[0])
     assert "ugoira=webm" not in calls[0]
 
 
@@ -2825,7 +2825,7 @@ def test_ugoira_high_uses_the_engine_flag_to_keep_quality(tmp_path, monkeypatch)
 
     assert "--ugoira" in calls[0]
     assert "vp9-lossless" in calls[0]
-    assert "extractor.pixiv.postprocessors=null" in calls[0]
+    assert not any("postprocessors=null" in arg for arg in calls[0])
     assert "ugoira=copy" not in calls[0]
 
 

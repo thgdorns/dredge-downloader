@@ -444,8 +444,8 @@ engines see it).
   If a peak-hour mode ever returns, the tell is a chosen format id containing
   `-lowest`; that is the point to fail the download instead of accepting it.
 - `native` is not set. Nicovideo serves HLS (m3u8) with separate video/audio, and
-  `ytdlp.conf` already routes `dash,m3u8` to yt-dlp's own downloader
-  (`--downloader aria2c --downloader dash,m3u8:native`). So aria2c never touches
+  live `ytdlp.conf` already uses yt-dlp's own downloader for everything
+  (`--downloader native`, aria2c disabled 2026-12-17). So aria2c never touches
   nicovideo - the lane log says `[hlsnative]`, and a live process check during a
   nicovideo batch showed only `yt-dlp.exe`, no `aria2c.exe`. The concurrency knob
   is `-N 4` (HLS fragments) from the same config.
@@ -485,8 +485,13 @@ engines see it).
 ## SpankBang
 
 - The extractor reports the video id as the title (`41aiv`), so files were named
-  after the id. `parse-metadata` in `ytdlp.conf` copies the real title out of the
-  URL slug (and turns `+` back into spaces).
+  after the id. The `spankbang.com` rule's `yt=` arguments in `sites.txt` run
+  `--parse-metadata` to copy the real title out of the URL slug and
+  `--replace-in-metadata` to turn `+` back into spaces (`\040` is the regex
+  replacement for a space because `yt=` tokens are comma-separated and cannot
+  contain one). Keeping both on the host rule instead of `ytdlp.conf` /
+  `ytdlp-generic.conf` means no other site (including its generic-tier runs) runs
+  the SpankBang regex or the global title `+` replacement (2026-12-30).
 - `workarounds.json` → `spankbang-title` watches for the extractor reporting the
   real title.
 

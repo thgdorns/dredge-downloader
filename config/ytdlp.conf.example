@@ -4,8 +4,7 @@
 --no-playlist
 --download-archive data/state/yt-dlp-archive.txt
 --windows-filenames
---downloader aria2c
---downloader dash,m3u8:native
+--downloader native
 --socket-timeout 20
 --retries 3
 --no-warnings

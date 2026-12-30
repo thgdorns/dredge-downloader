@@ -135,6 +135,7 @@ Point at the folder holding `config/`, `data/` and `logs/` with `--root DIR`
   fallback drives, tool paths and limits.
 - [`docs/site-notes.md`](docs/site-notes.md) - why each site rule exists.
 - [`docs/engine-watch.md`](docs/engine-watch.md) - auditing engine workarounds.
+- [`docs/credits.md`](docs/credits.md) - the projects and people Dredge builds on.
 
 ```bash
 py -3.13 -m pytest
@@ -144,6 +145,18 @@ py -3.13 -m pytest
 
 The repository contains **code and example configs only**. Real config files,
 cookies, `data/` and `logs/` are gitignored. Never paste a cookie into an issue.
+
+## Credits
+
+Dredge is a thin layer over other people's excellent work:
+
+- **[NiceGUI](https://nicegui.io/)** by zauberzeug - the optional local web
+  panel is built with it. Thank you!
+- **[Rich](https://github.com/Textualize/rich)**, **[prompt-toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit)** and **[pyperclip](https://github.com/asweigart/pyperclip)** - console rendering, interactions and clipboard support.
+- **Download engines** - [yt-dlp](https://github.com/yt-dlp/yt-dlp), [gallery-dl](https://github.com/mikf/gallery-dl), megatools, mediafire_rs, gdown, FFmpeg and Node.js do the actual fetching; each keeps its own license.
+- **Development** - pytest and Ruff.
+
+The full acknowledgement list is in [`docs/credits.md`](docs/credits.md).
 
 ## License
 

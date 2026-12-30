@@ -25,6 +25,33 @@ takes a fraction of a second.
   Port pure logic first (URLs, rules, records, archive) with golden tests
   comparing both implementations.
 
+## Workaround methodology
+
+The default is **config first**:
+
+- **Host-specific data belongs in `config/sites.txt`.** Host quirks, URL
+  rewrites, extra engine options, probes and flags go on that host's rule
+  (`yt=`, `gdl=`, `rewrite=`, `offline=`, `ipv4`, `redirect=1`, `missing429=1`,
+  probe regexes/templates, ...). Never hard-code a host, regex, probe URL or
+  flag in Python.
+- **Engine-wide behavior belongs in the engine config** (`ytdlp.conf`,
+  `ytdlp-generic.conf`, `gallery-dl.conf`, `dredge.conf`). Never put a one-site
+  workaround in a shared engine config "just in case": host rules load site
+  arguments only for that site and tier. Avoid a separate per-site config file
+  when a `sites.txt` key already does the job.
+- **Code only when the engine has no option.** Keep the helper in
+  `src/dredge/worker_workarounds.py`, grouped by workaround id with a comment
+  naming its `workarounds.json` entry. `worker.py` only orchestrates and calls
+  the helper; it does not carry host branches. Register every workaround with
+  `where` and a falsifiable `retire_when`.
+- **Prefer rule flags over global checks.** A workaround that only applies to
+  one site's behavior is gated by a key on that rule (`ipv4`, `redirect=1`,
+  `missing429=1`, `gp=peak`, ...); shared code handles the generic mechanism.
+- **Shims are temporary.** Remove a transition override (old config entry plus
+  its runtime `null` override) after the next verified restart. When an engine
+  fixes the cause, delete the workaround, its config, its registry entry, tests
+  and docs in the same change - do not leave dead tiers or redundant flags.
+
 ## Upstream contribution policy
 
 Some projects forbid AI-assisted contributions, and this project is written

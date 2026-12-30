@@ -75,6 +75,33 @@ Rules of thumb:
 - when an entry retires, delete the workaround **and** its `where` references,
   then update the docs that mention it.
 
+## Where a workaround lives
+
+Config first, in this order:
+
+1. **`config/sites.txt` rule keys** for anything host-specific: `yt=`/`gdl=`
+   arguments, `rewrite=`, `offline=`, `probe=`, `banprobe=`/`banregex=`,
+   `ipv4`, `redirect=1`, `missing429=1`, probe regexes/templates, ... . A host
+   rule is loaded only for that host; a shared engine config (`ytdlp.conf`,
+   `ytdlp-generic.conf`, `gallery-dl.conf`) must not carry a one-site
+   workaround that runs on every link or generic-tier pass. Do not invent a
+   per-site config file when a rule key works (comma/whitespace-separated rule
+   tokens can use regex escapes such as `\s+` or `\040` instead of literal
+   spaces).
+2. **The engine's own config or CLI flags** for engine-wide behavior
+   (`gallery-dl.conf`, `ytdlp.conf`, `gallery-dl --ugoira`, ...).
+3. **`src/dredge/worker_workarounds.py`** when the engine has no option: one
+   commented block per workaround id; the site data is still read from the
+   `sites.txt` rule. `worker.py` stays orchestration-only, and `where` in the
+   registry points at the helper and the rule key.
+4. **Register it** in `workarounds.json` with `where` and a falsifiable
+   `retire_when` (rules of thumb above).
+
+Transition shims are not permanent: once the new behavior is verified after a
+restart, remove the old config entry and the shim. When upstream fixes a cause,
+delete the workaround code, config, registry entry, tests and docs in the same
+change; do not leave legacy tiers or redundant flags behind.
+
 A dated pass over every entry, with the config-first verdict and the open
 questions, is kept in
 [`workaround-audit-2026-12-13.md`](workaround-audit-2026-12-13.md).

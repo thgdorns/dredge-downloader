@@ -177,9 +177,9 @@
       "where": [
         "config/sites.txt:pawchive.pw",
         "src/dredge/worker.py:_gdl_args",
-        "src/dredge/worker.py:_force_ipv4",
+        "src/dredge/worker_workarounds.py:_force_ipv4",
         "src/dredge/worker.py:_get_json",
-        "src/dredge/worker.py:_redirect_target"
+        "src/dredge/worker_workarounds.py:redirect_target"
       ],
       "retire_when": "pawchive.pw stops publishing AAAA records that black-hole from this network, or gallery-dl gains a per-host force-IPv4 config key; the ipv4 rule can then go",
       "issue": "",
@@ -197,6 +197,7 @@
       "engine": "gallery-dl",
       "added": "2026-12-08",
       "where": [
+        "src/dredge/worker_workarounds.py:missing_after_429",
         "src/dredge/worker.py:_gallery_tier",
         "config/sites.txt:pawchive.pw"
       ],
@@ -217,7 +218,7 @@
       "added": "2026-12-08",
       "where": [
         "config/sites.txt:pawchive.pw",
-        "src/dredge/worker.py:_redirect_target",
+        "src/dredge/worker_workarounds.py:redirect_target",
         "src/dredge/worker.py:download"
       ],
       "retire_when": "gallery-dl follows the 302 from /<service>/post/<id> to the canonical post URL, or pawchive stops using the short shape",
@@ -294,7 +295,7 @@
       "engine": "gallery-dl",
       "added": "2026-11-09",
       "where": [
-        "src/dredge/worker.py:site_banned",
+        "src/dredge/worker_workarounds.py:site_banned",
         "src/dredge/worker.py:download",
         "config/sites.txt:exhentai.org"
       ],
@@ -314,7 +315,7 @@
       "engine": "gallery-dl",
       "added": "2026-11-09",
       "where": [
-        "src/dredge/worker.py:listing_page_links",
+        "src/dredge/worker_workarounds.py:listing_page_links",
         "src/dredge/worker.py:_listing_links",
         "config/sites.txt:exhentai.org"
       ],
@@ -353,7 +354,7 @@
       "added": "2026-11-07",
       "where": [
         "config/sites.txt:drive.google.com",
-        "src/dredge/worker.py:file_gone",
+        "src/dredge/worker_workarounds.py:file_gone",
         "src/dredge/worker.py:_filehost_engine"
       ],
       "retire_when": "gdown tells 'deleted' apart from 'quota/access limit spent' in its own output, so a one-byte range probe is unnecessary",
@@ -372,7 +373,7 @@
       "engine": "gdown",
       "added": "2026-11-07",
       "where": [
-        "src/dredge/worker.py:_gdown_cookies"
+        "src/dredge/worker_workarounds.py:gdown_cookie_args"
       ],
       "retire_when": "gdown stops rewriting the cookie file it is given, so config/cookies.txt can be passed directly",
       "issue": "",

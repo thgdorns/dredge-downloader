@@ -611,7 +611,9 @@ engines see it).
 
 - **Here.** `config/sites.txt` carries the rules and their comments; this page
   carries the reasons; `src/dredge/workarounds.json` carries the ones that
-  should expire and is audited by `python -m dredge.watch`.
+  should expire and is audited by `python -m dredge.watch`. Code-level
+  workaround helpers (where the engine has no option) live together in
+  `src/dredge/worker_workarounds.py`, grouped by workaround id.
 - **gallery-dl.** Its *Supported Sites* list is generated from the extractors,
   so a host only appears there once an extractor exists (a PR to
   `gallery_dl/extractor/`). Their wiki has a **Custom Site Support** page for

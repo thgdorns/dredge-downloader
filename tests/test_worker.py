@@ -16,8 +16,8 @@ from dredge.worker import (
     _no_formats_extractor,
     gallery_key,
     gp_peak_until,
-    peak_ends,
 )
+from dredge.worker_workarounds import peak_ends
 
 
 def knowledge(rule: SiteRule | None = None) -> Knowledge:
@@ -222,7 +222,7 @@ def test_an_unsupported_url_follows_its_redirect_once(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_module, 'run', fake)
     worker = Worker(paths, settings, Engines(gdl='gallery-dl'), knowledge(rule))
     canonical = 'https://pawchive.pw/patreon/user/179582398/post/166153284'
-    monkeypatch.setattr(worker, '_redirect_target', lambda url, **kwargs: canonical)
+    monkeypatch.setattr(worker_module, 'redirect_target', lambda url, **kwargs: canonical)
 
     verdict = worker.download(
         'https://pawchive.pw/patreon/post/166153284',
@@ -252,7 +252,7 @@ def test_no_redirect_means_no_second_attempt(tmp_path, monkeypatch):
 
     monkeypatch.setattr(worker_module, 'run', fake)
     worker = Worker(paths, settings, Engines(gdl='gallery-dl'), knowledge(rule))
-    monkeypatch.setattr(worker, '_redirect_target', lambda url, **kwargs: None)
+    monkeypatch.setattr(worker_module, 'redirect_target', lambda url, **kwargs: None)
 
     verdict = worker.download(
         'https://pawchive.pw/patreon/post/1',
@@ -2915,7 +2915,7 @@ def test_a_peak_gallery_waits_instead_of_paying_gp(tmp_path, monkeypatch):
 
     monkeypatch.setattr(worker_module, "gallery_posted",
                         lambda *args, **kwargs: now - timedelta(days=180))
-    monkeypatch.setattr(worker_module, "peak_ends", lambda moment: end)
+    monkeypatch.setattr(worker_module, "gp_peak_until", lambda posted, now: end)
     monkeypatch.setattr(worker_module, "datetime", type("Clock", (), {
         "now": staticmethod(lambda tz=None: now),
     }))
